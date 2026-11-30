@@ -13,10 +13,10 @@ Marron is an infrastructure management system with a unified Resource / Relation
 
 - Implement the Core as a Rust modular monolith backed by PostgreSQL.
 - Use stable Rust 2024 edition, with the repository toolchain pinned by the container image and Cargo lockfile.
-- Use Tokio for async execution, Axum for HTTP, and SQLx with PostgreSQL and embedded migrations.
+- Use Tokio for async execution, Axum for HTTP, and SeaORM with PostgreSQL. Keep schema migrations explicit and versioned.
 - Expose a versioned JSON REST API. Keep OpenAPI as the contract to add as the resource surface grows.
-- Use explicit SQL and SQLx's embedded PostgreSQL migrations. Avoid an ORM and additional distributed infrastructure in the foundation.
-- Keep domain modules inside one deployable process with Rust module boundaries. HTTP handlers call domain/application functions; PostgreSQL access stays behind those modules.
+- Use SeaORM for PostgreSQL entity persistence. Keep schema evolution explicit in versioned SQL migrations run by SeaORM's migration runner. Avoid additional distributed infrastructure in the foundation.
+- Keep domain modules inside one deployable process with Rust module boundaries. HTTP handlers call domain/application functions; SeaORM access stays behind those modules.
 - Use PostgreSQL as the authoritative store for Resources, Relations, and integrated IPAM. Keep type-specific fields in typed domain tables and use JSON only for genuinely variable metadata.
 - Treat Jam as optional. Core health, configuration, API, and resource administration must work without any Jam process.
 - Keep observed facts separate from administrator-owned resource identity and desired state. Discovery ingestion must not silently overwrite managed values.
@@ -31,14 +31,14 @@ The first vertical slice is Resource create/list persistence through PostgreSQL.
 
 - PostgreSQL is required for the initial Core; SQLite is not a supported backend in this milestone.
 - PostgreSQL's transactions and constraints can protect resource and IP allocation invariants.
-- SQL and migrations remain visible and reviewable, while Rust's types provide compile-time checks around API and domain data.
+- SQL migrations remain visible and reviewable, while SeaORM entities and Rust types provide a consistent persistence model.
 - A single process simplifies local setup and transactional domain operations. Process separation remains a later evidence-based decision.
 
 ### Alternatives considered
 
 - Go: remains viable for network and agent workloads; Rust was selected for explicit domain types, memory safety, and a single deployable Core binary.
 - SQLite-first: simpler to run, but it would create a second production behavior surface before the IPAM and concurrency requirements are understood.
-- ORM: rejected for the initial foundation because schema and query behavior should remain explicit.
+- SQLx-only persistence: replaced at the user's request for an ORM. SQL remains explicit in versioned migration files.
 - Microservices: rejected because the current architecture calls for a modular monolith and has no demonstrated independent scaling boundary.
 
 ## ADR 0002: Initial Resource and Relation persistence
@@ -48,7 +48,7 @@ The first vertical slice is Resource create/list persistence through PostgreSQL.
 
 Resources have a stable UUID, tenant scope, kind, name, lifecycle, and timestamps. Relations will have their own typed records with source and target Resource IDs, tenant scope, and relation kind. Type-specific Resource attributes belong in dedicated tables; arbitrary JSON blobs are not the universal schema.
 
-The first migration creates only the shared Resource registry needed by the API. Relation kinds, endpoint constraints, cable endpoints, and specialized domain tables will be introduced with their first use cases rather than guessed in advance. Database constraints must enforce same-tenant references and uniqueness where the concrete invariant is known.
+The first migration creates the shared Resource registry. The follow-up migration adds typed Relation records with same-tenant foreign keys, explicit physical/logical scope, and duplicate/self-link constraints. Relation kinds remain extensible text values; detailed cable endpoints and specialized resource tables will be added with their first concrete use cases.
 
 IP addresses, prefixes, VLANs, and allocation state belong to the built-in IPAM module and relate to Resources through explicit assignments. PostgreSQL `inet`/`cidr` types are the leading storage choice. Address-space overlap and allocation invariants require dedicated design before the IPAM implementation.
 

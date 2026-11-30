@@ -6,7 +6,7 @@ The design source of truth is the [Marron architecture documentation](https://gi
 
 ## Current milestone
 
-This repository currently contains the first Core foundation in Rust: configuration, JSON logs, PostgreSQL connection and embedded migrations, health endpoints, and a small Resource create/list API. It is a development foundation, not a production-ready management system. Authentication, authorization, API documentation, IPAM, Relations, discovery, Plan/Apply, Jam, and backup/restore are not implemented yet.
+This repository currently contains the Core foundation in Rust with SeaORM 2: configuration, JSON logs, PostgreSQL persistence and versioned migrations, health endpoints, and Resource and Relation create/list APIs. It is a development foundation, not a production-ready management system. Authentication, authorization, API documentation, IPAM, discovery, Plan/Apply, Jam, and backup/restore are not implemented yet.
 
 The current API uses one seeded `default` tenant and has no authentication or authorization. Do not expose it beyond a trusted local development environment.
 
@@ -27,6 +27,10 @@ curl -X POST http://127.0.0.1:8080/api/v1/resources \
   -H 'Content-Type: application/json' \
   -d '{"kind":"server","name":"host-01"}'
 curl http://127.0.0.1:8080/api/v1/resources
+curl -X POST http://127.0.0.1:8080/api/v1/relations \
+  -H 'Content-Type: application/json' \
+  -d '{"source_resource_id":"<source UUID>","target_resource_id":"<target UUID>","kind":"connected_to","plane":"physical"}'
+curl http://127.0.0.1:8080/api/v1/relations
 ```
 
 Configuration uses environment variables:
@@ -46,7 +50,7 @@ cargo fmt --check
 cargo test --locked
 ```
 
-Or run them in a temporary Rust container:
+Or run them in a temporary Rust container (Rust 1.95+, SeaORM 2 requires Rust 1.94+):
 
 ```sh
 docker run --rm -v "$PWD:/src" -w /src rust:1.95-bookworm cargo test --locked

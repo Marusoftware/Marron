@@ -7,17 +7,20 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio::time::timeout;
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::error;
 
-use crate::resources::{self, CreateResource, Resource};
+use crate::{
+    relations::{self, CreateError, CreateRelation, Relation},
+    resources::{self, CreateResource, Resource},
+};
 
 #[derive(Clone)]
 struct AppState {
-    pool: PgPool,
+    db: DatabaseConnection,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,7 +46,12 @@ struct ResourceList {
     items: Vec<Resource>,
 }
 
-pub fn router(pool: PgPool) -> Router {
+#[derive(Serialize)]
+struct RelationList {
+    items: Vec<Relation>,
+}
+
+pub fn router(db: DatabaseConnection) -> Router {
     Router::new()
         .route("/healthz", get(liveness))
         .route("/readyz", get(readiness))
@@ -51,9 +59,13 @@ pub fn router(pool: PgPool) -> Router {
             "/api/v1/resources",
             get(list_resources).post(create_resource),
         )
+        .route(
+            "/api/v1/relations",
+            get(list_relations).post(create_relation),
+        )
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TraceLayer::new_for_http())
-        .with_state(AppState { pool })
+        .with_state(AppState { db })
 }
 
 async fn liveness() -> Json<serde_json::Value> {
@@ -61,14 +73,10 @@ async fn liveness() -> Json<serde_json::Value> {
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let check = timeout(
-        Duration::from_secs(2),
-        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),
-    )
-    .await;
+    let check = timeout(Duration::from_secs(2), state.db.ping()).await;
 
     match check {
-        Ok(Ok(_)) => Ok(Json(serde_json::json!({"status": "ready"}))),
+        Ok(Ok(())) => Ok(Json(serde_json::json!({"status": "ready"}))),
         Ok(Err(error)) => {
             error!(%error, "database readiness check failed");
             Err(ApiError(
@@ -95,13 +103,15 @@ async fn list_resources(
         ));
     }
 
-    let items = resources::list(&state.pool, limit).await.map_err(|error| {
-        error!(%error, "list resources failed");
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not list resources".into(),
-        )
-    })?;
+    let items = resources::list(&state.db, limit as u64)
+        .await
+        .map_err(|error| {
+            error!(%error, "list resources failed");
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not list resources".into(),
+            )
+        })?;
     Ok(Json(ResourceList { items }))
 }
 
@@ -111,14 +121,62 @@ async fn create_resource(
 ) -> Result<(StatusCode, Json<Resource>), ApiError> {
     let input = resources::validate(input)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message.into()))?;
-    let created = resources::create(&state.pool, input)
+    let created = resources::create(&state.db, input).await.map_err(|error| {
+        error!(%error, "create resource failed");
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create resource".into(),
+        )
+    })?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn list_relations(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<RelationList>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500".into(),
+        ));
+    }
+
+    let items = relations::list(&state.db, limit as u64)
         .await
         .map_err(|error| {
-            error!(%error, "create resource failed");
+            error!(%error, "list relations failed");
             ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "could not create resource".into(),
+                "could not list relations".into(),
             )
+        })?;
+    Ok(Json(RelationList { items }))
+}
+
+async fn create_relation(
+    State(state): State<AppState>,
+    Json(input): Json<CreateRelation>,
+) -> Result<(StatusCode, Json<Relation>), ApiError> {
+    let created = relations::create(&state.db, input)
+        .await
+        .map_err(|error| match error {
+            CreateError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+            CreateError::MissingResource => ApiError(
+                StatusCode::NOT_FOUND,
+                "source or target resource not found".into(),
+            ),
+            CreateError::Duplicate => {
+                ApiError(StatusCode::CONFLICT, "relation already exists".into())
+            }
+            CreateError::Database(error) => {
+                error!(%error, "create relation failed");
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not create relation".into(),
+                )
+            }
         })?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -129,16 +187,14 @@ mod tests {
         body::Body,
         http::{Request, StatusCode},
     };
-    use sqlx::postgres::PgPoolOptions;
+    use sea_orm::{DatabaseBackend, MockDatabase};
     use tower::ServiceExt;
 
     use super::router;
 
     fn test_router() -> axum::Router {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://marron:marron@127.0.0.1:1/marron")
-            .expect("lazy pool config should parse");
-        router(pool)
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        router(db)
     }
 
     #[tokio::test]
@@ -185,5 +241,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn relation_rejects_self_link() {
+        let id = uuid::Uuid::new_v4();
+        let body = serde_json::json!({
+            "source_resource_id": id,
+            "target_resource_id": id,
+            "kind": "depends_on",
+            "plane": "logical"
+        });
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/relations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

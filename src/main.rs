@@ -1,10 +1,16 @@
 mod config;
+mod entities;
 mod httpapi;
+mod migration;
+#[cfg(test)]
+mod migration_tests;
+mod relations;
 mod resources;
 
 use std::{net::SocketAddr, time::Duration};
 
-use sqlx::postgres::PgPoolOptions;
+use sea_orm::{ConnectOptions, Database};
+use sea_orm_migration::MigratorTrait;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -17,19 +23,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(filter)
         .init();
 
-    let pool = PgPoolOptions::new()
+    let mut options = ConnectOptions::new(config.database_url);
+    options
         .max_connections(10)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect(&config.database_url)
-        .await?;
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options).await?;
 
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    migration::Migrator::up(&db, None).await?;
 
     let listener = TcpListener::bind(config.listen_addr).await?;
     let address: SocketAddr = listener.local_addr()?;
     tracing::info!(%address, "Marron Core listening");
 
-    axum::serve(listener, httpapi::router(pool))
+    axum::serve(listener, httpapi::router(db))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
