@@ -6,7 +6,7 @@ The design source of truth is the [Marron architecture documentation](https://gi
 
 ## Current milestone
 
-This repository currently contains the first Core foundation: configuration, JSON logs, PostgreSQL connection and embedded migrations, health endpoints, and a small Resource create/list API. It is a development foundation, not a production-ready management system. Authentication, authorization, API documentation, IPAM, Relations, discovery, Plan/Apply, Jam, and backup/restore are not implemented yet.
+This repository currently contains the first Core foundation in Rust: configuration, JSON logs, PostgreSQL connection and embedded migrations, health endpoints, and a small Resource create/list API. It is a development foundation, not a production-ready management system. Authentication, authorization, API documentation, IPAM, Relations, discovery, Plan/Apply, Jam, and backup/restore are not implemented yet.
 
 The current API uses one seeded `default` tenant and has no authentication or authorization. Do not expose it beyond a trusted local development environment.
 
@@ -33,23 +33,23 @@ Configuration uses environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MARRON_LISTEN_ADDR` | `:8080` | HTTP listen address |
+| `MARRON_LISTEN_ADDR` | `0.0.0.0:8080` | HTTP listen address |
 | `MARRON_DATABASE_URL` | required | PostgreSQL connection URL |
-| `MARRON_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
-| `MARRON_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARN`, or `ERROR` |
+| `MARRON_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, or `error` |
 
 ## Verify
 
-Run tests from the repository source with Go installed:
+Run checks from the repository source with Rust and Cargo installed:
 
 ```sh
-go test ./...
+cargo fmt --check
+cargo test --locked
 ```
 
-Or run them in a temporary Go container:
+Or run them in a temporary Rust container:
 
 ```sh
-docker run --rm -v "$PWD:/src" -w /src golang:1.25-alpine go test ./...
+docker run --rm -v "$PWD:/src" -w /src rust:1.95-bookworm cargo test --locked
 ```
 
 ## Architecture and open decisions
