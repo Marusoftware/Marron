@@ -1,0 +1,40 @@
+services:
+  core:
+    build: .
+    environment:
+      MARRON_LISTEN_ADDR: ":8080"
+      MARRON_DATABASE_URL: "postgres://marron:marron@db:5432/marron?sslmode=disable"
+      MARRON_SHUTDOWN_TIMEOUT: "10s"
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: marron
+      POSTGRES_PASSWORD: marron
+      POSTGRES_DB: marron
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U marron -d marron"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
