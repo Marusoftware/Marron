@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    QuerySelect, RuntimeErr, Set,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -132,9 +132,29 @@ pub async fn create(
         updated_at: Set(now),
     }
     .insert(db)
-    .await?;
+    .await
+    .map_err(|error| {
+        if is_duplicate_relation(&error) {
+            CreateError::Duplicate
+        } else {
+            CreateError::Database(error)
+        }
+    })?;
 
     Ok(model.into())
+}
+
+fn is_duplicate_relation(error: &DbErr) -> bool {
+    let runtime_error = match error {
+        DbErr::Exec(error) | DbErr::Query(error) => error,
+        _ => return false,
+    };
+    let RuntimeErr::SqlxError(error) = runtime_error else {
+        return false;
+    };
+    error
+        .as_database_error()
+        .is_some_and(|db_error| db_error.constraint() == Some("relations_unique"))
 }
 
 pub async fn list(db: &DatabaseConnection, limit: u64) -> Result<Vec<Relation>, DbErr> {

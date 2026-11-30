@@ -15,6 +15,19 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::resource::Entity",
+        from = "(Column::TenantId, Column::SourceResourceId)",
+        to = "(super::resource::Column::TenantId, super::resource::Column::Id)"
+    )]
+    SourceResource,
+    #[sea_orm(
+        belongs_to = "super::resource::Entity",
+        from = "(Column::TenantId, Column::TargetResourceId)",
+        to = "(super::resource::Column::TenantId, super::resource::Column::Id)"
+    )]
+    TargetResource,
+}
 
 impl ActiveModelBehavior for ActiveModel {}

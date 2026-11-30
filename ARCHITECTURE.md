@@ -16,6 +16,7 @@ Marron is an infrastructure management system with a unified Resource / Relation
 - Use Tokio for async execution, Axum for HTTP, and SeaORM with PostgreSQL. Keep schema migrations explicit and versioned.
 - Expose a versioned JSON REST API. Keep OpenAPI as the contract to add as the resource surface grows.
 - Use SeaORM for PostgreSQL entity persistence. Keep schema evolution explicit in versioned SQL migrations run by SeaORM's migration runner. Avoid additional distributed infrastructure in the foundation.
+- Keep the initial core migration replay-safe so development databases created by the previous foundation can move to SeaORM's migration history without dropping Resources.
 - Keep domain modules inside one deployable process with Rust module boundaries. HTTP handlers call domain/application functions; SeaORM access stays behind those modules.
 - Use PostgreSQL as the authoritative store for Resources, Relations, and integrated IPAM. Keep type-specific fields in typed domain tables and use JSON only for genuinely variable metadata.
 - Treat Jam as optional. Core health, configuration, API, and resource administration must work without any Jam process.
