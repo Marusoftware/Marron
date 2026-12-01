@@ -400,15 +400,14 @@ pub async fn create_authorization(
             "configuration changes require read permission".into(),
         ));
     }
-    if let Some(credential_id) = input.credential_id {
-        if device_credential::Entity::find_by_id(credential_id)
+    if let Some(credential_id) = input.credential_id
+        && device_credential::Entity::find_by_id(credential_id)
             .filter(device_credential::Column::TenantId.eq(tenant_id))
             .one(db)
             .await?
             .is_none()
-        {
-            return Err(DeviceDiscoveryError::NotFound);
-        }
+    {
+        return Err(DeviceDiscoveryError::NotFound);
     }
     let now = Utc::now();
     let model = discovery_authorization::ActiveModel {

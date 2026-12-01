@@ -1556,7 +1556,7 @@ async fn list_discovery_authorizations(
     let items = device_discovery::list_authorizations(
         &state.db,
         context.tenant_id,
-        parse_limit(query.limit)? as u64,
+        parse_limit(query.limit)?,
     )
     .await
     .map_err(|error| database_api_error(error, "list discovery authorizations failed"))?;
@@ -1693,7 +1693,7 @@ async fn list_device_observations(
         &state.db,
         context.tenant_id,
         resource_id,
-        parse_limit(query.limit)? as u64,
+        parse_limit(query.limit)?,
     )
     .await
     .map_err(|error| database_api_error(error, "list device observations failed"))?;
@@ -1711,7 +1711,7 @@ async fn list_device_snapshots(
         &state.db,
         context.tenant_id,
         resource_id,
-        parse_limit(query.limit)? as u64,
+        parse_limit(query.limit)?,
     )
     .await
     .map_err(|error| database_api_error(error, "list device snapshots failed"))?;
@@ -1770,7 +1770,7 @@ async fn list_resource_drift(
         &state.db,
         context.tenant_id,
         resource_id,
-        parse_limit(query.limit)? as u64,
+        parse_limit(query.limit)?,
     )
     .await
     .map_err(|error| database_api_error(error, "list drift candidates failed"))?;
@@ -1898,7 +1898,7 @@ async fn list_resource_config_backups(
         &state.db,
         context.tenant_id,
         resource_id,
-        parse_limit(query.limit)? as u64,
+        parse_limit(query.limit)?,
     )
     .await
     .map_err(|error| database_api_error(error, "list configuration backups failed"))?;
