@@ -25,6 +25,8 @@ mod tests {
                 "m20261201_000004_create_security",
                 "m20261201_000005_create_discovery_jam",
                 "m20261201_000006_phase1_user_audit_hardening",
+                "m20261202_000010_create_operations",
+                "m20261202_000011_create_map_groups",
             ]
         );
     }

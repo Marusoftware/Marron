@@ -6,10 +6,12 @@ mod httpapi;
 #[cfg(test)]
 mod httpapi_integration_tests;
 mod jam;
+mod map_groups;
 pub mod maps;
 mod migration;
 #[cfg(test)]
 mod migration_tests;
+mod operations;
 mod relations;
 mod resources;
 
