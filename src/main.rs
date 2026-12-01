@@ -5,6 +5,10 @@ mod entities;
 mod httpapi;
 #[cfg(test)]
 mod httpapi_integration_tests;
+mod ipam;
+mod ipam_httpapi;
+#[cfg(test)]
+mod ipam_integration_tests;
 mod jam;
 pub mod maps;
 mod migration;
