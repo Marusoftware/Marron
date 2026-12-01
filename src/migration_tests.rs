@@ -26,6 +26,8 @@ mod tests {
                 "m20261201_000005_create_discovery_jam",
                 "m20261201_000006_phase1_user_audit_hardening",
                 "m20261202_000007_create_network_model",
+                "m20261202_000008_create_ipam",
+                "m20261202_000009_device_adapters_discovery",
             ]
         );
     }

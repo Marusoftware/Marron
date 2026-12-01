@@ -1,0 +1,202 @@
+# Phase 2 Device Adapter and Discovery Contract
+
+**Status:** Agent 3 implementation contract
+**API prefix:** `/api/v1`
+**Persistence migration:** `m20261202_000009_device_adapters_discovery` (`migrations/0009_device_adapters_discovery.sql`)
+**Depends on:** Phase 1 Resource / Relation / Auth / Discovery tables. Network inventory consumers must follow [network-model-contract.md](./network-model-contract.md) when that Agent 1 contract is merged.
+
+This document defines the Core service boundary for Agent 4 Operations / Map. It describes adapter execution, capability checking, authorization, data returned from device reads, errors, and the explicit hand-off for creating an operational Plan.
+
+## Responsibilities and data ownership
+
+- `resources` remains the identity registry. Every Discovery authorization, observation, Desired State, Snapshot, Drift candidate and backup references a Resource in the same tenant.
+- Device Interface, Port, VLAN, VRF, L2Domain, Cable and Connection records belong to Agent 1's Network Model. Agent 3 does not create a parallel network inventory. It produces normalized observed facts; a future reconciliation mapper may propose typed Network Model changes for explicit review.
+- IP addresses, prefixes and allocations belong to Agent 2. Discovery output can include addresses and prefixes as evidence, but does not allocate or claim them.
+- `resource_desired_states` stores operator-owned Desired State. `device_observations` stores immutable facts returned by an Adapter. `device_snapshots` stores immutable successful read snapshots. A Discovery run never writes Desired State or managed Network Model records.
+- `drift_candidates` stores differences and user decisions. Agent 4 can turn a candidate into a Plan through the `device_plan_requests` hand-off table or by directly invoking the Adapter service contract below.
+
+## Adapter registry
+
+Core owns one process-local `AdapterRegistry`, keyed by the stable adapter ID returned by `DeviceAdapter::id()`. Registration replaces an existing entry with the same ID. The default registry contains:
+
+| Adapter ID | Purpose | Runtime availability |
+| --- | --- | --- |
+| `linux-native` | Read and limited runtime changes through Linux `iproute2` and `bridge` | Advertises only capabilities whose commands and permissions can be confirmed |
+| `ansible-runner` | Optional Playbook execution as a configuration backend | Advertises capabilities only when `ansible-playbook` and its allowed root are configured and available |
+
+The registry is independent of Discovery source configuration. A `discovery_sources.driver` value refers to the adapter ID selected for reads. Operations may select another adapter for `plan`, `apply`, `verify`, backup or rollback. One Resource may therefore use `linux-native` for Discovery and `ansible-runner` for configuration.
+
+### Rust service interface
+
+The service API is in `src/adapters.rs`:
+
+```rust
+#[async_trait]
+pub trait DeviceAdapter: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn get_capabilities(&self) -> CapabilitySet;
+    async fn discover(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError>;
+    async fn get_state(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError>;
+    async fn plan(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError>;
+    async fn apply(
+        &self,
+        request: &AdapterRequest,
+        authorization: ApplyAuthorization,
+    ) -> Result<AdapterResult, AdapterError>;
+    async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError>;
+    async fn backup_config(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError>;
+    async fn rollback(
+        &self,
+        request: &AdapterRequest,
+        backup: &serde_json::Value,
+        authorization: ApplyAuthorization,
+    ) -> Result<AdapterResult, AdapterError>;
+    async fn subscribe(
+        &self,
+        request: &AdapterRequest,
+    ) -> Result<AdapterEventStream, AdapterError>;
+}
+```
+
+The source code gives the optional methods safe defaults that return `unsupported_operation`. An Adapter implements only operations it actually supports. Do not infer support from an SSH, NETCONF, REST or other protocol name.
+
+`AdapterRequest` contains `tenant_id`, `resource_id`, a set of requested capabilities, the complete authorized `protocols` list, an Adapter-specific JSON target, and an optional credential value. Agent 4 can resolve credentials with `device_discovery::load_authorized_credential(db, tenant_id, resource_id, authorization_id, for_configuration, vault)`. The secret is carried inside a non-cloneable `SecretValue` that redacts `Debug` output, can scrub its values from Adapter results and errors, and zeroizes its contents on drop. The helper confirms the tenant and Resource match, the authorization is enabled, read access is granted, and (for configuration operations) `config_change_allowed` is true. It returns a `SecretValue` whose contents are cleared when dropped. Agent 4 must still perform its own `devices:config` policy check and Plan approval. Credentials are decrypted only at the point of use, are not persisted in request logs or Adapter results, and must be cleared as soon as execution finishes. `AdapterResult` contains `data` and non-secret `metadata` JSON values. `AdapterEventStream` is a Tokio channel carrying normalized `AdapterEvent` values (or structured stream errors) for adapters that support pushed updates. The current built-in adapters return `unsupported_operation`; the Discovery scheduler polls those sources at their authorized interval.
+
+`AdapterError` is stable structured failure data:
+
+| Field | Meaning |
+| --- | --- |
+| `code` | Machine-readable identifier such as `capability_unavailable`, `permission_denied`, `timeout`, `ansible_failed` or `network_manager_unknown` |
+| `message` | Sanitized human-readable explanation; never include credentials or command environment values |
+| `retryable` | Whether retrying the same request may succeed without changing the request |
+
+Callers should preserve `code` and `retryable` when translating an error to an API response or Plan result. Unsupported operations and missing capabilities are rejected before the Adapter operation is called.
+
+### Capability identifiers
+
+Capabilities are per Adapter instance and are checked immediately before execution:
+
+| Capability | Operation |
+| --- | --- |
+| `discovery.interfaces` | Read interface identity, MAC, MTU and link state |
+| `discovery.addresses` | Read interface addresses |
+| `discovery.vlans` | Read VLAN interfaces and bridge VLAN membership |
+| `discovery.routes` | Read routing tables |
+| `state.read` | Read the Adapter's supported current state |
+| `config.backup` | Produce a configuration/runtime backup payload |
+| `config.validate` | Validate or preview a proposed configuration |
+| `config.apply` | Apply a configuration change |
+| `config.rollback` | Restore a supported prior configuration |
+| `config.verify` | Verify the resulting state |
+| `config.subscribe` | Receive pushed change notifications |
+
+The Linux Native Adapter currently advertises the discovery capabilities supported by installed `ip` / `bridge` commands. It reports `config.apply` and `config.rollback` only when it has `CAP_NET_ADMIN`, no Netplan configuration files are present, and `NetworkManager`, `systemd-networkd`, ConnMan, Wicked and the `networking` service are confirmed inactive (or confirmed not installed / masked) through systemd unit load and active states. If process privileges or service state cannot be inspected, change capabilities remain unavailable. Its runtime operations are limited to MTU and link-state changes; backup is a runtime `iproute2` snapshot. Its `subscribe` operation is unsupported, so authorized sources use bounded polling.
+
+The optional Ansible Runner currently advertises `config.validate`, `config.apply` and `config.verify` when the binary and configured root are available. Its check-mode Plan is run with `--check --diff`. Backup and rollback are not advertised until the configured playbook workflow can guarantee them.
+
+The `/api/v1/adapters` and `/api/v1/adapters/{adapter_id}/capabilities` endpoints expose the live registry and its current capability set. These endpoints are tenant-authenticated and require `adapters:read`.
+
+## Plan / Apply boundary for Agent 4
+
+Agent 4 owns user-facing Plan lifecycle, approvals, Plan digests, apply job state, and operational UI. It can use the `AdapterRegistry` and `DeviceAdapter` trait directly inside Core:
+
+1. Resolve the tenant-scoped Resource and selected Adapter.
+2. Check the relevant capability (`config.validate`, then `config.apply`, `config.verify`, and optionally `config.backup` / `config.rollback`). Reject unsupported capabilities before execution.
+3. Call `plan()` to obtain a non-mutating preview. Persist the preview, its inputs and preconditions in the Agent 4 Plan model.
+4. On approval, re-check the target Resource, Adapter capability, policy, Plan digest and preview preconditions. Do not reuse a stale approval.
+5. Call `apply()` with `ApplyAuthorization { approved: true, change_allowed: true }` only after those checks succeed. `change_allowed` must reflect a tenant and Resource scoped permission, not a Discovery read grant.
+6. Record the Adapter result or structured error on the execution. Call `verify()` only when `config.verify` is present. Keep partial failures and verification failures visible.
+7. Call `rollback()` only when `config.rollback` is present and the Plan policy explicitly authorizes the rollback. Load a backup through `device_discovery::get_config_backup` (or the protected backup API), verify its Adapter and Resource binding, then supply its `backup_payload` and explicit authorization. The Linux Adapter independently rejects a backup whose adapter ID or Resource ID does not match the request.
+
+The Adapter `apply` and `rollback` methods independently fail closed unless both authorization flags are true. The HTTP API in this Agent exposes Plan preview, verification and backup, but deliberately does not expose a generic Apply endpoint. Agent 4 should bind Apply to its Plan and approval lifecycle. Do not call an Adapter directly from an unauthenticated worker or treat `discovery_authorizations.config_change_allowed` as approval of a particular Plan.
+
+### Agent 4 hand-off for drift Plans
+
+`POST /api/v1/drift/{drift_id}/decision` with `{"action":"plan"}` creates a `device_plan_requests` row containing the tenant, Resource, Drift candidate, source Observation / Snapshot identifiers, JSON Pointer path, desired and observed values, and requester principal. The Drift status becomes `plan_requested`. Agent 4 can claim and translate this request into its own canonical Plan. The hand-off does not apply a change and does not mark Desired State as satisfied.
+
+## Authorized Discovery
+
+Discovery is opt-in per Resource. A tenant must have a Phase 1 Discovery source whose `driver` is a registered Adapter ID. An authorization then binds that source to one Resource and records:
+
+- allowed protocol identifiers and read capabilities;
+- an optional tenant-scoped credential reference;
+- polling interval (300 to 86,400 seconds; default one hour);
+- read permission and a separate configuration-change permission;
+- enabled state and the next scheduled run time.
+
+Creating an authorization validates the source, Resource, Adapter registration, selected capabilities and credential tenant. The read capabilities must be Discovery capabilities or `state.read`; configuration permissions cannot be added to the read capability list. The configuration-change flag requires a separate `devices:config` Resource policy grant. It is not by itself an Apply approval.
+
+The background scheduler wakes every 30 seconds, selects at most 20 due enabled authorizations at a time, runs a newly granted or re-enabled authorization on its next scheduler tick, then schedules later runs at the configured interval. No source is polled until an authorization is explicitly created. A failed run is recorded and still advances its next run time to avoid a tight retry loop. Adapters without push subscriptions use this scheduler; the minimum interval is five minutes.
+
+### Credential vault
+
+`device_credentials` stores only an AES-256-GCM encrypted JSON object and its 12-byte nonce. Tenant UUID is authenticated as AEAD additional data, preventing a ciphertext from being decrypted in another tenant. The encryption key is supplied out of band through one of:
+
+- `MARRON_CREDENTIAL_MASTER_KEY`: exactly 64 hexadecimal characters;
+- `MARRON_CREDENTIAL_MASTER_KEY_FILE`: a file containing that key, with Unix permissions `0600` or stricter.
+
+The key is never stored in PostgreSQL. If the key is absent, credential creation and credential-backed runs are unavailable. If it is malformed or the key file permissions are too broad, the vault is not initialized. Credential API responses return metadata only. Audit entries contain credential identifiers and type, never the encrypted or decrypted payload. A production deployment must manage and back up this key independently from database backups.
+
+Ansible credentials are passed through a temporary mode-`0600` extra-vars file and deleted after process completion. The Runner clears the inherited process environment and restores only `PATH`, `HOME`, `TMPDIR`, `LANG` and its two non-secret Ansible display settings. It removes values supplied in the credential object from captured output and masks lines that look sensitive. Playbooks should additionally use Ansible `no_log: true` for tasks that handle secrets. Do not print secrets from custom modules or callbacks.
+
+## Observation, Snapshot and Desired State
+
+Successful reads produce immutable `device_observations` and `device_snapshots`. An Observation records the authorization, Resource, Adapter, protocol, observation and receive times, success state, normalized facts, and optional sanitized error code/message. Successful observations get a Snapshot. Failed observations are stored with an empty normalized object and no Snapshot. Snapshots and observations are append-only at the database level.
+
+Normalized Linux facts currently contain:
+
+- interfaces, interface type/kind, ifindex, MAC address, MTU, link state, flags, master and parent;
+- addresses and prefixes from `ip -j address`;
+- routes from `ip -j route show table all`;
+- bridge VLAN membership from `bridge -j vlan show`;
+- derived VLAN, Bridge and Bond interface groups.
+
+The Adapter strips keys that look like passwords, secrets, tokens, credentials, private keys, authorization headers and API keys before facts are persisted. Payloads are bounded to 512 KiB. Error messages are also bounded and sanitized. High-frequency metrics are outside this model.
+
+`resource_desired_states` is a separate tenant-scoped, one-row-per-Resource record with a monotonically increasing version and the principal that last updated it. Desired State must be a JSON object under 512 KiB and may not contain credential-like keys. It changes only through the explicit Desired State API or the explicit Accept decision described below. Discovery never copies Observed State into Desired State automatically.
+
+## Drift decisions
+
+When a Resource has Desired State, each successful Snapshot is flattened to JSON Pointer paths and compared with the Desired State. A differing path becomes a tenant-scoped `drift_candidates` record with desired and observed values, source Observation and Snapshot IDs, first / last seen times, status and optional decision metadata. Equal values do not create a candidate. Candidates that are no longer different are marked `resolved`.
+
+`POST /api/v1/drift/{drift_id}/decision` supports:
+
+| Action | Effect |
+| --- | --- |
+| `accept` | Explicitly copies that observed value into Desired State and increments its version; a later successful read resolves the candidate |
+| `ignore` | Marks the candidate ignored; it remains visible and returns to pending if the compared values change |
+| `investigate` | Marks it for human investigation |
+| `plan` | Creates a `device_plan_requests` hand-off for Agent 4 and marks it `plan_requested` |
+
+All decisions require the caller's `discovery:manage` permission scoped to the Resource and are audited. They do not mutate Agent 1's Network Model. A future typed reconciliation workflow can use the same provenance identifiers and explicit review boundary.
+
+## HTTP API summary
+
+All listed routes require bearer authentication and tenant-scoped policy authorization. List routes return `{ "items": [...] }`; create routes return `201 Created`; normal reads and decisions return `200 OK`.
+
+| Route | Method | Policy action | Purpose |
+| --- | --- | --- | --- |
+| `/api/v1/adapters` | GET | `adapters:read` | List adapters and current capabilities |
+| `/api/v1/adapters/{adapter_id}/capabilities` | GET | `adapters:read` | Query one Adapter's capabilities |
+| `/api/v1/device-credentials` | POST | `discovery:manage` | Encrypt and store a credential, return metadata only |
+| `/api/v1/discovery/authorizations` | GET / POST | `discovery:read` / `discovery:manage` | List or grant per-Resource discovery |
+| `/api/v1/discovery/authorizations/{id}` | PATCH | `discovery:manage` on Resource | Disable/revoke or update interval/read/config permission |
+| `/api/v1/discovery/authorizations/{id}/run` | POST | `discovery:read` on Resource | Trigger one authorized read |
+| `/api/v1/resources/{id}/observations` | GET | `discovery:read` on Resource | List immutable observations |
+| `/api/v1/resources/{id}/snapshots` | GET | `discovery:read` on Resource | List immutable snapshots |
+| `/api/v1/resources/{id}/desired-state` | GET / PUT | `discovery:read` / `desired:write` | Read or set Desired State |
+| `/api/v1/resources/{id}/drift` | GET | `discovery:read` on Resource | List drift candidates |
+| `/api/v1/drift/{id}/decision` | POST | `discovery:manage` on Resource | Accept, Ignore, Investigate or request a Plan |
+| `/api/v1/resources/{id}/adapters/{adapter_id}/plan` | POST | `discovery:read`, `devices:plan` | Request an Adapter preview |
+| `/api/v1/resources/{id}/adapters/{adapter_id}/verify` | POST | `discovery:read`, `devices:verify` | Verify state through a capable Adapter |
+| `/api/v1/resources/{id}/adapters/{adapter_id}/backup` | POST | `discovery:read`, `devices:backup` | Store an immutable Adapter backup |
+| `/api/v1/resources/{id}/config-backups` | GET | `devices:backup` on Resource | List backup metadata |
+| `/api/v1/resources/{id}/config-backups/{backup_id}` | GET | `devices:backup` on Resource | Retrieve a tenant- and Resource-scoped backup payload for a Plan rollback |
+
+Adapter-specific `target` bodies are validated by the selected Adapter. Linux currently accepts `{"target":{"action":"set_mtu","interface":"eth0","mtu":1500}}` and `{"target":{"action":"set_link_state","interface":"eth0","state":"up"}}`. These requests go to Plan preview; direct API Apply is not exposed.
+
+## Migration and integration notes
+
+Migration 0009 is additive and creates only Device Adapter / Discovery tables. It follows Phase 1 migration 0006 in this branch. When Phase 2 branches are integrated, keep Agent 1's Network Model migration 0007 and Agent 2's IPAM migration 0008 before migration 0009, and preserve all existing migration files. The contract depends on the shared Resource / Relation identity and Agent 1's stable Interface / Port / VLAN identifiers without copying their tables.
+
+The current scheduler is process-local. Before running multiple Core replicas, add a database-backed claim/lease or equivalent single-run guarantee for due authorizations. Retention, event streaming and a durable job queue are future work; the current polling interval is intentionally conservative and no high-frequency metrics are collected.

@@ -12,7 +12,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
-use sea_orm::{DatabaseConnection, DbErr, RuntimeErr, SqlErr, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, RuntimeErr, SqlErr,
+    TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -21,19 +24,24 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::{
+    adapters::{self, AdapterRegistry, AdapterRequest, CapabilitySet},
     auth::{self, AuthContext},
+    device_discovery::{self, DeviceDiscoveryError},
     discovery::{self, DiscoveryError},
     jam::{self, JamError},
     maps::{self, CreateMap, CreateView, GraphLimits, MapError, UpsertLayoutItem},
     network::{self, NetworkError},
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
+    vault::CredentialVault,
 };
 
 #[derive(Clone)]
 struct AppState {
     db: DatabaseConnection,
     login_limiter: LoginRateLimiter,
+    adapters: AdapterRegistry,
+    credential_vault: Option<Arc<CredentialVault>>,
 }
 
 #[derive(Clone, Default)]
@@ -184,10 +192,29 @@ struct AgentList {
     items: Vec<jam::Agent>,
 }
 
+#[cfg(test)]
 pub fn router(db: DatabaseConnection) -> Router {
+    let adapters = adapters::default_registry();
+    let credential_vault = match CredentialVault::from_env() {
+        Ok(vault) => vault.map(Arc::new),
+        Err(message) => {
+            error!(%message, "credential vault is unavailable");
+            None
+        }
+    };
+    router_with_components(db, adapters, credential_vault)
+}
+
+pub fn router_with_components(
+    db: DatabaseConnection,
+    adapters: AdapterRegistry,
+    credential_vault: Option<Arc<CredentialVault>>,
+) -> Router {
     let state = AppState {
         db,
         login_limiter: LoginRateLimiter::default(),
+        adapters,
+        credential_vault,
     };
     let protected = Router::new()
         .route("/api/v1/auth/me", get(auth_me))
@@ -328,6 +355,64 @@ pub fn router(db: DatabaseConnection) -> Router {
         .route("/api/v1/policies", get(list_policies).post(create_policy))
         .route("/api/v1/policies/{policy_id}", delete(delete_policy))
         .route("/api/v1/audit", get(list_audit_events))
+        .route("/api/v1/adapters", get(list_adapters))
+        .route(
+            "/api/v1/adapters/{adapter_id}/capabilities",
+            get(get_adapter_capabilities),
+        )
+        .route("/api/v1/device-credentials", post(create_device_credential))
+        .route(
+            "/api/v1/discovery/authorizations",
+            get(list_discovery_authorizations).post(create_discovery_authorization),
+        )
+        .route(
+            "/api/v1/discovery/authorizations/{authorization_id}",
+            patch(update_discovery_authorization),
+        )
+        .route(
+            "/api/v1/discovery/authorizations/{authorization_id}/run",
+            post(run_discovery_authorization),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/observations",
+            get(list_device_observations),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/snapshots",
+            get(list_device_snapshots),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/desired-state",
+            get(get_resource_desired_state).put(put_resource_desired_state),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/drift",
+            get(list_resource_drift),
+        )
+        .route(
+            "/api/v1/drift/{drift_id}/decision",
+            post(decide_resource_drift),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/adapters/{adapter_id}/plan",
+            post(plan_device_change),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/adapters/{adapter_id}/verify",
+            post(verify_device_change),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/adapters/{adapter_id}/backup",
+            post(backup_device_config),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/config-backups",
+            get(list_resource_config_backups),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/config-backups/{backup_id}",
+            get(get_resource_config_backup),
+        )
         .route(
             "/api/v1/discovery/sources",
             get(list_sources).post(create_source),
@@ -2268,6 +2353,555 @@ async fn jam_capabilities(
         .await
         .map_err(|error| database_api_error(error, "commit Jam capability transaction failed"))?;
     Ok(Json(agent))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDeviceCredentialBody {
+    credential_type: String,
+    description: Option<String>,
+    credential: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdapterTargetBody {
+    target: serde_json::Value,
+}
+
+async fn list_adapters(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "adapters:read", None).await?;
+    let mut items = Vec::new();
+    for adapter in state.adapters.list() {
+        let capabilities = adapter.get_capabilities().await;
+        items.push(serde_json::json!({
+            "id": adapter.id(),
+            "available": !capabilities.0.is_empty(),
+            "capabilities": capabilities,
+        }));
+    }
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn get_adapter_capabilities(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(adapter_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "adapters:read", None).await?;
+    let capabilities = adapters::adapter_capabilities(&state.adapters, &adapter_id)
+        .await
+        .map_err(adapter_api_error)?;
+    Ok(Json(
+        serde_json::json!({"adapter_id": adapter_id, "available": !capabilities.0.is_empty(), "capabilities": capabilities}),
+    ))
+}
+
+async fn create_device_credential(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<CreateDeviceCredentialBody>,
+) -> Result<(StatusCode, Json<device_discovery::CredentialSummary>), ApiError> {
+    require_action(&state.db, &context, "discovery:manage", None).await?;
+    let vault = state.credential_vault.as_deref().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "credential vault is not configured".into(),
+        )
+    })?;
+    let summary = device_discovery::create_credential(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        input.credential_type,
+        input.description,
+        input.credential,
+        vault,
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        None,
+        "device_credential.created",
+        serde_json::json!({"credential_id": summary.id, "credential_type": summary.credential_type}),
+    ).await.map_err(|error| database_api_error(error, "audit credential creation failed"))?;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+async fn list_discovery_authorizations(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", None).await?;
+    let items = device_discovery::list_authorizations(
+        &state.db,
+        context.tenant_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(|error| database_api_error(error, "list discovery authorizations failed"))?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn create_discovery_authorization(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<device_discovery::CreateDiscoveryAuthorization>,
+) -> Result<(StatusCode, Json<device_discovery::DiscoveryAuthorization>), ApiError> {
+    require_action(&state.db, &context, "discovery:manage", None).await?;
+    let resource_id = input.resource_id;
+    let read_allowed = input.read_allowed.unwrap_or(true);
+    let config_change_allowed = input.config_change_allowed.unwrap_or(false);
+    if read_allowed {
+        require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    }
+    if config_change_allowed {
+        require_action(&state.db, &context, "devices:config", Some(resource_id)).await?;
+    }
+    let authorization = device_discovery::create_authorization(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        input,
+        &state.adapters,
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(authorization.resource_id),
+        "discovery.authorization_created",
+        serde_json::json!({"authorization_id": authorization.id, "source_id": authorization.source_id, "adapter_id": authorization.adapter_id, "capabilities": authorization.capabilities, "config_change_allowed": authorization.config_change_allowed}),
+    ).await.map_err(|error| database_api_error(error, "audit Discovery authorization failed"))?;
+    Ok((StatusCode::CREATED, Json(authorization)))
+}
+
+async fn update_discovery_authorization(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(authorization_id): Path<Uuid>,
+    Json(input): Json<device_discovery::UpdateDiscoveryAuthorization>,
+) -> Result<Json<device_discovery::DiscoveryAuthorization>, ApiError> {
+    let current =
+        device_discovery::get_authorization(&state.db, context.tenant_id, authorization_id)
+            .await
+            .map_err(device_discovery_api_error)?;
+    require_action(
+        &state.db,
+        &context,
+        "discovery:manage",
+        Some(current.resource_id),
+    )
+    .await?;
+    if input
+        .config_change_allowed
+        .unwrap_or(current.config_change_allowed)
+    {
+        require_action(
+            &state.db,
+            &context,
+            "devices:config",
+            Some(current.resource_id),
+        )
+        .await?;
+    }
+    let authorization = device_discovery::update_authorization(
+        &state.db,
+        context.tenant_id,
+        authorization_id,
+        input,
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(authorization.resource_id),
+        "discovery.authorization_updated",
+        serde_json::json!({"authorization_id": authorization.id, "enabled": authorization.enabled, "read_allowed": authorization.read_allowed, "config_change_allowed": authorization.config_change_allowed, "poll_interval_seconds": authorization.poll_interval_seconds}),
+    ).await.map_err(|error| database_api_error(error, "audit Discovery authorization update failed"))?;
+    Ok(Json(authorization))
+}
+
+async fn run_discovery_authorization(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(authorization_id): Path<Uuid>,
+) -> Result<Json<device_discovery::DiscoveryRunResult>, ApiError> {
+    let authorization =
+        device_discovery::get_authorization(&state.db, context.tenant_id, authorization_id)
+            .await
+            .map_err(device_discovery_api_error)?;
+    require_action(
+        &state.db,
+        &context,
+        "discovery:read",
+        Some(authorization.resource_id),
+    )
+    .await?;
+    let run = device_discovery::run_authorization(
+        &state.db,
+        context.tenant_id,
+        authorization_id,
+        &state.adapters,
+        state.credential_vault.as_deref(),
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(authorization.resource_id),
+        "discovery.device_run",
+        serde_json::json!({"authorization_id": authorization_id, "observation_id": run.observation.id, "success": run.observation.success, "drift_count": run.drift_count}),
+    ).await.map_err(|error| database_api_error(error, "audit Discovery execution failed"))?;
+    Ok(Json(run))
+}
+
+async fn list_device_observations(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(resource_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    let items = device_discovery::list_observations(
+        &state.db,
+        context.tenant_id,
+        resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(|error| database_api_error(error, "list device observations failed"))?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn list_device_snapshots(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(resource_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    let items = device_discovery::list_snapshots(
+        &state.db,
+        context.tenant_id,
+        resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(|error| database_api_error(error, "list device snapshots failed"))?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn get_resource_desired_state(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(resource_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    let desired = device_discovery::get_desired_state(&state.db, context.tenant_id, resource_id)
+        .await
+        .map_err(|error| database_api_error(error, "get Desired State failed"))?;
+    Ok(Json(desired.unwrap_or(serde_json::Value::Null)))
+}
+
+async fn put_resource_desired_state(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(resource_id): Path<Uuid>,
+    Json(input): Json<device_discovery::SetDesiredState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "desired:write", Some(resource_id)).await?;
+    let desired = device_discovery::set_desired_state(
+        &state.db,
+        context.tenant_id,
+        resource_id,
+        context.principal_id,
+        input.state,
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(resource_id),
+        "device.desired_state_updated",
+        serde_json::json!({"version": desired["version"]}),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Desired State update failed"))?;
+    Ok(Json(desired))
+}
+
+async fn list_resource_drift(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(resource_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    let items = device_discovery::list_drift(
+        &state.db,
+        context.tenant_id,
+        resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(|error| database_api_error(error, "list drift candidates failed"))?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn decide_resource_drift(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(drift_id): Path<Uuid>,
+    Json(input): Json<device_discovery::DriftDecision>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let drift = crate::entities::drift_candidate::Entity::find_by_id(drift_id)
+        .filter(crate::entities::drift_candidate::Column::TenantId.eq(context.tenant_id))
+        .one(&state.db)
+        .await
+        .map_err(|error| database_api_error(error, "load drift candidate failed"))?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "drift candidate not found".into()))?;
+    require_action(
+        &state.db,
+        &context,
+        "discovery:manage",
+        Some(drift.resource_id),
+    )
+    .await?;
+    let action = input.action.clone();
+    let result = device_discovery::decide_drift(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        drift_id,
+        input,
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(drift.resource_id),
+        "device.drift_decided",
+        serde_json::json!({"drift_id": drift_id, "action": action}),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit drift decision failed"))?;
+    Ok(Json(result))
+}
+
+async fn plan_device_change(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((resource_id, adapter_id)): Path<(Uuid, String)>,
+    Json(input): Json<AdapterTargetBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    require_action(&state.db, &context, "devices:plan", Some(resource_id)).await?;
+    let adapter = state
+        .adapters
+        .get(&adapter_id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "adapter not found".into()))?;
+    adapters::require_capability(adapter.as_ref(), "config.validate")
+        .await
+        .map_err(adapter_api_error)?;
+    let request = AdapterRequest {
+        tenant_id: context.tenant_id,
+        resource_id,
+        requested_capabilities: CapabilitySet::new(["config.validate"]),
+        protocols: Vec::new(),
+        target: input.target,
+        credential: None,
+    };
+    let result = adapter.plan(&request).await.map_err(adapter_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(resource_id),
+        "device.adapter_plan_previewed",
+        serde_json::json!({"adapter_id": adapter_id}),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Adapter plan preview failed"))?;
+    Ok(Json(
+        serde_json::json!({"adapter_id": adapter_id, "result": result}),
+    ))
+}
+
+async fn verify_device_change(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((resource_id, adapter_id)): Path<(Uuid, String)>,
+    Json(input): Json<AdapterTargetBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    require_action(&state.db, &context, "devices:verify", Some(resource_id)).await?;
+    let adapter = state
+        .adapters
+        .get(&adapter_id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "adapter not found".into()))?;
+    adapters::require_capability(adapter.as_ref(), "config.verify")
+        .await
+        .map_err(adapter_api_error)?;
+    let request = AdapterRequest {
+        tenant_id: context.tenant_id,
+        resource_id,
+        requested_capabilities: CapabilitySet::new(["state.read"]),
+        protocols: Vec::new(),
+        target: input.target,
+        credential: None,
+    };
+    let result = adapter.verify(&request).await.map_err(adapter_api_error)?;
+    Ok(Json(
+        serde_json::json!({"adapter_id": adapter_id, "result": result}),
+    ))
+}
+
+async fn list_resource_config_backups(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(resource_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "devices:backup", Some(resource_id)).await?;
+    let items = device_discovery::list_config_backups(
+        &state.db,
+        context.tenant_id,
+        resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(|error| database_api_error(error, "list configuration backups failed"))?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn get_resource_config_backup(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((resource_id, backup_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "devices:backup", Some(resource_id)).await?;
+    let backup =
+        device_discovery::get_config_backup(&state.db, context.tenant_id, resource_id, backup_id)
+            .await
+            .map_err(device_discovery_api_error)?;
+    Ok(Json(backup))
+}
+
+async fn backup_device_config(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((resource_id, adapter_id)): Path<(Uuid, String)>,
+    Json(input): Json<AdapterTargetBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    require_action(&state.db, &context, "devices:backup", Some(resource_id)).await?;
+    let adapter = state
+        .adapters
+        .get(&adapter_id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "adapter not found".into()))?;
+    adapters::require_capability(adapter.as_ref(), "config.backup")
+        .await
+        .map_err(adapter_api_error)?;
+    let request = AdapterRequest {
+        tenant_id: context.tenant_id,
+        resource_id,
+        requested_capabilities: CapabilitySet::new(["config.backup"]),
+        protocols: Vec::new(),
+        target: input.target,
+        credential: None,
+    };
+    let result = adapter
+        .backup_config(&request)
+        .await
+        .map_err(adapter_api_error)?;
+    let backup = device_discovery::create_config_backup(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        resource_id,
+        &adapter_id,
+        result.data.clone(),
+    )
+    .await
+    .map_err(device_discovery_api_error)?;
+    auth::append_audit(
+        &state.db,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(resource_id),
+        "device.config_backup_created",
+        serde_json::json!({"backup_id": backup["id"], "adapter_id": adapter_id}),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit configuration backup failed"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"backup": backup, "metadata": result.metadata})),
+    ))
+}
+
+fn adapter_api_error(error: adapters::AdapterError) -> ApiError {
+    let status = match error.code.as_str() {
+        "permission_denied" => StatusCode::FORBIDDEN,
+        "adapter_not_found" => StatusCode::NOT_FOUND,
+        "capability_unavailable"
+        | "unsupported_operation"
+        | "network_manager_conflict"
+        | "network_manager_unknown" => StatusCode::CONFLICT,
+        "timeout" => StatusCode::GATEWAY_TIMEOUT,
+        "ansible_unavailable" | "ansible_not_configured" | "command_not_found" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        "invalid_input" | "unsupported_configuration" | "invalid_credential" => {
+            StatusCode::BAD_REQUEST
+        }
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError(status, error.message)
+}
+
+fn device_discovery_api_error(error: DeviceDiscoveryError) -> ApiError {
+    match error {
+        DeviceDiscoveryError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),
+        DeviceDiscoveryError::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "discovery authorization or target not found".into(),
+        ),
+        DeviceDiscoveryError::Disabled => ApiError(
+            StatusCode::CONFLICT,
+            "discovery authorization is disabled".into(),
+        ),
+        DeviceDiscoveryError::NotAuthorized => ApiError(
+            StatusCode::FORBIDDEN,
+            "authorization does not allow this operation".into(),
+        ),
+        DeviceDiscoveryError::VaultUnavailable => ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "credential vault is not configured".into(),
+        ),
+        DeviceDiscoveryError::Adapter(error) => adapter_api_error(error),
+        DeviceDiscoveryError::Database(error) => {
+            database_api_error(error, "device discovery operation failed")
+        }
+    }
 }
 
 async fn require_action(

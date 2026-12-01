@@ -1,5 +1,7 @@
+pub mod adapters;
 mod auth;
 mod config;
+pub mod device_discovery;
 mod discovery;
 mod entities;
 mod httpapi;
@@ -17,6 +19,7 @@ mod migration_tests;
 mod network;
 mod relations;
 mod resources;
+pub mod vault;
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -50,13 +53,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("one-time bootstrap administrator created from environment configuration");
     }
 
+    let adapters = adapters::default_registry();
+    let credential_vault = match vault::CredentialVault::from_env() {
+        Ok(vault) => vault.map(std::sync::Arc::new),
+        Err(message) => {
+            tracing::error!(%message, "device credential vault is unavailable; credential-backed discovery is disabled");
+            None
+        }
+    };
+    device_discovery::start_polling(db.clone(), adapters.clone(), credential_vault.clone()).await;
+
     let listener = TcpListener::bind(config.listen_addr).await?;
     let address: SocketAddr = listener.local_addr()?;
     tracing::info!(%address, "Marron Core listening");
 
-    axum::serve(listener, httpapi::router(db))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        httpapi::router_with_components(db, adapters, credential_vault),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
