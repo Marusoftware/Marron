@@ -359,6 +359,7 @@ pub fn router(db: DatabaseConnection) -> Router {
         .route("/api/v1/jam/capabilities", put(jam_capabilities))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
+    let ipam_routes = crate::ipam_httpapi::router(state.db.clone());
     Router::new()
         .route("/healthz", get(liveness))
         .route("/readyz", get(readiness))
@@ -368,6 +369,7 @@ pub fn router(db: DatabaseConnection) -> Router {
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+        .merge(ipam_routes)
 }
 
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
