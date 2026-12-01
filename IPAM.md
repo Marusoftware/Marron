@@ -63,7 +63,7 @@ Unique or address-scope conflicts return `409`; invalid input returns `400`; ide
 
 Migration 0008 must run after Agent 1's 0007 network model migration, because it references `interfaces`, `l2_domains`, `vrfs`, and `interface_l2_domain_memberships`, as well as the `network_tenant_write_lock(uuid)` function. It is additive and has a reverse-order down migration. It adds a `(tenant_id,id)` unique index to Agent 1's resource-scoped VRF table so the IPAM tables can enforce same-tenant VRF foreign keys without duplicating VRF data.
 
-When combining Agent 1's branch, register `m20261202_000008_create_ipam` in `src/migration/mod.rs` immediately after `m20261202_000007_create_network_model`, and add that name to the ordered migration registry test. This branch keeps the network model migration under Agent 1's ownership; therefore the 0008 module is provided here but its registry entry must be applied after the 0007 branch is integrated.
+The integration branch registers `m20261202_000008_create_ipam` immediately after `m20261202_000007_create_network_model` in `src/migration/mod.rs`, and the ordered migration registry test includes both entries. Keep this order when adding later migrations because IPAM uses the Network Model's tenant write lock and Interface / L2Domain / VRF tables.
 
 ## Frontend integration
 

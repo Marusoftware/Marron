@@ -89,6 +89,7 @@ pub struct AdapterStepResult {
 pub struct AdapterExecutionRequest {
     pub plan_id: Uuid,
     pub plan_digest: String,
+    pub actor_principal_id: Uuid,
     pub plan: AdapterPlanRequest,
     pub preview: AdapterPlan,
     /// References only. The bridge resolves these against Agent 3's backup store.
@@ -175,11 +176,13 @@ pub trait OperationsAdapterBridge: Send + Sync {
     ) -> Result<AdapterExecutionReport, AdapterError>;
 }
 
-/// Used until the Agent 3 registry bridge is wired into the integrated Core.
-/// Every operation fails explicitly; no plan or apply is marked successful.
+/// Test-only fail-closed bridge for API unit tests that do not construct the
+/// production Adapter Registry. Every operation fails explicitly.
 #[derive(Default)]
+#[cfg(test)]
 pub struct UnavailableOperationsAdapterBridge;
 
+#[cfg(test)]
 #[async_trait]
 impl OperationsAdapterBridge for UnavailableOperationsAdapterBridge {
     async fn get_capabilities(
@@ -235,6 +238,7 @@ impl OperationsAdapterBridge for UnavailableOperationsAdapterBridge {
     }
 }
 
+#[cfg(test)]
 fn unavailable() -> AdapterError {
     AdapterError::Unavailable(
         "the shared Adapter Registry is not connected in this Core build".into(),

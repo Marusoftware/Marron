@@ -347,6 +347,7 @@ struct GroupKind {
 }
 #[derive(FromQueryResult)]
 struct GroupId {
+    #[allow(dead_code)]
     id: Uuid,
 }
 

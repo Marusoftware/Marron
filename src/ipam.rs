@@ -773,7 +773,7 @@ pub async fn list_ip_addresses(
         " GROUP BY address_row.id ORDER BY family(address_row.address), address_row.address, address_row.id LIMIT ${}",
         values.len()
     ));
-    Ok(select_all(db, &sql, values).await?)
+    select_all(db, &sql, values).await
 }
 
 pub async fn get_ip_address(
@@ -988,7 +988,7 @@ pub async fn list_ip_assignments(
         " ORDER BY family(address_row.address), address_row.address, assignment.created_at DESC LIMIT ${}",
         values.len()
     ));
-    Ok(select_all(db, &sql, values).await?)
+    select_all(db, &sql, values).await
 }
 
 pub async fn get_ip_assignment(

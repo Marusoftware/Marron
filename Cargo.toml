@@ -7,7 +7,6 @@ rust-version = "1.94"
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "query"] }
-async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

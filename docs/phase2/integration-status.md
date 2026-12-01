@@ -1,0 +1,82 @@
+# Phase 2 Integration Status
+
+**Reviewed:** 2026-12-02
+**Branch:** `codex/phase2-integration`
+
+This document records the integrated implementation and the verification completed on this branch. It is not a claim that every capability in the broader Phase 2 design is production-ready.
+
+## Merged workstreams
+
+| Branch | Integrated changes |
+| --- | --- |
+| `codex/phase2-network-model` | Shared network schema and API, Interface / Port / Binding, L2Domain / VRF / VLAN, cabling and map graph support |
+| `codex/phase2-ipam` | IPv4 / IPv6 Prefix / Address / Assignment APIs, scoped uniqueness and concurrency protection, special address groups, IPAM UI |
+| `codex/phase2-adapters-discovery` | Device Adapter registry, Linux Native and Ansible Runner, encrypted Credential Vault, authorized Discovery, Observation / Snapshot / Desired State / Drift / Backup |
+| `codex/phase2-operations-map` | Plan / Preview / Approval / Apply / Verify / Rollback, Resource Protections, map groups, integrated Svelte map and Operations UI |
+
+Agent implementation report files and authoritative PR metadata were not present in the local checkout. The branch commits and their changed-file lists were used for review. GitHub PR lookup was unavailable in this environment because the configured `gh` token was invalid and the GitHub API connection failed.
+
+## Migration order
+
+The Phase 2 migrations are registered in `src/migration/mod.rs` and covered by `src/migration_tests.rs`:
+
+1. `m20261202_000007_create_network_model` — `migrations/0007_network_model.sql`
+2. `m20261202_000008_create_ipam` — `migrations/0008_ipam.sql`
+3. `m20261202_000009_device_adapters_discovery` — `migrations/0009_device_adapters_discovery.sql`
+4. `m20261202_000010_create_operations` — `migrations/0010_operations.sql`
+5. `m20261202_000011_create_map_groups` — `migrations/0011_map_groups.sql`
+
+IPAM depends on the Network Model tables and the `network_tenant_write_lock(uuid)` function. Its omission from the IPAM branch's migration registry was corrected during integration. No duplicate tables for the same Phase 2 responsibility were found.
+
+## API inventory
+
+All API paths below are under `/api/v1`.
+
+| Area | Routes |
+| --- | --- |
+| Network Model | `/interfaces`, `/interfaces/{id}/port-binding`, `/ports`, `/interface-relations`, `/vrfs`, `/l2-domains`, `/l2-domains/{id}/vlans`, `/vlans`, `/interface-l2-domain-memberships`, `/bridge-vlan-memberships`, `/cables`, `/connections` |
+| IPAM | `/ipam/prefixes`, `/ipam/addresses`, `/ipam/assignments`, `/ipam/prefixes/{id}/usage`, `/ipam/search`, `/ipam/vrrp-groups`, `/ipam/anycast-groups`, `/ipam/multicast-groups` and their membership routes |
+| Adapter / Discovery | `/adapters`, `/adapters/{id}/capabilities`, `/device-credentials`, `/discovery/authorizations`, `/discovery/authorizations/{id}/run`, `/resources/{id}/observations`, `/resources/{id}/snapshots`, `/resources/{id}/desired-state`, `/resources/{id}/drift`, `/drift/{id}/decision`, `/resources/{id}/adapters/{adapter}/plan|verify|backup`, `/resources/{id}/config-backups` |
+| Operations | `/operations/plans`, `/operations/plans/{id}/preview|approvals|apply|verify|rollback`, `/operations/protections` |
+| Map Groups | `/map-views/{id}/groups`, `/map-groups/{id}`, `/map-groups/{id}/members` |
+
+The Core endpoints use bearer authentication and tenant / Resource-scoped Policy actions. IPAM endpoints have their own bearer and IPAM policy checks. Unsupported adapter capabilities are rejected by the Adapter layer.
+
+## Integration corrections
+
+- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 ordering.
+- Combined network, Adapter, credential-vault, and Operations state in `AppState` and preserved both router modules.
+- Removed a duplicate `async-trait` dependency key introduced by merging the Adapter branch.
+- Added `src/operations/adapter_bridge.rs` as the production `OperationsAdapterBridge`. It validates optional Discovery grants, resolves credentials at point of use, redacts results, persists the full Backup set atomically, and stops later Apply / Rollback steps after a failure.
+- Added the execution principal to `AdapterExecutionRequest` so Backup records can be attributed correctly.
+- Corrected Rust lint findings without suppressing failed tests.
+
+## Implemented with restrictions
+
+- Linux Native reads Interfaces, Addresses, Routes, and VLANs through `iproute2` / `bridge`. Runtime changes are limited to MTU and Link State. Apply / Rollback are exposed only when `CAP_NET_ADMIN` is available and network-manager state is confirmed unmanaged.
+- Ansible Runner supports Check Mode / Diff, Apply, Verify, and output redaction. It does not provide `state.read`, `config.backup`, or `config.rollback`, so it cannot complete the current Operations Plan lifecycle.
+- Operations plans are conservatively marked high risk (critical for a management-link shutdown) and require a separate approver. The bridge passes approval to an Adapter only after the Operations layer has validated the current digest and approval.
+- Discovery uses per-Resource authorization and bounded polling. The scheduler is process-local; a database Lease / Claim for multi-Core scheduling and push subscriptions are not implemented.
+- Map modes are overview, physical wiring, network, rack, Resource, and VLAN / L2Domain. Frontend has responsive breakpoints but no automated browser E2E suite.
+
+## Runtime and security requirements
+
+- The default Core Docker image is minimal Debian, runs as UID 10001, and does not include `iproute2`, `bridge`, or `ansible-playbook`. It does not share the host network namespace. The default Compose deployment is therefore not a host-network management runtime.
+- Credential-backed Discovery requires `MARRON_CREDENTIAL_MASTER_KEY` or `MARRON_CREDENTIAL_MASTER_KEY_FILE` with permissions no broader than `0600`. The key is external to PostgreSQL and must be backed up separately.
+- Do not grant broad container privileges or host networking solely to make Adapter capabilities appear. A host-level device agent and its trust boundary need separate design and review.
+- External SNMP / NETCONF / RESTCONF / gNMI / vendor adapters, Network Model auto-reconciliation, Core HA, Jam P2P, and DHCP / DNS integrations remain future work.
+
+## Verification
+
+| Command / Test | Result |
+| --- | --- |
+| `cargo fmt --check` | Passed |
+| `cargo check --all-targets --locked` | Passed |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --locked` | 39 passed, 0 failed, 2 PostgreSQL tests ignored by default |
+| `phase1_http_api_integration` | Passed on a disposable PostgreSQL 18 database |
+| `phase2_ipam_http_api_integration` | Passed on a separate disposable PostgreSQL 18 database, including concurrent duplicate allocation |
+| `npm run build` in `frontend/` | Passed |
+| `scripts/postgres-backup-restore-check.sh` | Passed on a disposable PostgreSQL 18 server |
+
+No live device settings were changed. Adapter tests use fake commands in temporary directories. Browser E2E, Operations API database integration tests, multi-Core scheduler behavior, and live-device Apply / Rollback remain unverified.

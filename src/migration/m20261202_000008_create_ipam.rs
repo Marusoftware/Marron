@@ -1,7 +1,6 @@
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
-#[allow(dead_code)] // Registered after Agent 1's Network Model migration is integrated.
 pub struct Migration;
 
 #[async_trait::async_trait]

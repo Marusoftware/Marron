@@ -30,9 +30,10 @@ maintenance protection from racing with an operation. A heartbeat renews the
 High or critical risk, missing backup, missing rollback support, and management
 connection risk require a second principal to approve. The plan creator cannot
 approve their own plan. Failed validations block Apply. Device calls are only
-made by the explicit Apply, Verify, or Rollback endpoint. The default Core router
-uses `UnavailableOperationsAdapterBridge`, which returns an unavailable error
-until the Agent 3 bridge is injected; it never fabricates a successful result.
+made by the explicit Apply, Verify, or Rollback endpoint. The production Core
+entry point injects `AdapterRegistryOperationsBridge`; missing adapters and
+missing capabilities fail closed. The unavailable bridge remains a test-only
+fallback.
 
 Apply stores backup references and the Plan Digest in the operation run. Backup
 payloads remain in Agent 3's tenant-scoped `device_config_backups` store. A
@@ -41,13 +42,15 @@ ID, then passes those payloads to the bridge in memory. Incomplete, missing, or
 cross-resource backup references block Rollback. Per-step results are retained
 and aggregate as succeeded, partial, or failed.
 
-## Agent 3 integration seam
+## Agent 3 integration
 
 The internal `OperationsAdapterBridge` is the orchestration-facing injection
 point in `src/operations/adapter.rs`. It is not a second public Adapter API. Its
 production implementation must use Agent 3's shared `AdapterRegistry`,
 `DeviceAdapter`, `AdapterRequest`, `AdapterResult`, `CapabilitySet`, and
-`ApplyAuthorization` contracts:
+`ApplyAuthorization` contracts. The production implementation is
+`src/operations/adapter_bridge.rs`, constructed by `src/main.rs` and injected
+through `httpapi::router_with_components`:
 
 | Operations bridge method | Agent 3 adapter operation |
 | --- | --- |
@@ -59,13 +62,28 @@ production implementation must use Agent 3's shared `AdapterRegistry`,
 | `verify` | `DeviceAdapter::verify` |
 | `rollback` | `DeviceAdapter::rollback` with the resolved original backup payload and approved `ApplyAuthorization` |
 
-Adapter calls are scoped to one Resource per `AdapterRequest`; the bridge
-aggregates results without losing failed or skipped steps. It must map explicit
-capability strings such as `config.backup`, `config.apply`, `config.verify`,
-and `config.rollback`, and pass the approval decision from the Operations
-workflow into `ApplyAuthorization`. The Agent 3 Rust implementation currently
-lives in its separate Phase 2 worktree, so this bridge is left injectable and
-unavailable by default until the branches are integrated.
+Adapter calls are scoped to one Resource per `AdapterRequest`. The bridge
+validates each optional Discovery Authorization against the current tenant,
+Resource, Adapter, enabled state and read grant. Backup, Apply and Rollback also
+require its configuration-change grant. Credentials are resolved only when an
+operation needs them, remain in memory, and are redacted from Adapter results.
+Apply resolves all Resource grants and credentials before the first device
+change. A failed Resource stops subsequent Apply / Rollback steps and records
+them as skipped. The complete pre-change Backup set is persisted in one database
+transaction. Operations still owns the independent policy checks, approval,
+digest, resource lease and execution state.
+
+The current bridge deliberately assigns `high` risk to its plans (or `critical`
+when a management link may be disabled), so Apply requires approval from a
+second principal. `ApplyAuthorization` is passed as approved only after the
+Operations workflow has validated that approval.
+
+The built-in Ansible Runner does not advertise `state.read`, `config.backup` or
+`config.rollback`. It can run its supported Playbook validation / Apply / Verify
+operations through the Adapter service, but it cannot currently complete the
+full Operations preview and rollback lifecycle. Linux Native exposes only the
+capabilities available in its runtime; Apply / Rollback additionally require
+`CAP_NET_ADMIN` and confirmed absence of competing network managers.
 
 `POST /operations/plans` accepts an optional `authorization_ids` object keyed
 by Resource UUID. Each value is that Resource's Discovery Authorization UUID.
@@ -145,6 +163,22 @@ npm install
 npm run build
 ```
 
-The Agent 3 bridge must be injected through `httpapi::router_with_adapter_bridge`
-when all Phase 2 modules are merged. Live-device Apply is not part of a test
-workflow; adapter tests must use an isolated fixture or a fail-closed fake.
+`cargo clippy --all-targets --locked -- -D warnings` is also part of the Rust
+verification. PostgreSQL integration tests require a disposable PostgreSQL 18
+database; the IPAM integration test includes the concurrent duplicate-allocation
+case. The frontend currently has a production build but no automated component
+or browser E2E test script.
+
+The default Core container is built from a minimal Debian image and runs as UID
+10001. It does not install `iproute2` / `bridge` or `ansible-playbook`, and the
+Compose file does not configure the credential master key. Therefore the
+default Compose deployment does not provide a ready-to-use host-network Adapter
+or credential-backed Discovery. A deployment must deliberately provide the
+required Adapter runtime, privileges / host network access, Ansible root and
+vault key. Do not grant broad host networking privileges merely to make a
+capability appear; use a separately reviewed device-agent design for that.
+
+Live-device Apply is not part of the automated test workflow. Adapter unit tests
+use temporary fake commands, and PostgreSQL integration tests use isolated
+databases. A production device Apply and recovery drill still require a human
+operator and an isolated maintenance window.

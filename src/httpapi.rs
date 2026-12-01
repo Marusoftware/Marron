@@ -32,14 +32,14 @@ use crate::{
     map_groups::{self, GroupError},
     maps::{self, CreateMap, CreateView, GraphLimits, MapError, UpsertLayoutItem},
     network::{self, NetworkError},
-    operations::{
-        self,
-        adapter::{OperationsAdapterBridge, UnavailableOperationsAdapterBridge},
-    },
+    operations::{self, adapter::OperationsAdapterBridge},
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
     vault::CredentialVault,
 };
+
+#[cfg(test)]
+use crate::operations::adapter::UnavailableOperationsAdapterBridge;
 
 #[derive(Clone)]
 struct AppState {

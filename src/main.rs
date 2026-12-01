@@ -65,7 +65,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     device_discovery::start_polling(db.clone(), adapters.clone(), credential_vault.clone()).await;
     let adapter_bridge = std::sync::Arc::new(
-        operations::adapter::UnavailableOperationsAdapterBridge,
+        operations::adapter_bridge::AdapterRegistryOperationsBridge::new(
+            db.clone(),
+            adapters.clone(),
+            credential_vault.clone(),
+        ),
     );
 
     let listener = TcpListener::bind(config.listen_addr).await?;

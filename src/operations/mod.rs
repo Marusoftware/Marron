@@ -5,6 +5,7 @@
 //! and audit events; it never shells out to a device or invents adapter results.
 
 pub mod adapter;
+pub mod adapter_bridge;
 
 use std::collections::BTreeMap;
 use std::time::Duration as StdDuration;
@@ -254,7 +255,7 @@ pub fn validate_create_plan(mut input: CreatePlan) -> Result<CreatePlan, Operati
     }
     input.resource_ids.sort_unstable();
     input.resource_ids.dedup();
-    if input.resource_ids.len() == 0 || !input.desired_state.is_object() {
+    if input.resource_ids.is_empty() || !input.desired_state.is_object() {
         return Err(OperationsError::Invalid(
             "desired_state must be a JSON object",
         ));
@@ -1379,6 +1380,7 @@ async fn start_run(
     let request = AdapterExecutionRequest {
         plan_id,
         plan_digest: digest,
+        actor_principal_id: principal_id,
         plan: request,
         preview: adapter_plan,
         backup_references: Vec::new(),
@@ -1440,6 +1442,7 @@ async fn start_run(
 
 #[derive(FromQueryResult)]
 struct PlanRunGuard {
+    #[allow(dead_code)]
     id: Uuid,
 }
 
@@ -1653,6 +1656,7 @@ async fn load_latest_backup_report(
         .map_err(|_| OperationsError::Conflict("the saved pre-change backup reference is invalid"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_run(
     db: &DatabaseConnection,
     tenant_id: Uuid,
