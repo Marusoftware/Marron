@@ -17,7 +17,13 @@ The Phase 1 foundation now includes:
 - Optional observer-only Jam enrollment, enrollment-token revocation, agent revocation, heartbeat, and capability reporting.
 - PostgreSQL custom-format backup and restore tooling with checksum manifests and an isolated recovery-check script.
 
-The initial tenant is the seeded `default` tenant. Tenant provisioning, OIDC/passkeys, distributed login throttling, actual network polling adapters, IPAM workflows, Plan/Preview/Apply, detailed rack/cable models, HA, and multi-Core coordination are not part of this Phase 1 slice. The backup/restore recovery-check script was executed successfully against an isolated PostgreSQL 18 container; it is still important to run it against the actual deployment database before relying on production recovery procedures.
+The initial tenant is the seeded `default` tenant. Tenant provisioning, OIDC/passkeys, distributed login throttling, actual network polling adapters, IPAM workflows, Plan/Preview/Apply, detailed rack elevations, HA, and multi-Core coordination are not part of this Phase 1 slice. Phase 2 Agent 1 has since added the base physical/logical network inventory described below; IP allocation workflows remain separate work. The backup/restore recovery-check script was executed successfully against an isolated PostgreSQL 18 container; it is still important to run it against the actual deployment database before relying on production recovery procedures.
+
+## Phase 2 network data model (Agent 1)
+
+Migration 0007 adds tenant-scoped Interfaces, physical Ports, optional Interface/Port bindings, typed InterfaceRelations, scoped VLAN records, L2Domains, resource-scoped VRFs, Bridge VLAN filtering memberships, and separate Cable / Connection records. It reuses the existing Resource registry. An Interface keeps its UUID when its physical Port binding is replaced. VLAN IDs are unique only within their Resource or Bridge scope; L2Domains and VRFs remain independent concepts.
+
+The schema, common Agent 2 IPAM contract, relation directions, and read/update API are documented in [the Phase 2 network model contract](docs/phase2/network-model-contract.md). The primary API groups are `/api/v1/interfaces`, `/api/v1/ports`, `/api/v1/interface-relations`, `/api/v1/vlans`, `/api/v1/l2-domains`, `/api/v1/vrfs`, `/api/v1/bridge-vlan-memberships`, `/api/v1/cables`, and `/api/v1/connections`. These routes require `network:read`, `network:write`, or `network:delete` policy grants.
 
 ## Run locally
 
@@ -74,7 +80,7 @@ curl --fail -X POST http://127.0.0.1:8080/api/v1/policies \
   -d '{"principal_id":"<user UUID>","resource_id":"<resource UUID>","action":"resources:read","effect":"allow"}'
 ```
 
-Set `resource_id` to `null` for a tenant-wide rule. A matching `deny` rule takes precedence over any `allow`, including the break-glass administrator bypass. Supported action families are `users:manage`, `resources:{read,write,delete}`, `relations:{read,write,delete}`, `maps:{read,write}`, `policies:{read,write}`, `audit:read`, `discovery:{read,manage,ingest,register}`, and Jam's observer-only `jam:{heartbeat,capabilities}`. Wildcard permissions are intentionally not accepted.
+Set `resource_id` to `null` for a tenant-wide rule. A matching `deny` rule takes precedence over any `allow`, including the break-glass administrator bypass. Supported action families are `users:manage`, `resources:{read,write,delete}`, `relations:{read,write,delete}`, `network:{read,write,delete}`, `maps:{read,write}`, `policies:{read,write}`, `audit:read`, `discovery:{read,manage,ingest,register}`, and Jam's observer-only `jam:{heartbeat,capabilities}`. Wildcard permissions are intentionally not accepted.
 
 All `/api/v1` routes are authenticated except `POST /api/v1/auth/login` and the one-time `POST /api/v1/jam/enroll` endpoint. `/healthz` and `/readyz` are intentionally public. The main protected endpoint groups are:
 
@@ -82,6 +88,7 @@ All `/api/v1` routes are authenticated except `POST /api/v1/auth/login` and the 
 | --- | --- |
 | Auth and users | `/auth/me`, `/auth/logout`, `/users` |
 | Resources and Relations | `/resources`, `/relations` |
+| Network inventory | `/interfaces`, `/ports`, `/interface-relations`, `/vlans`, `/l2-domains`, `/vrfs`, `/bridge-vlan-memberships`, `/cables`, `/connections` |
 | Maps | `/maps`, `/maps/{map_id}/views`, `/map-views/{view_id}/layout`, `/maps/{map_id}/views/{view_id}/graph` |
 | Authorization and audit | `/policies`, `/audit` |
 | Discovery | `/discovery/sources`, `/discovery/candidates`, and their observation/registration routes |

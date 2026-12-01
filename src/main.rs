@@ -10,6 +10,7 @@ pub mod maps;
 mod migration;
 #[cfg(test)]
 mod migration_tests;
+mod network;
 mod relations;
 mod resources;
 

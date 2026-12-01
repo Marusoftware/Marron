@@ -51,7 +51,7 @@ Resources have a stable UUID, tenant scope, kind, name, lifecycle, and timestamp
 
 The first migration creates the shared Resource registry. The follow-up migration adds typed Relation records with same-tenant foreign keys, explicit physical/logical scope, and duplicate/self-link constraints. Relation kinds remain extensible text values; detailed cable endpoints and specialized resource tables will be added with their first concrete use cases.
 
-IP addresses, prefixes, VLANs, and allocation state belong to the built-in IPAM module and relate to Resources through explicit assignments. PostgreSQL `inet`/`cidr` types are the leading storage choice. Address-space overlap and allocation invariants require dedicated design before the IPAM implementation.
+IP addresses, prefixes, pools, and allocation state belong to the built-in IPAM module and relate to the network inventory through explicit assignments. VLAN records belong to the network inventory and can be mapped into L2Domains. PostgreSQL `inet`/`cidr` types are the leading storage choice. Address-space overlap and allocation invariants require dedicated design before the IPAM implementation.
 
 ## ADR 0003: Phase 1 completion scope and security baseline
 
@@ -80,15 +80,15 @@ Jam remains optional and is represented as a separate non-human principal. Initi
 
 Discovery is read-only. Observed facts retain their source, receive/observation times, freshness, and payload version; failed or missing observations never delete or rewrite Resource identity or Relations. High-frequency metrics are excluded. Discovery candidates require explicit registration into the managed Resource registry.
 
-Basic maps are persisted views over shared Resources and Relations, with per-view layout kept separate from Resource data. Map edges are derived from Relations. Rack elevations, cable endpoint modeling, IPAM workflows, Desired State, Plan / Preview / Apply / Verify, approvals, work tickets, and physical changes are Phase 2 or later.
+Basic maps are persisted views over shared Resources and Relations, with per-view layout kept separate from Resource data. Map edges are derived from Relations. Detailed rack elevations, IPAM allocation workflows, Desired State, Plan / Preview / Apply / Verify, approvals, work tickets, and physical changes are Phase 2 or later.
 
 Backup and restore use PostgreSQL logical dumps including schema and migration history. A restore must target a new, empty database and be verified by comparing application-visible data and performing a post-restore write. The recovery-check script has been executed successfully against an isolated PostgreSQL 18 container; repeat the check against the actual deployment database and storage before treating production recovery as validated. HA and multi-instance migration coordination are not part of Phase 1.
 
 ## Unresolved design questions
 
 - Exact Resource kind registry, lifecycle transitions, and tenant bootstrap model.
-- Relation cardinality and endpoint rules; physical Cable / endpoint model and port identity.
-- IPAM address-space/VRF model, prefix overlap policy, allocation transaction strategy, and VLAN scope.
+- Additional Relation cardinality and endpoint rules beyond the initial network edge constraints.
+- IPAM address-space model, prefix overlap policy, and allocation transaction strategy.
 - Tenant creation/provisioning lifecycle; the current bootstrap and API operate on the seeded `default` tenant.
 - Durable/distributed login rate limiting; the current Core throttle is process-local and should be combined with ingress protection.
 - Tenant isolation guarantees and backup encryption/key custody.
