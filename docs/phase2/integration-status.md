@@ -14,7 +14,7 @@ This document records the integrated implementation and the verification complet
 | `codex/phase2-adapters-discovery` | Device Adapter registry, Linux Native and Ansible Runner, encrypted Credential Vault, authorized Discovery, Observation / Snapshot / Desired State / Drift / Backup |
 | `codex/phase2-operations-map` | Plan / Preview / Approval / Apply / Verify / Rollback, Resource Protections, map groups, integrated Svelte map and Operations UI |
 
-Agent implementation report files and authoritative PR metadata were not present in the local checkout. The branch commits and their changed-file lists were used for review. GitHub PR lookup was unavailable in this environment because the configured `gh` token was invalid and the GitHub API connection failed.
+The integrated code is proposed for review in [Marron PR #2](https://github.com/Marusoftware/Marron/pull/2). This PR is not a release approval; it must not be merged without the maintainer's final review.
 
 ## Migration order
 
@@ -49,6 +49,8 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 - Removed a duplicate `async-trait` dependency key introduced by merging the Adapter branch.
 - Added `src/operations/adapter_bridge.rs` as the production `OperationsAdapterBridge`. It validates optional Discovery grants, resolves credentials at point of use, redacts results, persists the full Backup set atomically, and stops later Apply / Rollback steps after a failure.
 - Added the execution principal to `AdapterExecutionRequest` so Backup records can be attributed correctly.
+- Allowed a successfully verified Plan to enter Rollback while its original Plan digest and complete pre-change backups remain valid.
+- Added a PostgreSQL-backed Operations HTTP integration test covering Plan creation, Preview, separate-principal approval, Apply, Verify, Rollback after Verify, response redaction, and Plan listing. The test uses a fake Adapter bridge and does not change a live device.
 - Corrected Rust lint findings without suppressing failed tests.
 
 ## Implemented with restrictions
@@ -73,10 +75,11 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 | `cargo fmt --check` | Passed |
 | `cargo check --all-targets --locked` | Passed |
 | `cargo clippy --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --locked` | 39 passed, 0 failed, 2 PostgreSQL tests ignored by default |
+| `cargo test --locked` | 39 passed, 0 failed, 3 PostgreSQL tests ignored by default |
 | `phase1_http_api_integration` | Passed on a disposable PostgreSQL 18 database |
-| `phase2_ipam_http_api_integration` | Passed on a separate disposable PostgreSQL 18 database, including concurrent duplicate allocation |
+| `phase2_ipam_http_api_integration` | Passed on the disposable PostgreSQL 18 server, including concurrent duplicate allocation |
+| `phase2_operations_http_api_integration` | Passed on the same disposable PostgreSQL 18 server; covers Plan / Preview / separate approval / Apply / Verify / Rollback and confirms raw backup payloads are not returned |
 | `npm run build` in `frontend/` | Passed |
 | `scripts/postgres-backup-restore-check.sh` | Passed on a disposable PostgreSQL 18 server |
 
-No live device settings were changed. Adapter tests use fake commands in temporary directories. Browser E2E, Operations API database integration tests, multi-Core scheduler behavior, and live-device Apply / Rollback remain unverified.
+No live device settings were changed. Adapter tests use fake commands in temporary directories, and the Operations HTTP integration uses a fake Adapter bridge. Browser E2E, multi-Core scheduler behavior, and live-device Apply / Rollback remain unverified.

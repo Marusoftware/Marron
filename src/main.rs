@@ -19,6 +19,8 @@ mod migration;
 mod migration_tests;
 mod network;
 mod operations;
+#[cfg(test)]
+mod operations_integration_tests;
 mod relations;
 mod resources;
 pub mod vault;

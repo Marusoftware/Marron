@@ -1324,7 +1324,7 @@ async fn start_run(
         ),
         "rollback" => matches!(
             details.plan.status.as_str(),
-            "applied" | "partially_applied" | "verification_failed" | "failed"
+            "applied" | "partially_applied" | "verified" | "verification_failed" | "failed"
         ),
         _ => false,
     };

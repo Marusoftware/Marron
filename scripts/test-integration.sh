@@ -38,4 +38,12 @@ if [[ -z "$port" ]] || ! docker exec "$container" pg_isready -U marron -d marron
 fi
 
 export MARRON_TEST_DATABASE_URL="postgres://marron:marron-test-only@127.0.0.1:${port}/marron?sslmode=disable"
-cargo test --locked phase1_http_api_integration -- --ignored --nocapture
+
+# Keep all PostgreSQL-backed suites on this one disposable server. Each suite
+# creates uniquely named tenants/resources and never uses the Compose volume.
+for test_name in \
+  phase1_http_api_integration \
+  phase2_ipam_http_api_integration \
+  phase2_operations_http_api_integration; do
+  cargo test --locked "$test_name" -- --ignored --nocapture
+done
