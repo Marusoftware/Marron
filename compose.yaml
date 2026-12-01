@@ -4,6 +4,21 @@ services:
     environment:
       MARRON_LISTEN_ADDR: "0.0.0.0:8080"
       MARRON_DATABASE_URL: "postgres://marron:marron@db:5432/marron?sslmode=disable"
+      MARRON_BOOTSTRAP_USERNAME_FILE: "/run/marron-bootstrap/username"
+      MARRON_BOOTSTRAP_PASSWORD_FILE: "/run/marron-bootstrap/password"
+    volumes:
+      - type: bind
+        source: ./.secrets/bootstrap-username
+        target: /run/marron-bootstrap/username
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.secrets/bootstrap-password
+        target: /run/marron-bootstrap/password
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

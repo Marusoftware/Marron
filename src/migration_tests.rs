@@ -21,6 +21,10 @@ mod tests {
             [
                 "m20261201_000001_create_core",
                 "m20261201_000002_create_relations",
+                "m20261201_000003_create_maps",
+                "m20261201_000004_create_security",
+                "m20261201_000005_create_discovery_jam",
+                "m20261201_000006_phase1_user_audit_hardening",
             ]
         );
     }

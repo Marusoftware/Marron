@@ -1,0 +1,1109 @@
+//! PostgreSQL-backed HTTP integration coverage for the Phase 1 API.
+//!
+//! Run with `MARRON_TEST_DATABASE_URL` set to a disposable PostgreSQL database:
+//! `cargo test --locked -- --ignored phase1_http_api_integration`.
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+    response::Response,
+};
+use chrono::{Duration, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectOptions, Database, EntityTrait, QueryFilter, Set,
+};
+use sea_orm_migration::MigratorTrait;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    auth::{self, CreatePolicyRule},
+    entities::{bearer_session, local_user, principal, tenant},
+    httpapi,
+    migration::Migrator,
+};
+
+struct Identity {
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    session_id: Uuid,
+    token: String,
+}
+
+async fn create_identity(db: &sea_orm::DatabaseConnection, slug: &str) -> Identity {
+    let now = Utc::now();
+    let tenant_id = Uuid::new_v4();
+    tenant::ActiveModel {
+        id: Set(tenant_id),
+        slug: Set(format!("{slug}-{}", Uuid::new_v4().simple())),
+        name: Set(format!("Integration {slug}")),
+        created_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .expect("create integration tenant");
+
+    let principal_id = Uuid::new_v4();
+    let principal_model = principal::Model {
+        id: principal_id,
+        tenant_id,
+        kind: "user".into(),
+        is_system_admin: false,
+        created_at: now,
+    };
+    principal::ActiveModel {
+        id: Set(principal_id),
+        tenant_id: Set(tenant_id),
+        kind: Set("user".into()),
+        is_system_admin: Set(false),
+        created_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .expect("create integration principal");
+    local_user::ActiveModel {
+        principal_id: Set(principal_id),
+        username: Set(format!("{slug}-{}", Uuid::new_v4().simple())),
+        // These sessions are issued directly; this is intentionally not a
+        // password hash and is never used by the login endpoint.
+        password_hash: Set("integration-test-session-only".into()),
+        disabled_at: Set(None),
+        created_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .expect("create integration local user");
+
+    let session = auth::issue_session(db, &principal_model)
+        .await
+        .expect("issue integration session");
+    let session_id = bearer_session::Entity::find()
+        .filter(bearer_session::Column::PrincipalId.eq(principal_id))
+        .one(db)
+        .await
+        .expect("find integration session")
+        .expect("integration session exists")
+        .id;
+    Identity {
+        tenant_id,
+        principal_id,
+        session_id,
+        token: session.access_token,
+    }
+}
+
+async fn grant_all_phase1_actions(db: &sea_orm::DatabaseConnection, identity: &Identity) {
+    const ACTIONS: &[&str] = &[
+        "users:manage",
+        "resources:read",
+        "resources:write",
+        "resources:delete",
+        "relations:read",
+        "relations:write",
+        "relations:delete",
+        "maps:read",
+        "maps:write",
+        "policies:read",
+        "policies:write",
+        "audit:read",
+        "discovery:read",
+        "discovery:manage",
+        "discovery:ingest",
+        "discovery:register",
+        "jam:manage",
+    ];
+    for action in ACTIONS {
+        auth::create_policy_rule(
+            db,
+            identity.tenant_id,
+            CreatePolicyRule {
+                principal_id: identity.principal_id,
+                resource_id: None,
+                action: (*action).into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+}
+
+async fn request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    payload: Option<Value>,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = if let Some(payload) = payload {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(payload.to_string())
+    } else {
+        Body::empty()
+    };
+    app.clone()
+        .oneshot(builder.body(body).expect("build API request"))
+        .await
+        .expect("execute API request")
+}
+
+async fn json_body(response: Response) -> Value {
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read API response body");
+    serde_json::from_slice(&bytes).expect("decode API JSON response")
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase1_http_api_integration() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations");
+    let app = httpapi::router(db.clone());
+
+    // Public and protected boundaries, followed by default-deny behavior.
+    let response = request(&app, Method::GET, "/healthz", None, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(&app, Method::GET, "/api/v1/resources", None, None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let owner = create_identity(&db, "owner").await;
+    let other = create_identity(&db, "other").await;
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/resources",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    grant_all_phase1_actions(&db, &owner).await;
+    grant_all_phase1_actions(&db, &other).await;
+
+    // User management, password/session invalidation, and explicit deny.
+    let response = request(&app, Method::GET, "/api/v1/users", Some(&owner.token), None).await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let managed_username = format!("managed-{}", Uuid::new_v4().simple());
+    let original_password = "original-integration-password";
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&owner.token),
+        Some(json!({"username":managed_username,"password":original_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let managed_user = json_body(response).await;
+    let managed_principal_id = managed_user["principal_id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&owner.token),
+        Some(json!({"username":managed_username,"password":original_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&owner.token),
+        Some(json!({"username":"invalid-password","password":"short"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"username":managed_username,"password":original_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let managed_login = json_body(response).await;
+    let managed_token = managed_login["access_token"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/users/{managed_principal_id}"),
+        Some(&owner.token),
+        Some(json!({"disabled":true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&managed_token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"username":managed_username,"password":original_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/users/{managed_principal_id}"),
+        Some(&owner.token),
+        Some(json!({"disabled":false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"username":managed_username,"password":original_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let managed_token_after_enable = json_body(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replacement_password = "replacement-integration-password";
+    let response = request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{managed_principal_id}/password"),
+        Some(&owner.token),
+        Some(json!({"password":replacement_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&managed_token_after_enable),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({"username":managed_username,"password":replacement_password})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", owner.principal_id),
+        Some(&owner.token),
+        Some(json!({"disabled":true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/policies",
+        Some(&owner.token),
+        Some(json!({
+            "principal_id":owner.principal_id,
+            "resource_id":null,
+            "action":"resources:read",
+            "effect":"deny"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let deny_policy = json_body(response).await;
+    let deny_policy_id = deny_policy["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/resources",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/policies",
+        Some(&owner.token),
+        Some(json!({
+            "principal_id":other.principal_id,
+            "resource_id":null,
+            "action":"resources:read",
+            "effect":"deny"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/policies",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert!(
+        !json_body(response).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/policies/{deny_policy_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/policies/{deny_policy_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Resource CRUD, validation, list bounds, and delete protection by FKs.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/resources",
+        Some(&owner.token),
+        Some(json!({"kind":"server", "name":"node-a"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let resource_a = json_body(response).await;
+    let resource_a_id = resource_a["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/resources",
+        Some(&owner.token),
+        Some(json!({"kind":"", "name":"invalid"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/resources?limit=0",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/resources",
+        Some(&owner.token),
+        Some(json!({"kind":"switch", "name":"switch-a"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let resource_b = json_body(response).await;
+    let resource_b_id = resource_b["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/resources/{resource_a_id}"),
+        Some(&owner.token),
+        Some(json!({"name":"node-a-renamed"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["name"], "node-a-renamed");
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/resources/{resource_a_id}"),
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/resources",
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        0
+    );
+
+    // Relation CRUD and cross-tenant endpoint rejection.
+    let relation_payload = json!({
+        "source_resource_id": resource_a_id,
+        "target_resource_id": resource_b_id,
+        "kind": "connected_to",
+        "plane": "physical"
+    });
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/relations",
+        Some(&owner.token),
+        Some(relation_payload.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let relation = json_body(response).await;
+    let relation_id = relation["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/relations",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/relations",
+        Some(&owner.token),
+        Some(relation_payload),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/relations",
+        Some(&owner.token),
+        Some(json!({
+            "source_resource_id": resource_a_id,
+            "target_resource_id": resource_a_id,
+            "kind": "loop",
+            "plane": "physical"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/relations",
+        Some(&other.token),
+        Some(json!({
+            "source_resource_id": resource_a_id,
+            "target_resource_id": resource_b_id,
+            "kind": "cross_tenant",
+            "plane": "logical"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/relations/{relation_id}"),
+        Some(&owner.token),
+        Some(json!({"kind":"uplink"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/resources/{resource_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // Map, view, layout, and graph; every object remains tenant-scoped.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/maps",
+        Some(&owner.token),
+        Some(json!({"name":"network", "description":"integration graph"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let map = json_body(response).await;
+    let map_id = map["id"].as_str().unwrap().to_owned();
+    let response = request(&app, Method::GET, "/api/v1/maps", Some(&owner.token), None).await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/maps/{map_id}/views"),
+        Some(&owner.token),
+        Some(json!({"name":"default", "kind":"topology"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let view = json_body(response).await;
+    let view_id = view["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/maps/{map_id}/views"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/map-views/{view_id}/layout"),
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"x":12.5,"y":-3.0,"pinned":true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/map-views/{view_id}/layout"),
+        Some(&owner.token),
+        Some(json!({"resource_id":Uuid::new_v4(),"x":1.0,"y":1.0,"pinned":false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/maps/{map_id}/views/{view_id}/graph?resource_limit=0"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/maps/{map_id}/views/{view_id}/graph"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let graph = json_body(response).await;
+    assert_eq!(graph["resources"].as_array().unwrap().len(), 2);
+    assert_eq!(graph["relations"].as_array().unwrap().len(), 1);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/maps/{map_id}/views/{view_id}/graph"),
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(&app, Method::GET, "/api/v1/maps", Some(&other.token), None).await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        0
+    );
+
+    // Discovery is observational until an explicit, one-time registration.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/discovery/sources",
+        Some(&owner.token),
+        Some(json!({"name":"lab-scan", "driver":"manual"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let source = json_body(response).await;
+    let source_id = source["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/discovery/sources",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let observed_at = Utc::now().to_rfc3339();
+    let observation_payload = json!({
+        "external_id":"device-001",
+        "kind":"server",
+        "name":"discovered-node",
+        "observed_at":observed_at,
+        "freshness_seconds":300,
+        "payload_version":"1",
+        "facts":{"management_ip":"192.0.2.10"}
+    });
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discovery/sources/{source_id}/observations"),
+        Some(&owner.token),
+        Some(json!({
+            "external_id":"bad-freshness",
+            "kind":"server",
+            "name":"bad",
+            "observed_at":Utc::now().to_rfc3339(),
+            "freshness_seconds":0,
+            "payload_version":"1",
+            "facts":{}
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discovery/sources/{}/observations", Uuid::new_v4()),
+        Some(&owner.token),
+        Some(observation_payload.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discovery/sources/{source_id}/observations"),
+        Some(&owner.token),
+        Some(observation_payload),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let observed = json_body(response).await;
+    let candidate_id = observed["candidate"]["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/discovery/candidates",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discovery/candidates/{candidate_id}/observations"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/discovery/candidates/{candidate_id}/observations"),
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discovery/candidates/{candidate_id}/register"),
+        Some(&other.token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discovery/candidates/{candidate_id}/register"),
+        Some(&owner.token),
+        Some(json!({"name":"managed-discovered-node"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/discovery/candidates/{candidate_id}/register"),
+        Some(&owner.token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // Jam enrollment is one-shot, sessions are observer-only, and revocation
+    // invalidates the agent's already-issued bearer session.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enrollments",
+        Some(&owner.token),
+        Some(json!({"name":"invalid-ttl", "ttl_seconds":1})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enroll",
+        None,
+        Some(json!({"enrollment_token":"not-a-token"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enrollments",
+        Some(&owner.token),
+        Some(json!({"name":"jam-integration-agent", "ttl_seconds":600})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let enrollment = json_body(response).await;
+    let enrollment_token = enrollment["enrollment_token"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enroll",
+        None,
+        Some(json!({"enrollment_token":enrollment_token})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let enrolled = json_body(response).await;
+    assert_eq!(enrolled["observer_only"], true);
+    let jam_token = enrolled["session"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let jam_principal_id = enrolled["session"]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/jam/agents",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enroll",
+        None,
+        Some(json!({"enrollment_token":enrollment["enrollment_token"]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/heartbeat",
+        Some(&jam_token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::PUT,
+        "/api/v1/jam/capabilities",
+        Some(&jam_token),
+        Some(json!({"capabilities":{"discovery":"passive"},"capability_version":"1"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::PUT,
+        "/api/v1/jam/capabilities",
+        Some(&jam_token),
+        Some(json!({"capabilities":[],"capability_version":"1"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/resources",
+        Some(&jam_token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/heartbeat",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/jam/agents/{jam_principal_id}"),
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/jam/agents/{jam_principal_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/heartbeat",
+        Some(&jam_token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/jam/agents/{jam_principal_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // A separate unused enrollment can be revoked; it then cannot be consumed.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enrollments",
+        Some(&owner.token),
+        Some(json!({"name":"revoked-before-use"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let revoke_enrollment = json_body(response).await;
+    let revoke_id = revoke_enrollment["id"].as_str().unwrap().to_owned();
+    let revoke_token = revoke_enrollment["enrollment_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/jam/enrollments/{revoke_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/jam/enroll",
+        None,
+        Some(json!({"enrollment_token":revoke_token})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/jam/enrollments/{revoke_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Expired sessions are rejected at middleware; logout revokes immediately.
+    let expired = create_identity(&db, "expired").await;
+    let session = bearer_session::Entity::find_by_id(expired.session_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: bearer_session::ActiveModel = session.into();
+    active.created_at = Set(Utc::now() - Duration::minutes(1));
+    active.expires_at = Set(Utc::now() - Duration::seconds(1));
+    active.update(&db).await.unwrap();
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&expired.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = request(&app, Method::GET, "/api/v1/audit", Some(&owner.token), None).await;
+    let audit = json_body(response).await;
+    assert!(
+        audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["event_type"] == "resource.created" })
+    );
+
+    // Delete child rows before parents; related Resources remain protected.
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/relations/{relation_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/relations/{relation_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/map-views/{view_id}/layout/{resource_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/maps/{map_id}/views/{view_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/maps/{map_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/resources/{resource_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/resources/{resource_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/auth/logout",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    db.close().await.expect("close integration database");
+}

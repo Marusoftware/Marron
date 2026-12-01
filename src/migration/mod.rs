@@ -1,5 +1,9 @@
 pub mod m20261201_000001_create_core;
 pub mod m20261201_000002_create_relations;
+pub mod m20261201_000003_create_maps;
+pub mod m20261201_000004_create_security;
+pub mod m20261201_000005_create_discovery_jam;
+pub mod m20261201_000006_phase1_user_audit_hardening;
 
 use sea_orm_migration::prelude::*;
 
@@ -11,6 +15,10 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20261201_000001_create_core::Migration),
             Box::new(m20261201_000002_create_relations::Migration),
+            Box::new(m20261201_000003_create_maps::Migration),
+            Box::new(m20261201_000004_create_security::Migration),
+            Box::new(m20261201_000005_create_discovery_jam::Migration),
+            Box::new(m20261201_000006_phase1_user_audit_hardening::Migration),
         ]
     }
 }

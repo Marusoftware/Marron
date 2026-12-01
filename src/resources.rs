@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
@@ -40,17 +40,30 @@ pub struct CreateResource {
     pub name: String,
 }
 
-pub async fn create(db: &DatabaseConnection, input: CreateResource) -> Result<Resource, DbErr> {
-    let tenant = tenant::Entity::find()
-        .filter(tenant::Column::Slug.eq("default"))
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateResource {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+}
+
+pub async fn create(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    input: CreateResource,
+) -> Result<Resource, DbErr> {
+    if tenant::Entity::find_by_id(tenant_id)
         .one(db)
         .await?
-        .ok_or_else(|| DbErr::RecordNotFound("default tenant".into()))?;
+        .is_none()
+    {
+        return Err(DbErr::RecordNotFound("tenant".into()));
+    }
 
     let now = Utc::now();
     let model = resource::ActiveModel {
         id: Set(Uuid::new_v4()),
-        tenant_id: Set(tenant.id),
+        tenant_id: Set(tenant_id),
         kind: Set(input.kind),
         name: Set(input.name),
         lifecycle: Set("registered".into()),
@@ -63,16 +76,11 @@ pub async fn create(db: &DatabaseConnection, input: CreateResource) -> Result<Re
     Ok(model.into())
 }
 
-pub async fn list(db: &DatabaseConnection, limit: u64) -> Result<Vec<Resource>, DbErr> {
-    let tenant_id = tenant::Entity::find()
-        .select_only()
-        .column(tenant::Column::Id)
-        .filter(tenant::Column::Slug.eq("default"))
-        .into_tuple::<Uuid>()
-        .one(db)
-        .await?
-        .ok_or_else(|| DbErr::RecordNotFound("default tenant".into()))?;
-
+pub async fn list(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    limit: u64,
+) -> Result<Vec<Resource>, DbErr> {
     let models = resource::Entity::find()
         .filter(resource::Column::TenantId.eq(tenant_id))
         .order_by_desc(resource::Column::CreatedAt)
@@ -82,6 +90,75 @@ pub async fn list(db: &DatabaseConnection, limit: u64) -> Result<Vec<Resource>, 
         .await?;
 
     Ok(models.into_iter().map(Into::into).collect())
+}
+
+pub async fn get(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_id: Uuid,
+) -> Result<Option<Resource>, DbErr> {
+    Ok(resource::Entity::find_by_id(resource_id)
+        .filter(resource::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+        .map(Into::into))
+}
+
+pub async fn update(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_id: Uuid,
+    input: UpdateResource,
+) -> Result<Option<Resource>, DbErr> {
+    let input = validate_update(input).map_err(|message| DbErr::Custom(message.into()))?;
+    let Some(model) = resource::Entity::find_by_id(resource_id)
+        .filter(resource::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut active: resource::ActiveModel = model.into();
+    if let Some(kind) = input.kind {
+        active.kind = Set(kind);
+    }
+    if let Some(name) = input.name {
+        active.name = Set(name);
+    }
+    active.updated_at = Set(Utc::now());
+    Ok(Some(active.update(db).await?.into()))
+}
+
+pub async fn delete(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_id: Uuid,
+) -> Result<bool, DbErr> {
+    let result = resource::Entity::delete_many()
+        .filter(resource::Column::TenantId.eq(tenant_id))
+        .filter(resource::Column::Id.eq(resource_id))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected > 0)
+}
+
+fn validate_update(mut input: UpdateResource) -> Result<UpdateResource, &'static str> {
+    if let Some(kind) = &mut input.kind {
+        *kind = kind.trim().to_owned();
+        if kind.is_empty() || kind.chars().count() > 100 {
+            return Err("kind must be between 1 and 100 characters");
+        }
+    }
+    if let Some(name) = &mut input.name {
+        *name = name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > 255 {
+            return Err("name must be between 1 and 255 characters");
+        }
+    }
+    if input.kind.is_none() && input.name.is_none() {
+        return Err("at least one of kind or name must be supplied");
+    }
+    Ok(input)
 }
 
 pub fn validate(mut input: CreateResource) -> Result<CreateResource, &'static str> {

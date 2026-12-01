@@ -1,6 +1,12 @@
+mod auth;
 mod config;
+mod discovery;
 mod entities;
 mod httpapi;
+#[cfg(test)]
+mod httpapi_integration_tests;
+mod jam;
+pub mod maps;
 mod migration;
 #[cfg(test)]
 mod migration_tests;
@@ -32,6 +38,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::connect(options).await?;
 
     migration::Migrator::up(&db, None).await?;
+
+    let bootstrap_created =
+        auth::bootstrap_admin(&db, config.bootstrap_username, config.bootstrap_password).await?;
+    if bootstrap_created {
+        tracing::warn!("one-time bootstrap administrator created from environment configuration");
+    }
 
     let listener = TcpListener::bind(config.listen_addr).await?;
     let address: SocketAddr = listener.local_addr()?;

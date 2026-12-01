@@ -1,12 +1,12 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, RuntimeErr, Set,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::entities::{relation, resource, tenant};
+use crate::entities::{relation, resource};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,6 +31,13 @@ pub struct CreateRelation {
     pub target_resource_id: Uuid,
     pub kind: String,
     pub plane: RelationPlane,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRelation {
+    pub kind: Option<String>,
+    pub plane: Option<RelationPlane>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,19 +93,14 @@ impl From<DbErr> for CreateError {
 }
 
 pub async fn create(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
     input: CreateRelation,
 ) -> Result<Relation, CreateError> {
     let input = validate(input).map_err(CreateError::Invalid)?;
 
-    let tenant = tenant::Entity::find()
-        .filter(tenant::Column::Slug.eq("default"))
-        .one(db)
-        .await?
-        .ok_or_else(|| CreateError::Database(DbErr::RecordNotFound("default tenant".into())))?;
-
     let endpoints = resource::Entity::find()
-        .filter(resource::Column::TenantId.eq(tenant.id))
+        .filter(resource::Column::TenantId.eq(tenant_id))
         .filter(resource::Column::Id.is_in([input.source_resource_id, input.target_resource_id]))
         .all(db)
         .await?;
@@ -108,7 +110,7 @@ pub async fn create(
 
     let plane = input.plane.as_str();
     if relation::Entity::find()
-        .filter(relation::Column::TenantId.eq(tenant.id))
+        .filter(relation::Column::TenantId.eq(tenant_id))
         .filter(relation::Column::SourceResourceId.eq(input.source_resource_id))
         .filter(relation::Column::TargetResourceId.eq(input.target_resource_id))
         .filter(relation::Column::Kind.eq(input.kind.clone()))
@@ -123,7 +125,7 @@ pub async fn create(
     let now = Utc::now();
     let model = relation::ActiveModel {
         id: Set(Uuid::new_v4()),
-        tenant_id: Set(tenant.id),
+        tenant_id: Set(tenant_id),
         source_resource_id: Set(input.source_resource_id),
         target_resource_id: Set(input.target_resource_id),
         kind: Set(input.kind),
@@ -157,16 +159,11 @@ fn is_duplicate_relation(error: &DbErr) -> bool {
         .is_some_and(|db_error| db_error.constraint() == Some("relations_unique"))
 }
 
-pub async fn list(db: &DatabaseConnection, limit: u64) -> Result<Vec<Relation>, DbErr> {
-    let tenant_id = tenant::Entity::find()
-        .select_only()
-        .column(tenant::Column::Id)
-        .filter(tenant::Column::Slug.eq("default"))
-        .into_tuple::<Uuid>()
-        .one(db)
-        .await?
-        .ok_or_else(|| DbErr::RecordNotFound("default tenant".into()))?;
-
+pub async fn list(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    limit: u64,
+) -> Result<Vec<Relation>, DbErr> {
     let models = relation::Entity::find()
         .filter(relation::Column::TenantId.eq(tenant_id))
         .order_by_desc(relation::Column::CreatedAt)
@@ -176,6 +173,64 @@ pub async fn list(db: &DatabaseConnection, limit: u64) -> Result<Vec<Relation>, 
         .await?;
 
     Ok(models.into_iter().map(Into::into).collect())
+}
+
+pub async fn update(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    relation_id: Uuid,
+    input: UpdateRelation,
+) -> Result<Option<Relation>, CreateError> {
+    let input = validate_update(input).map_err(CreateError::Invalid)?;
+    let Some(model) = relation::Entity::find_by_id(relation_id)
+        .filter(relation::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut active: relation::ActiveModel = model.into();
+    if let Some(kind) = input.kind {
+        active.kind = Set(kind);
+    }
+    if let Some(plane) = input.plane {
+        active.plane = Set(plane.as_str().into());
+    }
+    active.updated_at = Set(Utc::now());
+    let model = active.update(db).await.map_err(|error| {
+        if is_duplicate_relation(&error) {
+            CreateError::Duplicate
+        } else {
+            CreateError::Database(error)
+        }
+    })?;
+    Ok(Some(model.into()))
+}
+
+pub async fn delete(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    relation_id: Uuid,
+) -> Result<bool, DbErr> {
+    let result = relation::Entity::delete_many()
+        .filter(relation::Column::TenantId.eq(tenant_id))
+        .filter(relation::Column::Id.eq(relation_id))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected > 0)
+}
+
+fn validate_update(mut input: UpdateRelation) -> Result<UpdateRelation, &'static str> {
+    if let Some(kind) = &mut input.kind {
+        *kind = kind.trim().to_owned();
+        if kind.is_empty() || kind.chars().count() > 100 {
+            return Err("kind must be between 1 and 100 characters");
+        }
+    }
+    if input.kind.is_none() && input.plane.is_none() {
+        return Err("at least one of kind or plane must be supplied");
+    }
+    Ok(input)
 }
 
 #[cfg(test)]
