@@ -7,6 +7,8 @@ pub mod m20261201_000006_phase1_user_audit_hardening;
 pub mod m20261202_000007_create_network_model;
 pub mod m20261202_000008_create_ipam;
 pub mod m20261202_000009_device_adapters_discovery;
+pub mod m20261202_000010_create_operations;
+pub mod m20261202_000011_create_map_groups;
 
 use sea_orm_migration::prelude::*;
 
@@ -25,6 +27,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000007_create_network_model::Migration),
             Box::new(m20261202_000008_create_ipam::Migration),
             Box::new(m20261202_000009_device_adapters_discovery::Migration),
+            Box::new(m20261202_000010_create_operations::Migration),
+            Box::new(m20261202_000011_create_map_groups::Migration),
         ]
     }
 }

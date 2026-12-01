@@ -29,8 +29,13 @@ use crate::{
     device_discovery::{self, DeviceDiscoveryError},
     discovery::{self, DiscoveryError},
     jam::{self, JamError},
+    map_groups::{self, GroupError},
     maps::{self, CreateMap, CreateView, GraphLimits, MapError, UpsertLayoutItem},
     network::{self, NetworkError},
+    operations::{
+        self,
+        adapter::{OperationsAdapterBridge, UnavailableOperationsAdapterBridge},
+    },
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
     vault::CredentialVault,
@@ -42,6 +47,7 @@ struct AppState {
     login_limiter: LoginRateLimiter,
     adapters: AdapterRegistry,
     credential_vault: Option<Arc<CredentialVault>>,
+    adapter_bridge: Arc<dyn OperationsAdapterBridge>,
 }
 
 #[derive(Clone, Default)]
@@ -202,19 +208,26 @@ pub fn router(db: DatabaseConnection) -> Router {
             None
         }
     };
-    router_with_components(db, adapters, credential_vault)
+    router_with_components(
+        db,
+        adapters,
+        credential_vault,
+        Arc::new(UnavailableOperationsAdapterBridge),
+    )
 }
 
 pub fn router_with_components(
     db: DatabaseConnection,
     adapters: AdapterRegistry,
     credential_vault: Option<Arc<CredentialVault>>,
+    adapter_bridge: Arc<dyn OperationsAdapterBridge>,
 ) -> Router {
     let state = AppState {
         db,
         login_limiter: LoginRateLimiter::default(),
         adapters,
         credential_vault,
+        adapter_bridge,
     };
     let protected = Router::new()
         .route("/api/v1/auth/me", get(auth_me))
@@ -352,6 +365,22 @@ pub fn router_with_components(
             "/api/v1/maps/{map_id}/views/{view_id}/graph",
             get(get_map_graph),
         )
+        .route(
+            "/api/v1/map-views/{view_id}/groups",
+            get(list_map_groups).post(create_map_group),
+        )
+        .route(
+            "/api/v1/map-groups/{group_id}",
+            get(get_map_group).delete(delete_map_group),
+        )
+        .route(
+            "/api/v1/map-groups/{group_id}/members",
+            post(add_map_group_member),
+        )
+        .route(
+            "/api/v1/map-groups/{group_id}/members/{member_id}",
+            delete(remove_map_group_member),
+        )
         .route("/api/v1/policies", get(list_policies).post(create_policy))
         .route("/api/v1/policies/{policy_id}", delete(delete_policy))
         .route("/api/v1/audit", get(list_audit_events))
@@ -412,6 +441,42 @@ pub fn router_with_components(
         .route(
             "/api/v1/resources/{resource_id}/config-backups/{backup_id}",
             get(get_resource_config_backup),
+        )
+        .route(
+            "/api/v1/operations/plans",
+            get(list_operation_plans).post(create_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/plans/{plan_id}",
+            get(get_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/plans/{plan_id}/preview",
+            post(preview_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/plans/{plan_id}/approvals",
+            post(approve_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/plans/{plan_id}/apply",
+            post(apply_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/plans/{plan_id}/verify",
+            post(verify_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/plans/{plan_id}/rollback",
+            post(rollback_operation_plan),
+        )
+        .route(
+            "/api/v1/operations/protections",
+            get(list_resource_protections).post(create_resource_protection),
+        )
+        .route(
+            "/api/v1/operations/protections/{protection_id}",
+            delete(release_resource_protection),
         )
         .route(
             "/api/v1/discovery/sources",
@@ -1943,6 +2008,98 @@ async fn delete_map(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_map_groups(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(view_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "maps:read", None).await?;
+    let items = map_groups::list_groups(&state.db, context.tenant_id, view_id)
+        .await
+        .map_err(map_group_api_error)?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+async fn create_map_group(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(view_id): Path<Uuid>,
+    Json(input): Json<map_groups::CreateGroup>,
+) -> Result<(StatusCode, Json<map_groups::GroupDetails>), ApiError> {
+    require_action(&state.db, &context, "maps:write", None).await?;
+    let group = map_groups::create_group(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        view_id,
+        input,
+    )
+    .await
+    .map_err(map_group_api_error)?;
+    Ok((StatusCode::CREATED, Json(group)))
+}
+
+async fn get_map_group(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(group_id): Path<Uuid>,
+) -> Result<Json<map_groups::GroupDetails>, ApiError> {
+    require_action(&state.db, &context, "maps:read", None).await?;
+    let group = map_groups::get_group(&state.db, context.tenant_id, group_id)
+        .await
+        .map_err(map_group_api_error)?;
+    Ok(Json(group))
+}
+
+async fn add_map_group_member(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(group_id): Path<Uuid>,
+    Json(input): Json<map_groups::AddMember>,
+) -> Result<Json<map_groups::GroupDetails>, ApiError> {
+    require_action(&state.db, &context, "maps:write", None).await?;
+    let group = map_groups::add_member(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        group_id,
+        input,
+    )
+    .await
+    .map_err(map_group_api_error)?;
+    Ok(Json(group))
+}
+
+async fn remove_map_group_member(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((group_id, member_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "maps:write", None).await?;
+    map_groups::remove_member(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        group_id,
+        member_id,
+    )
+    .await
+    .map_err(map_group_api_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_map_group(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(group_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "maps:write", None).await?;
+    map_groups::delete_group(&state.db, context.tenant_id, context.principal_id, group_id)
+        .await
+        .map_err(map_group_api_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_policies(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -2032,6 +2189,314 @@ async fn list_audit_events(
         .await
         .map_err(|error| database_api_error(error, "list audit events failed"))?;
     Ok(Json(AuditList { items }))
+}
+
+async fn list_operation_plans(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<operations::PlanList>, ApiError> {
+    require_action(&state.db, &context, "operations:read", None).await?;
+    let items = operations::list_plans(&state.db, context.tenant_id, parse_limit(query.limit)?)
+        .await
+        .map_err(operations_api_error)?;
+    Ok(Json(operations::PlanList { items }))
+}
+
+async fn create_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<operations::CreatePlan>,
+) -> Result<(StatusCode, Json<operations::PlanDetails>), ApiError> {
+    require_resource_actions(&state.db, &context, "operations:plan", &input.resource_ids).await?;
+    require_resource_actions(&state.db, &context, "discovery:read", &input.resource_ids).await?;
+    let plan = operations::create_plan(&state.db, context.tenant_id, context.principal_id, input)
+        .await
+        .map_err(operations_api_error)?;
+    Ok((StatusCode::CREATED, Json(plan)))
+}
+
+async fn get_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(plan_id): Path<Uuid>,
+) -> Result<Json<operations::PlanDetails>, ApiError> {
+    require_action(&state.db, &context, "operations:read", None).await?;
+    let plan = operations::get_plan(&state.db, context.tenant_id, plan_id)
+        .await
+        .map_err(operations_api_error)?;
+    Ok(Json(plan))
+}
+
+async fn preview_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(plan_id): Path<Uuid>,
+) -> Result<Json<operations::PlanDetails>, ApiError> {
+    let existing = operations::get_plan(&state.db, context.tenant_id, plan_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "operations:plan",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "discovery:read",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(&state.db, &context, "devices:plan", &existing.resource_ids).await?;
+    let plan = operations::preview_plan(
+        &state.db,
+        state.adapter_bridge.as_ref(),
+        context.tenant_id,
+        context.principal_id,
+        plan_id,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(Json(plan))
+}
+
+async fn approve_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(plan_id): Path<Uuid>,
+    Json(input): Json<operations::ApprovePlan>,
+) -> Result<Json<operations::PlanDetails>, ApiError> {
+    let existing = operations::get_plan(&state.db, context.tenant_id, plan_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "operations:approve",
+        &existing.resource_ids,
+    )
+    .await?;
+    let plan = operations::approve_plan(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        plan_id,
+        input,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(Json(plan))
+}
+
+async fn apply_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(plan_id): Path<Uuid>,
+    Json(input): Json<operations::ExecutePlan>,
+) -> Result<Json<operations::ExecutionResponse>, ApiError> {
+    let existing = operations::get_plan(&state.db, context.tenant_id, plan_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "operations:apply",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "discovery:read",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(&state.db, &context, "devices:apply", &existing.resource_ids).await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "devices:config",
+        &existing.resource_ids,
+    )
+    .await?;
+    if existing.plan.backup_supported {
+        require_resource_actions(
+            &state.db,
+            &context,
+            "devices:backup",
+            &existing.resource_ids,
+        )
+        .await?;
+    }
+    let result = operations::apply_plan(
+        &state.db,
+        state.adapter_bridge.as_ref(),
+        context.tenant_id,
+        context.principal_id,
+        plan_id,
+        input,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(Json(result))
+}
+
+async fn verify_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(plan_id): Path<Uuid>,
+    Json(input): Json<operations::ExecutePlan>,
+) -> Result<Json<operations::ExecutionResponse>, ApiError> {
+    let existing = operations::get_plan(&state.db, context.tenant_id, plan_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "operations:verify",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "devices:verify",
+        &existing.resource_ids,
+    )
+    .await?;
+    let result = operations::verify_plan(
+        &state.db,
+        state.adapter_bridge.as_ref(),
+        context.tenant_id,
+        context.principal_id,
+        plan_id,
+        input,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(Json(result))
+}
+
+async fn rollback_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(plan_id): Path<Uuid>,
+    Json(input): Json<operations::ExecutePlan>,
+) -> Result<Json<operations::ExecutionResponse>, ApiError> {
+    let existing = operations::get_plan(&state.db, context.tenant_id, plan_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "operations:rollback",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "discovery:read",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(&state.db, &context, "devices:apply", &existing.resource_ids).await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "devices:config",
+        &existing.resource_ids,
+    )
+    .await?;
+    require_resource_actions(
+        &state.db,
+        &context,
+        "devices:backup",
+        &existing.resource_ids,
+    )
+    .await?;
+    let result = operations::rollback_plan(
+        &state.db,
+        state.adapter_bridge.as_ref(),
+        context.tenant_id,
+        context.principal_id,
+        plan_id,
+        input,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(Json(result))
+}
+
+async fn list_resource_protections(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "operations:read", None).await?;
+    let items = operations::list_protections(
+        &state.db,
+        context.tenant_id,
+        false,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+async fn create_resource_protection(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<operations::CreateProtection>,
+) -> Result<(StatusCode, Json<operations::ResourceProtection>), ApiError> {
+    require_action(
+        &state.db,
+        &context,
+        "operations:protect",
+        Some(input.resource_id),
+    )
+    .await?;
+    let protection =
+        operations::create_protection(&state.db, context.tenant_id, context.principal_id, input)
+            .await
+            .map_err(operations_api_error)?;
+    Ok((StatusCode::CREATED, Json(protection)))
+}
+
+async fn release_resource_protection(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(protection_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let protection = operations::get_protection(&state.db, context.tenant_id, protection_id)
+        .await
+        .map_err(|error| database_api_error(error, "load resource protection failed"))?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "resource protection not found".into(),
+            )
+        })?;
+    require_action(
+        &state.db,
+        &context,
+        "operations:protect",
+        Some(protection.resource_id),
+    )
+    .await?;
+    operations::release_protection(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        protection_id,
+    )
+    .await
+    .map_err(operations_api_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_sources(
@@ -2923,6 +3388,24 @@ async fn require_action(
     }
 }
 
+async fn require_resource_actions(
+    db: &DatabaseConnection,
+    context: &AuthContext,
+    action: &str,
+    resource_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    if resource_ids.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "operation has no target resources".into(),
+        ));
+    }
+    for resource_id in resource_ids {
+        require_action(db, context, action, Some(*resource_id)).await?;
+    }
+    Ok(())
+}
+
 fn discovery_api_error(error: DiscoveryError) -> ApiError {
     match error {
         DiscoveryError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
@@ -2952,6 +3435,48 @@ fn jam_api_error(error: JamError) -> ApiError {
             "invalid or expired enrollment token".into(),
         ),
         JamError::Database(error) => database_api_error(error, "Jam operation failed"),
+    }
+}
+
+fn operations_api_error(error: operations::OperationsError) -> ApiError {
+    match error {
+        operations::OperationsError::Invalid(message) => {
+            ApiError(StatusCode::BAD_REQUEST, message.into())
+        }
+        operations::OperationsError::NotFound => {
+            ApiError(StatusCode::NOT_FOUND, "Operations record not found".into())
+        }
+        operations::OperationsError::Conflict(message) => {
+            ApiError(StatusCode::CONFLICT, message.into())
+        }
+        operations::OperationsError::Protected(resource_id, reason) => ApiError(
+            StatusCode::CONFLICT,
+            format!("resource {resource_id} is protected: {reason}"),
+        ),
+        operations::OperationsError::MissingCapability(capability) => ApiError(
+            StatusCode::CONFLICT,
+            format!("required capability is unavailable: {capability}"),
+        ),
+        operations::OperationsError::Adapter(error) => {
+            ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+        }
+        operations::OperationsError::Database(database_error) => {
+            database_api_error(database_error, "Operations request failed")
+        }
+    }
+}
+
+fn map_group_api_error(error: GroupError) -> ApiError {
+    match error {
+        GroupError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        GroupError::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "map group or member not found".into(),
+        ),
+        GroupError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        GroupError::Database(database_error) => {
+            database_api_error(database_error, "map group operation failed")
+        }
     }
 }
 

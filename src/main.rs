@@ -12,11 +12,13 @@ mod ipam_httpapi;
 #[cfg(test)]
 mod ipam_integration_tests;
 mod jam;
+mod map_groups;
 pub mod maps;
 mod migration;
 #[cfg(test)]
 mod migration_tests;
 mod network;
+mod operations;
 mod relations;
 mod resources;
 pub mod vault;
@@ -62,6 +64,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     device_discovery::start_polling(db.clone(), adapters.clone(), credential_vault.clone()).await;
+    let adapter_bridge = std::sync::Arc::new(
+        operations::adapter::UnavailableOperationsAdapterBridge,
+    );
 
     let listener = TcpListener::bind(config.listen_addr).await?;
     let address: SocketAddr = listener.local_addr()?;
@@ -69,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     axum::serve(
         listener,
-        httpapi::router_with_components(db, adapters, credential_vault),
+        httpapi::router_with_components(db, adapters, credential_vault, adapter_bridge),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;

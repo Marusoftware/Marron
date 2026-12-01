@@ -28,6 +28,8 @@ mod tests {
                 "m20261202_000007_create_network_model",
                 "m20261202_000008_create_ipam",
                 "m20261202_000009_device_adapters_discovery",
+                "m20261202_000010_create_operations",
+                "m20261202_000011_create_map_groups",
             ]
         );
     }
