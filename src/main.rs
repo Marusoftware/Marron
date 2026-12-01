@@ -1,0 +1,81 @@
+mod auth;
+mod config;
+mod discovery;
+mod entities;
+mod httpapi;
+#[cfg(test)]
+mod httpapi_integration_tests;
+mod jam;
+pub mod maps;
+mod migration;
+#[cfg(test)]
+mod migration_tests;
+mod relations;
+mod resources;
+
+use std::{net::SocketAddr, time::Duration};
+
+use sea_orm::{ConnectOptions, Database};
+use sea_orm_migration::MigratorTrait;
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = config::Config::from_env()?;
+    let filter = EnvFilter::try_new(&config.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .init();
+
+    let mut options = ConnectOptions::new(config.database_url);
+    options
+        .max_connections(10)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options).await?;
+
+    migration::Migrator::up(&db, None).await?;
+
+    let bootstrap_created =
+        auth::bootstrap_admin(&db, config.bootstrap_username, config.bootstrap_password).await?;
+    if bootstrap_created {
+        tracing::warn!("one-time bootstrap administrator created from environment configuration");
+    }
+
+    let listener = TcpListener::bind(config.listen_addr).await?;
+    let address: SocketAddr = listener.local_addr()?;
+    tracing::info!(%address, "Marron Core listening");
+
+    axum::serve(listener, httpapi::router(db))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install termination signal handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
+}

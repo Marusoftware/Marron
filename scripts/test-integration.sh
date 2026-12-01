@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Run the PostgreSQL-backed HTTP integration suite against a fresh, disposable
+# PostgreSQL 18 container. This script never uses the project's Compose volumes
+# or an existing Marron database.
+
+command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
+command -v cargo >/dev/null || { echo "cargo is required" >&2; exit 1; }
+
+container="marron-integration-test-$$-${RANDOM}"
+cleanup() {
+  docker rm -f "$container" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+docker run --rm -d \
+  --name "$container" \
+  -e POSTGRES_USER=marron \
+  -e POSTGRES_PASSWORD=marron-test-only \
+  -e POSTGRES_DB=marron \
+  -p 127.0.0.1::5432 \
+  postgres:18-alpine >/dev/null
+
+port=""
+for _ in $(seq 1 60); do
+  port="$(docker port "$container" 5432/tcp 2>/dev/null | awk -F: 'NR == 1 {print $NF}')"
+  if [[ -n "$port" ]] && docker exec "$container" pg_isready -U marron -d marron >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
+if [[ -z "$port" ]] || ! docker exec "$container" pg_isready -U marron -d marron >/dev/null 2>&1; then
+  echo "temporary PostgreSQL did not become ready" >&2
+  docker logs "$container" >&2 || true
+  exit 1
+fi
+
+export MARRON_TEST_DATABASE_URL="postgres://marron:marron-test-only@127.0.0.1:${port}/marron?sslmode=disable"
+cargo test --locked phase1_http_api_integration -- --ignored --nocapture
