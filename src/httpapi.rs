@@ -25,6 +25,7 @@ use crate::{
     discovery::{self, DiscoveryError},
     jam::{self, JamError},
     maps::{self, CreateMap, CreateView, GraphLimits, MapError, UpsertLayoutItem},
+    network::{self, NetworkError},
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
 };
@@ -105,6 +106,21 @@ struct ListQuery {
 struct GraphQuery {
     resource_limit: Option<u64>,
     relation_limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct NetworkListQuery {
+    limit: Option<i64>,
+    resource_id: Option<Uuid>,
+    interface_id: Option<Uuid>,
+    bridge_interface_id: Option<Uuid>,
+    port_id: Option<Uuid>,
+    scope_interface_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct ItemList<T> {
+    items: Vec<T>,
 }
 
 #[derive(Serialize)]
@@ -199,6 +215,96 @@ pub fn router(db: DatabaseConnection) -> Router {
         .route(
             "/api/v1/relations/{relation_id}",
             patch(update_relation).delete(delete_relation),
+        )
+        .route(
+            "/api/v1/interfaces",
+            get(list_interfaces).post(create_interface),
+        )
+        .route(
+            "/api/v1/interfaces/{interface_id}",
+            get(get_interface)
+                .patch(update_interface)
+                .delete(delete_interface),
+        )
+        .route(
+            "/api/v1/interfaces/{interface_id}/port-binding",
+            get(get_interface_port_binding)
+                .put(set_interface_port_binding)
+                .delete(delete_interface_port_binding),
+        )
+        .route("/api/v1/ports", get(list_ports).post(create_port))
+        .route(
+            "/api/v1/ports/{port_id}",
+            get(get_port).patch(update_port).delete(delete_port),
+        )
+        .route(
+            "/api/v1/interface-relations",
+            get(list_interface_relations).post(create_interface_relation),
+        )
+        .route(
+            "/api/v1/interface-relations/{relation_id}",
+            get(get_interface_relation)
+                .patch(update_interface_relation)
+                .delete(delete_interface_relation),
+        )
+        .route("/api/v1/vrfs", get(list_vrfs).post(create_vrf))
+        .route(
+            "/api/v1/vrfs/{vrf_id}",
+            get(get_vrf).patch(update_vrf).delete(delete_vrf),
+        )
+        .route(
+            "/api/v1/l2-domains",
+            get(list_l2_domains).post(create_l2_domain),
+        )
+        .route(
+            "/api/v1/l2-domains/{domain_id}",
+            get(get_l2_domain)
+                .patch(update_l2_domain)
+                .delete(delete_l2_domain),
+        )
+        .route(
+            "/api/v1/l2-domains/{domain_id}/vlans",
+            get(list_l2_domain_vlans).post(add_l2_domain_vlan),
+        )
+        .route(
+            "/api/v1/l2-domains/{domain_id}/vlans/{vlan_record_id}",
+            delete(remove_l2_domain_vlan),
+        )
+        .route("/api/v1/vlans", get(list_vlans).post(create_vlan))
+        .route(
+            "/api/v1/vlans/{vlan_record_id}",
+            get(get_vlan).patch(update_vlan).delete(delete_vlan),
+        )
+        .route(
+            "/api/v1/interface-l2-domain-memberships",
+            get(list_interface_l2_domain_memberships).post(create_interface_l2_domain_membership),
+        )
+        .route(
+            "/api/v1/interface-l2-domain-memberships/{membership_id}",
+            delete(delete_interface_l2_domain_membership),
+        )
+        .route(
+            "/api/v1/bridge-vlan-memberships",
+            get(list_bridge_vlan_memberships).post(create_bridge_vlan_membership),
+        )
+        .route(
+            "/api/v1/bridge-vlan-memberships/{membership_id}",
+            patch(update_bridge_vlan_membership).delete(delete_bridge_vlan_membership),
+        )
+        .route("/api/v1/cables", get(list_cables).post(create_cable))
+        .route(
+            "/api/v1/cables/{cable_id}",
+            get(get_cable).patch(update_cable).delete(delete_cable),
+        )
+        .route(
+            "/api/v1/connections",
+            get(list_connections).post(create_connection),
+        )
+        .route(
+            "/api/v1/connections/{connection_id}",
+            get(get_connection)
+                .patch(update_connection)
+                .delete(delete_connection),
         )
         .route("/api/v1/maps", get(list_maps).post(create_map))
         .route("/api/v1/maps/{map_id}", delete(delete_map))
@@ -719,6 +825,785 @@ async fn delete_relation(
         .commit()
         .await
         .map_err(|error| database_api_error(error, "commit relation transaction failed"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_interfaces(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::Interface>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_interfaces(
+        &state.db,
+        context.tenant_id,
+        query.resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_interface(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(interface_id): Path<Uuid>,
+) -> Result<Json<network::Interface>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_interface(&state.db, context.tenant_id, interface_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "interface not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_interface(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateInterface>,
+) -> Result<(StatusCode, Json<network::Interface>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_interface(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_interface(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(interface_id): Path<Uuid>,
+    Json(input): Json<network::UpdateInterface>,
+) -> Result<Json<network::Interface>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_interface(&state.db, context.tenant_id, interface_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "interface not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_interface(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(interface_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_interface(&state.db, context.tenant_id, interface_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "interface not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_interface_port_binding(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(interface_id): Path<Uuid>,
+) -> Result<Json<Option<network::InterfacePortBinding>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    Ok(Json(
+        network::get_interface_port_binding(&state.db, context.tenant_id, interface_id)
+            .await
+            .map_err(network_api_error)?,
+    ))
+}
+
+async fn set_interface_port_binding(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(interface_id): Path<Uuid>,
+    Json(input): Json<network::SetInterfacePortBinding>,
+) -> Result<Json<network::InterfacePortBinding>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    Ok(Json(
+        network::set_interface_port_binding(&state.db, context.tenant_id, interface_id, input)
+            .await
+            .map_err(network_api_error)?,
+    ))
+}
+
+async fn delete_interface_port_binding(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(interface_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_interface_port_binding(&state.db, context.tenant_id, interface_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "interface port binding not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_ports(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::Port>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_ports(
+        &state.db,
+        context.tenant_id,
+        query.resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_port(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(port_id): Path<Uuid>,
+) -> Result<Json<network::Port>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_port(&state.db, context.tenant_id, port_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "port not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_port(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreatePort>,
+) -> Result<(StatusCode, Json<network::Port>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_port(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_port(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(port_id): Path<Uuid>,
+    Json(input): Json<network::UpdatePort>,
+) -> Result<Json<network::Port>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_port(&state.db, context.tenant_id, port_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "port not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_port(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(port_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_port(&state.db, context.tenant_id, port_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "port not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_interface_relations(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::InterfaceRelation>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_interface_relations(
+        &state.db,
+        context.tenant_id,
+        query.interface_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_interface_relation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(relation_id): Path<Uuid>,
+) -> Result<Json<network::InterfaceRelation>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_interface_relation(&state.db, context.tenant_id, relation_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "interface relation not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_interface_relation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateInterfaceRelation>,
+) -> Result<(StatusCode, Json<network::InterfaceRelation>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_interface_relation(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_interface_relation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(relation_id): Path<Uuid>,
+    Json(input): Json<network::UpdateInterfaceRelation>,
+) -> Result<Json<network::InterfaceRelation>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_interface_relation(&state.db, context.tenant_id, relation_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "interface relation not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_interface_relation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(relation_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_interface_relation(&state.db, context.tenant_id, relation_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "interface relation not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_vrfs(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::Vrf>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_vrfs(
+        &state.db,
+        context.tenant_id,
+        query.resource_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_vrf(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(vrf_id): Path<Uuid>,
+) -> Result<Json<network::Vrf>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_vrf(&state.db, context.tenant_id, vrf_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "VRF not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_vrf(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateVrf>,
+) -> Result<(StatusCode, Json<network::Vrf>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_vrf(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_vrf(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(vrf_id): Path<Uuid>,
+    Json(input): Json<network::UpdateVrf>,
+) -> Result<Json<network::Vrf>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_vrf(&state.db, context.tenant_id, vrf_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "VRF not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_vrf(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(vrf_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_vrf(&state.db, context.tenant_id, vrf_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "VRF not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_l2_domains(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ItemList<network::L2Domain>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_l2_domains(&state.db, context.tenant_id, parse_limit(query.limit)?)
+        .await
+        .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_l2_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+) -> Result<Json<network::L2Domain>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_l2_domain(&state.db, context.tenant_id, domain_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "L2 domain not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_l2_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateL2Domain>,
+) -> Result<(StatusCode, Json<network::L2Domain>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_l2_domain(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_l2_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+    Json(input): Json<network::UpdateL2Domain>,
+) -> Result<Json<network::L2Domain>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_l2_domain(&state.db, context.tenant_id, domain_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "L2 domain not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_l2_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_l2_domain(&state.db, context.tenant_id, domain_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "L2 domain not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_l2_domain_vlans(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ItemList<network::L2DomainVlan>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_l2_domain_vlans(
+        &state.db,
+        context.tenant_id,
+        domain_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn add_l2_domain_vlan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+    Json(input): Json<network::AddL2DomainVlan>,
+) -> Result<(StatusCode, Json<network::L2DomainVlan>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::add_l2_domain_vlan(&state.db, context.tenant_id, domain_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn remove_l2_domain_vlan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((domain_id, vlan_record_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::remove_l2_domain_vlan(&state.db, context.tenant_id, domain_id, vlan_record_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "L2 domain VLAN mapping not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_vlans(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::Vlan>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_vlans(
+        &state.db,
+        context.tenant_id,
+        query.resource_id,
+        query.scope_interface_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_vlan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(vlan_record_id): Path<Uuid>,
+) -> Result<Json<network::Vlan>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_vlan(&state.db, context.tenant_id, vlan_record_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "VLAN not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_vlan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateVlan>,
+) -> Result<(StatusCode, Json<network::Vlan>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_vlan(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_vlan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(vlan_record_id): Path<Uuid>,
+    Json(input): Json<network::UpdateVlan>,
+) -> Result<Json<network::Vlan>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_vlan(&state.db, context.tenant_id, vlan_record_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "VLAN not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_vlan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(vlan_record_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_vlan(&state.db, context.tenant_id, vlan_record_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "VLAN not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_interface_l2_domain_memberships(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::InterfaceL2DomainMembership>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_interface_l2_domain_memberships(
+        &state.db,
+        context.tenant_id,
+        query.interface_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn create_interface_l2_domain_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateInterfaceL2DomainMembership>,
+) -> Result<(StatusCode, Json<network::InterfaceL2DomainMembership>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_interface_l2_domain_membership(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn delete_interface_l2_domain_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(membership_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_interface_l2_domain_membership(&state.db, context.tenant_id, membership_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "interface L2 domain membership not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_bridge_vlan_memberships(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::BridgeVlanMembership>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_bridge_vlan_memberships(
+        &state.db,
+        context.tenant_id,
+        query.bridge_interface_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn create_bridge_vlan_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateBridgeVlanMembership>,
+) -> Result<(StatusCode, Json<network::BridgeVlanMembership>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_bridge_vlan_membership(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_bridge_vlan_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(membership_id): Path<Uuid>,
+    Json(input): Json<network::UpdateBridgeVlanMembership>,
+) -> Result<Json<network::BridgeVlanMembership>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item =
+        network::update_bridge_vlan_membership(&state.db, context.tenant_id, membership_id, input)
+            .await
+            .map_err(network_api_error)?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "bridge VLAN membership not found".into(),
+                )
+            })?;
+    Ok(Json(item))
+}
+
+async fn delete_bridge_vlan_membership(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(membership_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_bridge_vlan_membership(&state.db, context.tenant_id, membership_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "bridge VLAN membership not found".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_cables(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ItemList<network::Cable>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_cables(&state.db, context.tenant_id, parse_limit(query.limit)?)
+        .await
+        .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_cable(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(cable_id): Path<Uuid>,
+) -> Result<Json<network::Cable>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_cable(&state.db, context.tenant_id, cable_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "cable not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_cable(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateCable>,
+) -> Result<(StatusCode, Json<network::Cable>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_cable(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_cable(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(cable_id): Path<Uuid>,
+    Json(input): Json<network::UpdateCable>,
+) -> Result<Json<network::Cable>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_cable(&state.db, context.tenant_id, cable_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "cable not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_cable(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(cable_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_cable(&state.db, context.tenant_id, cable_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "cable not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_connections(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::Connection>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_connections(
+        &state.db,
+        context.tenant_id,
+        query.port_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_connection(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(connection_id): Path<Uuid>,
+) -> Result<Json<network::Connection>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_connection(&state.db, context.tenant_id, connection_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "connection not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_connection(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateConnection>,
+) -> Result<(StatusCode, Json<network::Connection>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_connection(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_connection(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(connection_id): Path<Uuid>,
+    Json(input): Json<network::UpdateConnection>,
+) -> Result<Json<network::Connection>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_connection(&state.db, context.tenant_id, connection_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "connection not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_connection(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(connection_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_connection(&state.db, context.tenant_id, connection_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "connection not found".into(),
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1485,6 +2370,20 @@ fn map_api_error(error: MapError) -> ApiError {
         MapError::MissingResource => ApiError(StatusCode::NOT_FOUND, "resource not found".into()),
         MapError::Database(database_error) => {
             database_api_error(database_error, "map operation failed")
+        }
+    }
+}
+
+fn network_api_error(error: NetworkError) -> ApiError {
+    match error {
+        NetworkError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        NetworkError::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "network resource not found in tenant".into(),
+        ),
+        NetworkError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        NetworkError::Database(database_error) => {
+            database_api_error(database_error, "network operation failed")
         }
     }
 }

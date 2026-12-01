@@ -103,6 +103,9 @@ async fn grant_all_phase1_actions(db: &sea_orm::DatabaseConnection, identity: &I
         "relations:read",
         "relations:write",
         "relations:delete",
+        "network:read",
+        "network:write",
+        "network:delete",
         "maps:read",
         "maps:write",
         "policies:read",
@@ -564,6 +567,565 @@ async fn phase1_http_api_integration() {
         &format!("/api/v1/resources/{resource_a_id}"),
         Some(&owner.token),
         None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // Network model: tenant isolation, typed interfaces, optional physical
+    // bindings, bridge VLAN filtering, scoped VLANs, VRFs, and cabling.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({
+            "resource_id":resource_a_id,
+            "name":"br0",
+            "interface_type":"bridge",
+            "vlan_filtering":true
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bridge = json_body(response).await;
+    let bridge_id = bridge["id"].as_str().unwrap().to_owned();
+    assert_eq!(bridge["vlan_filtering"], true);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({
+            "resource_id":resource_a_id,
+            "name":"eth0",
+            "interface_type":"physical",
+            "mac_address":"AA-BB-CC-DD-EE-01",
+            "mtu":9000
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let eth0 = json_body(response).await;
+    let eth0_id = eth0["id"].as_str().unwrap().to_owned();
+    assert_eq!(eth0["mac_address"], "aa:bb:cc:dd:ee:01");
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({
+            "resource_id":resource_a_id,
+            "name":"eth1",
+            "interface_type":"physical"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let eth1 = json_body(response).await;
+    let eth1_id = eth1["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({
+            "resource_id":resource_a_id,
+            "name":"future0",
+            "interface_type":"vendor-specific-future-kind"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let future_interface = json_body(response).await;
+    let future_interface_id = future_interface["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ports",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"port_number":"NIC-1","connector":"SFP+","speed_bps":10000000000_i64})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let host_port = json_body(response).await;
+    let host_port_id = host_port["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ports",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"port_number":"NIC-2"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let replacement_port = json_body(response).await;
+    let replacement_port_id = replacement_port["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/interfaces/{eth0_id}/port-binding"),
+        Some(&owner.token),
+        Some(json!({"port_id":host_port_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/interfaces/{eth0_id}/port-binding"),
+        Some(&owner.token),
+        Some(json!({"port_id":replacement_port_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["interface_id"], eth0_id);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/interfaces/{eth0_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(json_body(response).await["id"], eth0_id);
+
+    let response = request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/interfaces/{bridge_id}/port-binding"),
+        Some(&owner.token),
+        Some(json!({"port_id":host_port_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":bridge_id,"target_interface_id":eth0_id,"kind":"bridge_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bridge_member_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{bridge_id}"),
+        Some(&owner.token),
+        Some(json!({"interface_type":"physical"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":eth0_id,"target_interface_id":eth1_id,"kind":"lower_interface"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let lower_relation_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":eth1_id,"target_interface_id":eth0_id,"kind":"lower_interface"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":eth0_id,"target_interface_id":eth1_id,"kind":"bridge_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vrfs",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"name":"tenant-blue","table_id":100})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let vrf = json_body(response).await;
+    let vrf_id = vrf["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vrfs",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_b_id,"name":"tenant-blue","table_id":100})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let vrf_b_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{eth0_id}"),
+        Some(&owner.token),
+        Some(json!({"vrf_id":vrf_b_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{eth0_id}"),
+        Some(&owner.token),
+        Some(json!({"vrf_id":vrf_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["vrf_id"], vrf_id);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/l2-domains",
+        Some(&owner.token),
+        Some(json!({"name":"floor-1-broadcast"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let l2_domain = json_body(response).await;
+    let l2_domain_id = l2_domain["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"scope_interface_id":bridge_id,"vlan_id":100,"name":"users"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let vlan_users = json_body(response).await;
+    let vlan_users_id = vlan_users["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"scope_interface_id":bridge_id,"vlan_id":200,"name":"servers"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let vlan_servers_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"scope_interface_id":bridge_id,"vlan_id":100})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"vlan_id":100,"name":"resource-scoped"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/l2-domains/invalid/vlans",
+        Some(&owner.token),
+        Some(json!({"vlan_record_id":vlan_users_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/l2-domains/{l2_domain_id}/vlans"),
+        Some(&owner.token),
+        Some(json!({"vlan_record_id":vlan_users_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/l2-domains/{l2_domain_id}/vlans"),
+        Some(&owner.token),
+        Some(json!({"vlan_record_id":vlan_servers_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/vlans/{vlan_users_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-l2-domain-memberships",
+        Some(&owner.token),
+        Some(json!({"interface_id":eth0_id,"l2_domain_id":l2_domain_id,"vlan_record_id":vlan_users_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/bridge-vlan-memberships",
+        Some(&owner.token),
+        Some(json!({"bridge_interface_id":bridge_id,"port_interface_id":eth0_id,"vlan_record_id":vlan_users_id,"tagged":false,"pvid":true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bridge_vlan = json_body(response).await;
+    let bridge_vlan_id = bridge_vlan["id"].as_str().unwrap().to_owned();
+    assert_eq!(bridge_vlan["pvid"], true);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/bridge-vlan-memberships",
+        Some(&owner.token),
+        Some(json!({"bridge_interface_id":bridge_id,"port_interface_id":eth0_id,"vlan_record_id":vlan_servers_id,"tagged":true,"pvid":false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/bridge-vlan-memberships",
+        Some(&owner.token),
+        Some(json!({"bridge_interface_id":bridge_id,"port_interface_id":eth0_id,"vlan_record_id":vlan_servers_id,"tagged":false,"pvid":true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/interface-relations/{bridge_member_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // VLAN IDs can be reused by a different bridge on another Resource.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_b_id,"name":"br1","interface_type":"bridge","vlan_filtering":true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bridge_b_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_b_id,"scope_interface_id":bridge_b_id,"vlan_id":100})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // A physical path can cross a patch panel as two separate cable legs.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ports",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"port_number":"PP-01-F"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let panel_front = json_body(response).await;
+    let panel_front_id = panel_front["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ports",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"port_number":"PP-01-R"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let panel_rear = json_body(response).await;
+    let panel_rear_id = panel_rear["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ports",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_b_id,"port_number":"SW-01"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let switch_port = json_body(response).await;
+    let switch_port_id = switch_port["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/cables",
+        Some(&owner.token),
+        Some(json!({"label":"PP-01 to SW-01","cable_type":"fiber","length_mm":5000})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let cable = json_body(response).await;
+    let cable_id = cable["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&owner.token),
+        Some(json!({"source_port_id":host_port_id,"target_port_id":panel_front_id,"cable_id":cable_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let leg_one = json_body(response).await;
+    let connection_id = leg_one["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&owner.token),
+        Some(json!({"source_port_id":panel_rear_id,"target_port_id":switch_port_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(&owner.token),
+        Some(json!({"source_port_id":host_port_id,"target_port_id":switch_port_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/cables/{cable_id}"),
+        Some(&owner.token),
+        Some(json!({"status":"installed"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/connections/{connection_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&other.token),
+        Some(
+            json!({"resource_id":resource_a_id,"name":"cross-tenant","interface_type":"physical"}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/interfaces/{eth0_id}"),
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/interfaces",
+        Some(&other.token),
+        None,
+    )
+    .await;
+    assert!(
+        json_body(response).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{future_interface_id}"),
+        Some(&owner.token),
+        Some(json!({"name":"future0-renamed"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/interfaces/{future_interface_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/interface-relations/{lower_relation_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/bridge-vlan-memberships?bridge_interface_id={bridge_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        2
+    );
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/bridge-vlan-memberships/{bridge_vlan_id}"),
+        Some(&owner.token),
+        Some(json!({"tagged":true,"pvid":true})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1075,7 +1637,8 @@ async fn phase1_http_api_integration() {
         None,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Network inventory rows intentionally restrict Resource deletion.
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let response = request(
         &app,
         Method::DELETE,
@@ -1084,7 +1647,7 @@ async fn phase1_http_api_integration() {
         None,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
 
     let response = request(
         &app,
