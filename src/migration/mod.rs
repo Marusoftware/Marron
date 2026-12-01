@@ -4,6 +4,7 @@ pub mod m20261201_000003_create_maps;
 pub mod m20261201_000004_create_security;
 pub mod m20261201_000005_create_discovery_jam;
 pub mod m20261201_000006_phase1_user_audit_hardening;
+pub mod m20261202_000009_device_adapters_discovery;
 
 use sea_orm_migration::prelude::*;
 
@@ -19,6 +20,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261201_000004_create_security::Migration),
             Box::new(m20261201_000005_create_discovery_jam::Migration),
             Box::new(m20261201_000006_phase1_user_audit_hardening::Migration),
+            Box::new(m20261202_000009_device_adapters_discovery::Migration),
         ]
     }
 }
