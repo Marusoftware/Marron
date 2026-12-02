@@ -120,6 +120,21 @@ impl AdapterRegistryOperationsBridge {
                 "Discovery authorization target changed after the Plan Preview".into(),
             ));
         }
+        if adapter_id == "ansible-runner" {
+            device_discovery::validate_ansible_resource_target_binding(
+                &self.db,
+                tenant_id,
+                resource_id,
+                &authorization.target,
+            )
+            .await
+            .map_err(|_| {
+                AdapterError::Failed(
+                    "Ansible management_address no longer maps uniquely to this Resource in IPAM"
+                        .into(),
+                )
+            })?;
+        }
 
         let protocols = authorization
             .protocols

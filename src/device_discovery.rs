@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     sync::Arc,
     time::Duration,
 };
@@ -14,8 +15,8 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    TransactionTrait,
+    DatabaseTransaction, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
+    Set, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -321,6 +322,81 @@ pub async fn create_credential(
     })
 }
 
+#[derive(Debug, FromQueryResult)]
+struct AnsibleManagementAddressBinding {
+    resource_count: i64,
+    matching_resource_count: i64,
+    interface_count: i64,
+}
+
+/// Ensures an Ansible endpoint is attached to exactly one Resource through IPAM.
+/// IP addresses may intentionally overlap across L2Domains / VRFs; those
+/// addresses cannot safely identify an Ansible endpoint without a network
+/// namespace selector, so they are rejected as ambiguous.
+pub async fn validate_ansible_resource_target_binding(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    resource_id: Uuid,
+    target: &Value,
+) -> Result<(), DeviceDiscoveryError> {
+    let management_address = target
+        .get("management_address")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            DeviceDiscoveryError::Invalid(
+                "Ansible authorization requires a Resource-assigned management_address".into(),
+            )
+        })?
+        .parse::<IpAddr>()
+        .map_err(|_| {
+            DeviceDiscoveryError::Invalid(
+                "Ansible management_address must be a valid IPv4 or IPv6 address".into(),
+            )
+        })?;
+
+    let statement = Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "SELECT \
+            COUNT(DISTINCT interface.resource_id)::bigint AS resource_count, \
+            COUNT(DISTINCT interface.resource_id) FILTER (WHERE interface.resource_id = $2)::bigint AS matching_resource_count, \
+            COUNT(DISTINCT interface.id)::bigint AS interface_count \
+         FROM ip_addresses address \
+         JOIN ip_assignments assignment \
+           ON assignment.tenant_id = address.tenant_id AND assignment.ip_address_id = address.id \
+         JOIN interfaces interface \
+           ON interface.tenant_id = assignment.tenant_id AND interface.id = assignment.interface_id \
+         WHERE address.tenant_id = $1 AND address.address = $3::inet \
+           AND address.address_type = 'unicast' \
+           AND address.management_state <> 'excluded' \
+           AND assignment.management_state <> 'excluded'",
+        vec![
+            tenant_id.into(),
+            resource_id.into(),
+            management_address.to_string().into(),
+        ],
+    );
+    let binding = db
+        .query_one_raw(statement)
+        .await?
+        .as_ref()
+        .map(|row| AnsibleManagementAddressBinding::from_query_result(row, ""))
+        .transpose()?
+        .ok_or_else(|| {
+            DeviceDiscoveryError::Invalid(
+                "Ansible management_address is not assigned to this Resource in IPAM".into(),
+            )
+        })?;
+    if binding.resource_count != 1
+        || binding.matching_resource_count != 1
+        || binding.interface_count != 1
+    {
+        return Err(DeviceDiscoveryError::Invalid(
+            "Ansible management_address must be an unambiguous unicast IPAM address assigned to exactly one Interface on this Resource and no other Resource".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn create_authorization(
     db: &DatabaseConnection,
     tenant_id: Uuid,
@@ -360,6 +436,9 @@ pub async fn create_authorization(
     if let Some(object) = target.as_object_mut() {
         object.insert("tenant_id".into(), json!(tenant_id));
         object.insert("resource_id".into(), json!(input.resource_id));
+    }
+    if source.driver == "ansible-runner" {
+        validate_ansible_resource_target_binding(db, tenant_id, input.resource_id, &target).await?;
     }
     let probe = AdapterRequest {
         tenant_id,
@@ -529,6 +608,9 @@ pub async fn update_authorization(
         .one(db)
         .await?
         .ok_or(DeviceDiscoveryError::NotFound)?;
+    if source.driver == "ansible-runner" {
+        validate_ansible_resource_target_binding(db, tenant_id, model.resource_id, &target).await?;
+    }
     let adapter = registry.get(&source.driver).ok_or_else(|| {
         DeviceDiscoveryError::Adapter(AdapterError::new(
             "adapter_not_found",
@@ -727,6 +809,30 @@ pub async fn run_authorization(
     if !source.enabled {
         update_next_run(db, &authorization, lease_until, lease_owner).await?;
         return Err(DeviceDiscoveryError::Disabled);
+    }
+    if source.driver == "ansible-runner"
+        && validate_ansible_resource_target_binding(
+            db,
+            tenant_id,
+            authorization.resource_id,
+            &authorization.target,
+        )
+        .await
+        .is_err()
+    {
+        return record_failed_observation(
+            db,
+            &authorization,
+            lease_until,
+            lease_owner,
+            &protocol,
+            AdapterError::new(
+                "ansible_target_mismatch",
+                "Ansible management_address no longer maps uniquely to this Resource in IPAM",
+                false,
+            ),
+        )
+        .await;
     }
     let Some(adapter) = registry.get(&authorization.adapter_id) else {
         return record_failed_observation(

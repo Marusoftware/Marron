@@ -83,10 +83,13 @@ The built-in Ansible Runner currently provides read-only Discovery and Verify
 only. It resolves a static INI inventory to one unique host alias and binds
 that inventory / alias pair plus the Resource's `management_address` to one
 Resource through the persisted Discovery Authorization target. SSH inventory
-hosts must resolve to that exact address; changing an inventory alias to point
-at another address is rejected. The Operations bridge treats the saved
-authorization target as authoritative and rejects Resource, Adapter,
-inventory, host, or management-address mismatches in every execution phase.
+hosts must resolve to that exact address, and exactly one Inventory alias may
+resolve to it. The address must be a unicast IPAM assignment on exactly one
+Interface belonging to the selected Resource, with no other Resource using the
+same address in another L2Domain / VRF. The Operations bridge rechecks this
+IPAM relationship and treats the saved authorization target as authoritative,
+rejecting Resource, Adapter, inventory, host, or management-address mismatches
+in every execution phase.
 Because arbitrary Ansible Playbooks cannot be safely simulated (Check Mode can execute tasks,
 including `check_mode: false`, and state-only comparison is not a truthful
 preview), `plan()` returns `ansible_preview_unavailable` and the Runner does

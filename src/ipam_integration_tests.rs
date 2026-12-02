@@ -174,6 +174,8 @@ async fn has_ipam_schema(db: &DatabaseConnection) -> bool {
 }
 
 struct NetworkFixture {
+    resource_one: Uuid,
+    resource_two: Uuid,
     l2_one: Uuid,
     l2_two: Uuid,
     interface_default_one: Uuid,
@@ -275,6 +277,8 @@ async fn create_network_fixture(
     }
 
     NetworkFixture {
+        resource_one,
+        resource_two,
         l2_one,
         l2_two,
         interface_default_one,
@@ -558,6 +562,52 @@ async fn phase2_ipam_http_api_integration() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
+
+    // Ansible can bind to a Resource only through one unambiguous unicast
+    // IPAM address. The same address reused on another Resource in a different
+    // L2Domain / VRF is deliberately rejected as an ambiguous endpoint.
+    crate::device_discovery::validate_ansible_resource_target_binding(
+        &db,
+        owner.tenant_id,
+        fixture.resource_one,
+        &json!({"management_address":"198.51.100.11"}),
+    )
+    .await
+    .expect("a uniquely assigned IPAM address binds to its Resource");
+    assert!(
+        crate::device_discovery::validate_ansible_resource_target_binding(
+            &db,
+            owner.tenant_id,
+            fixture.resource_two,
+            &json!({"management_address":"198.51.100.11"}),
+        )
+        .await
+        .is_err(),
+        "an address assigned to another Resource must not be rebound"
+    );
+    assert!(
+        crate::device_discovery::validate_ansible_resource_target_binding(
+            &db,
+            owner.tenant_id,
+            fixture.resource_one,
+            &json!({"management_address":"198.51.100.10"}),
+        )
+        .await
+        .is_err(),
+        "an address reused across Resources / network scopes is ambiguous for Ansible"
+    );
+    assert!(
+        crate::device_discovery::validate_ansible_resource_target_binding(
+            &db,
+            owner.tenant_id,
+            fixture.resource_one,
+            &json!({"management_address":"198.51.100.250"}),
+        )
+        .await
+        .is_err(),
+        "an unassigned IPAM address must not be used as a Resource endpoint"
+    );
+
     let response = request(
         &app,
         Method::GET,

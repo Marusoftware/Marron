@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
     io::Write,
+    net::IpAddr,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -1838,7 +1839,17 @@ impl AnsibleRunner {
         let expected_address = target
             .get("management_address")
             .and_then(Value::as_str)
-            .filter(|address| !address.is_empty());
+            .filter(|address| !address.is_empty())
+            .map(|address| {
+                address.parse::<IpAddr>().map_err(|_| {
+                    AdapterError::new(
+                        "ansible_target_mismatch",
+                        "Resource management_address must be a valid IP address",
+                        false,
+                    )
+                })
+            })
+            .transpose()?;
         if host_variables
             .get("ansible_connection")
             .is_none_or(|connection| connection == "ssh")
@@ -1855,10 +1866,28 @@ impl AnsibleRunner {
                 .get("ansible_host")
                 .map(String::as_str)
                 .unwrap_or(host);
-            if inventory_address != expected_address {
+            if inventory_address.parse::<IpAddr>().ok() != Some(expected_address) {
                 return Err(AdapterError::new(
                     "ansible_target_mismatch",
                     "The selected inventory host address does not match the Resource's authorized management_address",
+                    false,
+                ));
+            }
+            let matching_aliases = hosts
+                .iter()
+                .filter_map(|(alias, variables)| {
+                    let address = variables
+                        .get("ansible_host")
+                        .map(String::as_str)
+                        .unwrap_or(alias.as_str());
+                    (address.parse::<IpAddr>().ok() == Some(expected_address))
+                        .then_some(alias.as_str())
+                })
+                .collect::<Vec<_>>();
+            if matching_aliases.len() != 1 || matching_aliases[0] != host {
+                return Err(AdapterError::new(
+                    "ansible_target_ambiguous",
+                    "The Resource management_address resolves to more than one Ansible inventory host",
                     false,
                 ));
             }
@@ -3371,6 +3400,24 @@ esac
                 }))
                 .is_ok()
         );
+        fs::write(
+            root.join("duplicate-address.ini"),
+            "[all]\nswitch-01 ansible_connection=ssh ansible_host=192.0.2.10\nswitch-02 ansible_connection=ssh ansible_host=192.0.2.10\n",
+        )
+        .unwrap();
+        assert_eq!(
+            runner
+                .validated_host(&json!({
+                    "inventory":"duplicate-address.ini",
+                    "limit":"switch-01",
+                    "management_address":"192.0.2.10"
+                }))
+                .unwrap_err()
+                .code,
+            "ansible_target_ambiguous",
+            "a Resource address must resolve to exactly one Inventory host alias"
+        );
+
         assert_eq!(
             runner
                 .validated_host(&json!({

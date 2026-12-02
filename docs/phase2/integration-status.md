@@ -1,6 +1,6 @@
 # Phase 2 Integration Status
 
-**Reviewed:** 2026-12-02
+**Reviewed:** 2026-12-03
 **Branch:** `codex/phase2-integration`
 
 This document records the integrated implementation and the verification completed on this branch. It is not a claim that every capability in the broader Phase 2 design is production-ready.
@@ -76,7 +76,7 @@ The following descriptions supersede earlier integration notes wherever they dif
 
 | Review area | Current implementation and boundary |
 | --- | --- |
-| Ansible Resource / Host binding | A Discovery Authorization binds Tenant, Resource, Adapter, static inventory path, unique host alias (`limit`), and `management_address`. The inventory's resolved `ansible_host` (or alias fallback) must equal that address. Operations captures the exact per-Resource authorization target fingerprint in Plan preconditions and the Plan digest, checks it again after Preview and before Apply / Verify / Rollback, and the production bridge compares the live target to the pinned value at every Adapter call. Retargeting requires a new Preview and approval. |
+| Ansible Resource / Host binding | A Discovery Authorization binds Tenant, Resource, Adapter, static inventory path, unique host alias (`limit`), and `management_address`. That must be a unicast IPAM address assigned to exactly one Interface on the Resource and to no other Resource across L2Domains / VRFs; exactly one Inventory alias may resolve to it. Discovery and every Operations phase recheck the binding. The inventory's resolved `ansible_host` (or alias fallback) must equal that address. Operations captures the exact per-Resource authorization target fingerprint in Plan preconditions and the Plan digest, checks it again after Preview and before Apply / Verify / Rollback, and the production bridge compares the live target to the pinned value at every Adapter call. Retargeting requires a new Preview and approval. |
 | Ansible Preview / Apply | Arbitrary Playbooks are executable code and Ansible Check Mode is not a side-effect boundary. `plan()` returns `ansible_preview_unavailable`; the Runner does not advertise `config.validate` or `config.apply`. Operations cannot create a successful Ansible Preview or proceed to Apply. This is an intentional unavailable capability, not a completed generic Preview implementation. Read-only Discovery and Verify remain available for a uniquely mapped host. |
 | Bridge / Bond relations | API validation and PostgreSQL trigger validation cover both source and target Interface type changes. Existing source Bridges must remain `bridge`, source Bonds must remain `bond`, Bridge members cannot become `bridge` / `tunnel`, and Bond members must remain `physical`. Invalid API writes return Conflict; direct SQL updates are rejected. Migration 0013 has a Down migration restoring the previous trigger function. |
 | Discovery scheduler | Each lease has a UUID owner token. Result persistence and scheduler changes lock the authorization row and validate the unexpired timestamp / owner in the same transaction. The PostgreSQL race test has Worker B reclaim the expired lease and persist Observation / Snapshot / Drift; delayed Worker A's success and failure writes and scheduler update are rejected, leaving B's data intact. |
@@ -85,18 +85,19 @@ The following descriptions supersede earlier integration notes wherever they dif
 | Network / IPAM model hardening | Migration 0012 contains VRF Domain conversion, nullable patch behavior and special IPAM scope checks. Migration 0013 adds the source Interface trigger and UUID lease-owner schema. |
 | Frontend component choice | No component library is adopted. Flowbite Svelte remains removed; the existing Svelte and Tailwind stack with project-owned components is intentional. |
 
-### Latest verification
+### Latest verification — 2026-12-03
 
 | Command / test | Result |
 | --- | --- |
-| `cargo fmt --all -- --check` | Passed |
-| `cargo check --offline --all-targets --locked` | Passed |
-| `cargo clippy --offline --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --offline --all-targets --locked` | 51 passed, 0 failed, 6 ignored (five PostgreSQL integration tests and one privileged network-namespace test are ignored by default) |
-| `bash scripts/test-integration.sh` | All five PostgreSQL integration tests passed against a disposable PostgreSQL 18 container: Phase 1 HTTP API, Phase 2 IPAM HTTP API, Phase 2 Operations HTTP API (including retargeted authorization rejection at Apply / Verify / Rollback), Discovery lease-owner race, and migration 0013 Up / Down / re-Up. |
-| Ansible focused unit tests | Passed as part of the Rust test suite; verify one mapped host, reject inventory / management-address mismatch and ambiguous inventory, and confirm unavailable Preview invokes neither read probes nor playbook tasks. |
-| `pnpm run build` in `frontend/` | Passed with Vite 5.3.1. |
-| `git diff --check` | Passed |
-| Linux Native network-namespace E2E | Not run. The isolated `unshare --net` attempt returned `Operation not permitted`; no namespace or live device configuration was changed. |
-| Browser E2E | Not run. `frontend/package.json` has no browser E2E script and the repository has no configured Playwright / Cypress suite. The production build is not a substitute for browser interaction tests. |
-The PostgreSQL tests used only a disposable local container. Adapter unit tests use fake commands and temporary directories. No production database or live network device was modified. Multi-Core behavior is covered by a stale-owner lease race at the database layer, but a sustained multi-Core deployment and live-device Apply / Rollback were not tested. Linux Namespace E2E and Browser E2E remain unverified for the reasons above.
+| `cargo fmt --all -- --check` | Passed on the current review worktree. |
+| `cargo check --offline --all-targets --locked` | Passed on the current review worktree. |
+| `cargo clippy --offline --all-targets --locked -- -D warnings` | Passed on the current review worktree. |
+| `cargo test --offline --all-targets --locked` | 51 passed, 0 failed, 6 ignored. The ignored tests are five PostgreSQL integration tests and one privileged Linux network-namespace test; the five PostgreSQL tests were run separately below. |
+| `bash scripts/test-integration.sh` | All five PostgreSQL 18 integration tests passed against one disposable container: Phase 1 HTTP API, Phase 2 IPAM HTTP API (including Ansible Resource/IPAM binding), Phase 2 Operations HTTP API (including target-retarget rejection at Apply / Verify / Rollback), Discovery lease-owner race, and migration 0013 Up / Down / re-Up. |
+| Ansible focused unit tests | Passed in the Rust test suite: unique host binding, inventory/address mismatch and ambiguity rejection, and Preview unavailable without running a state probe or Playbook task. |
+| `git diff --check` | Passed. |
+| Linux Native network-namespace E2E | Not run. The required `unshare --net` invocation returned `Operation not permitted`; no namespace or live device configuration was changed. |
+| Browser E2E | Not run. No browser E2E script or configured Playwright / Cypress suite is present. `frontend/node_modules` is absent in this worktree, so the frontend production build was not rerun during this verification. The earlier recorded frontend build result remains historical and was not revalidated here. |
+| CI | No checks are configured / reported for the current PR HEAD. Local results do not imply CI success. |
+
+The PostgreSQL tests used only a disposable local PostgreSQL 18 container. Adapter unit tests use fake commands and temporary directories. Operations integration uses a fake Adapter bridge and does not change a live device. No production database or live network device was modified. The stale-owner lease race is covered at the database layer, but a sustained multi-Core deployment and live-device Apply / Rollback remain unverified. Linux Namespace E2E and Browser E2E remain unverified for the reasons above.

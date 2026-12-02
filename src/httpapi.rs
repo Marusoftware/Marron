@@ -2980,6 +2980,16 @@ async fn get_resource_adapter_capabilities(
         object.insert("tenant_id".into(), serde_json::json!(context.tenant_id));
         object.insert("resource_id".into(), serde_json::json!(resource_id));
     }
+    if adapter_id == "ansible-runner" {
+        device_discovery::validate_ansible_resource_target_binding(
+            &state.db,
+            context.tenant_id,
+            resource_id,
+            &target,
+        )
+        .await
+        .map_err(device_discovery_api_error)?;
+    }
     let capabilities = adapter
         .get_capabilities_for(&AdapterRequest {
             tenant_id: context.tenant_id,
