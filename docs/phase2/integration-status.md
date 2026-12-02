@@ -102,7 +102,7 @@ This addendum supersedes the pre-review capability descriptions above where they
 | Discovery scheduler | Target details are persisted. Atomic leases prevent concurrent authorization runs. Failure count, code and message persist; retry delay backs off to 24 hours and resets after success. |
 | Ansible state | Inventory selector must resolve to exactly one host. Read-only `ip` / `bridge` state supports Preview and Verify. Backup and Rollback remain unavailable and are not advertised. |
 | Target capabilities | Adapter capability resolution accepts a target. Operations and Discovery use target-scoped capabilities; a multi-Resource capability report is the intersection across selected Resources. |
-| Svelte Component Library | Not installed. DaisyUI 4.12.24 was attempted as the Tailwind-compatible CSS component option, but npm registry access failed with `ENOTFOUND registry.npmjs.org`. No dependency or lockfile change was made and existing UI has not been migrated to a library. |
+| Svelte Component Library | No component library is adopted. Flowbite Svelte was removed after review because it was used only by one simple badge, while Marron's map, topology, and Operations UI require substantial project-specific components. The badge uses Tailwind utilities directly; reconsider a library only if it provides clear value for several shared controls. |
 
 ### Verification in this review-fix run
 
@@ -112,12 +112,13 @@ This addendum supersedes the pre-review capability descriptions above where they
 | `cargo check --offline --all-targets --locked` | Passed |
 | `cargo clippy --offline --all-targets --locked -- -D warnings` | Passed |
 | `cargo test --offline --all-targets --locked` | 48 passed, 0 failed, 4 ignored (database-backed tests are ignored without a configured PostgreSQL test URL; Namespace e2e is ignored unless run in an appropriately privileged isolated namespace) |
-| `npm run build` in `frontend/` | Passed with Vite 5.3.1 |
+| `pnpm install --offline` in `frontend/` | Passed; the lockfile is up to date and Flowbite Svelte is absent from the installed dependency tree. |
+| `pnpm run build` in `frontend/` | Passed with Vite 5.3.1 using Tailwind utilities and project-owned Svelte components. |
 | `git diff --check` | Passed |
 | Linux Native privileged Namespace e2e | Not run in this runtime: it has neither `CAP_NET_ADMIN` nor `CAP_SYS_ADMIN`. The ignored test remains available for a privileged disposable namespace. |
 | PostgreSQL migration / IPAM concurrency / Operations lifecycle HTTP integration | Not run in this runtime: `DATABASE_URL` and `TEST_DATABASE_URL` are unset, no `psql`/PostgreSQL server is available, and Docker socket access is denied. The Rust integration test targets compile but their database behavior is not verified here. |
 | Browser E2E | Not run. |
-| Component library install | Blocked by npm DNS failure as described above. |
+| Component package installation | Not applicable: the frontend does not depend on an external Svelte component library. |
 | GitHub PR / review API | Not reachable from this runtime (`api.github.com` connection failure); latest comments could not be re-fetched and PR #2 was not updated. |
 
 ### Additional findings fixed during retry — 2026-12-02
