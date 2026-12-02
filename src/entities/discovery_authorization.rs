@@ -22,6 +22,7 @@ pub struct Model {
     pub last_error_code: Option<String>,
     pub last_error_message: Option<String>,
     pub lease_until: Option<DateTimeUtc>,
+    pub lease_owner: Option<Uuid>,
     pub created_by_principal_id: Uuid,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

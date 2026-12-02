@@ -44,6 +44,8 @@ export MARRON_TEST_DATABASE_URL="postgres://marron:marron-test-only@127.0.0.1:${
 for test_name in \
   phase1_http_api_integration \
   phase2_ipam_http_api_integration \
-  phase2_operations_http_api_integration; do
+  phase2_operations_http_api_integration \
+  discovery_lease_ownership_rejects_expired_workers \
+  phase2_hardening_migration_up_down_is_reversible; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done

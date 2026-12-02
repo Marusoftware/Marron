@@ -653,7 +653,10 @@ async fn phase2_ipam_http_api_integration() {
                 Method::POST,
                 &format!("/api/v1/ipam/{path}/{group_id}/members"),
                 Some(&owner.token),
-                Some(json!({"interface_id":fixture.interface_vrf_two})),
+                // VRRP member priorities are unique within the group; use a
+                // distinct priority so this assertion isolates shared VRF
+                // Domain membership across two device-local Instances.
+                Some(json!({"interface_id":fixture.interface_vrf_two,"priority":90})),
             )
             .await;
             assert_eq!(response.status(), StatusCode::CREATED);

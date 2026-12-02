@@ -44,6 +44,7 @@ pub struct AdapterRegistryOperationsBridge {
 struct AuthorizationContext {
     protocols: Vec<String>,
     capabilities: BTreeSet<String>,
+    target: Value,
     credential: Option<SecretValue>,
 }
 
@@ -66,6 +67,15 @@ impl AdapterRegistryOperationsBridge {
         })
     }
 
+    fn authorization_identity_matches(
+        authorized_resource_id: Uuid,
+        authorized_adapter_id: &str,
+        resource_id: Uuid,
+        adapter_id: &str,
+    ) -> bool {
+        authorized_resource_id == resource_id && authorized_adapter_id == adapter_id
+    }
+
     async fn authorization_context(
         &self,
         tenant_id: Uuid,
@@ -86,9 +96,12 @@ impl AdapterRegistryOperationsBridge {
                     AdapterError::Failed("Discovery authorization was not found".into())
                 })?;
 
-        if authorization.resource_id != resource_id
-            || authorization.adapter_id != adapter_id
-            || !authorization.enabled
+        if !Self::authorization_identity_matches(
+            authorization.resource_id,
+            &authorization.adapter_id,
+            resource_id,
+            adapter_id,
+        ) || !authorization.enabled
             || !authorization.read_allowed
             || (for_configuration && !authorization.config_change_allowed)
         {
@@ -133,8 +146,97 @@ impl AdapterRegistryOperationsBridge {
         Ok(Some(AuthorizationContext {
             protocols,
             capabilities,
+            target: authorization.target,
             credential,
         }))
+    }
+
+    fn authorized_target(
+        tenant_id: Uuid,
+        resource_id: Uuid,
+        adapter_id: &str,
+        operation_target: &Value,
+        scope: Option<&AuthorizationContext>,
+    ) -> Result<Value, AdapterError> {
+        let requested = operation_target
+            .as_object()
+            .ok_or_else(|| AdapterError::Failed("Adapter target must be a JSON object".into()))?;
+        for (field, expected) in [("tenant_id", tenant_id), ("resource_id", resource_id)] {
+            if requested
+                .get(field)
+                .is_some_and(|actual| actual != &json!(expected))
+            {
+                return Err(AdapterError::Failed(format!(
+                    "Adapter target {field} does not match the authenticated Resource"
+                )));
+            }
+            if let Some(scope) = scope
+                && scope.target.get(field) != Some(&json!(expected))
+            {
+                return Err(AdapterError::Failed(format!(
+                    "Discovery authorization target must bind the authenticated {field}"
+                )));
+            }
+        }
+
+        let mut target = match scope {
+            Some(scope) => scope.target.clone(),
+            None => json!({}),
+        };
+        let Some(target_object) = target.as_object_mut() else {
+            return Err(AdapterError::Failed(
+                "Discovery authorization target is invalid".into(),
+            ));
+        };
+
+        if adapter_id == "ansible-runner" {
+            let Some(scope) = scope else {
+                return Err(AdapterError::Failed(
+                    "Ansible operations require an explicit Resource Discovery authorization"
+                        .into(),
+                ));
+            };
+            for locator in ["inventory", "limit", "management_address"] {
+                let authorized = scope
+                    .target
+                    .get(locator)
+                    .filter(|value| value.as_str().is_some_and(|value| !value.is_empty()))
+                    .ok_or_else(|| {
+                        AdapterError::Failed(format!(
+                            "Ansible Discovery authorization must bind {locator}"
+                        ))
+                    })?;
+                if requested
+                    .get(locator)
+                    .is_some_and(|value| value != authorized)
+                {
+                    return Err(AdapterError::Failed(format!(
+                        "Ansible {locator} does not match the Resource Discovery authorization"
+                    )));
+                }
+                target_object.insert(locator.to_owned(), authorized.clone());
+            }
+        }
+
+        for (key, value) in requested {
+            if key == "tenant_id" || key == "resource_id" {
+                continue;
+            }
+            if scope
+                .and_then(|scope| scope.target.get(key))
+                .is_some_and(|authorized| authorized != value)
+            {
+                return Err(AdapterError::Failed(format!(
+                    "Adapter target {key} does not match the Resource Discovery authorization"
+                )));
+            }
+            target_object
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        target_object.insert("tenant_id".into(), json!(tenant_id));
+        target_object.insert("resource_id".into(), json!(resource_id));
+        Ok(target)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,18 +260,11 @@ impl AdapterRegistryOperationsBridge {
                 true,
             )
             .await?;
+        let target =
+            Self::authorized_target(tenant_id, resource_id, adapter_id, &target, scope.as_ref())?;
         let (protocols, credential) = scope
             .map(|scope| (scope.protocols, scope.credential))
             .unwrap_or_default();
-        let mut target = target;
-        if let Some(target) = target.as_object_mut() {
-            target
-                .entry("tenant_id")
-                .or_insert_with(|| json!(tenant_id));
-            target
-                .entry("resource_id")
-                .or_insert_with(|| json!(resource_id));
-        }
         Ok(AdapterRequest {
             tenant_id,
             resource_id,
@@ -273,18 +368,16 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     true,
                 )
                 .await?;
+            let adapter_target = Self::authorized_target(
+                tenant_id,
+                *resource_id,
+                adapter_id,
+                target,
+                scope.as_ref(),
+            )?;
             let (protocols, credential) = scope
                 .map(|scope| (scope.protocols, scope.credential))
                 .unwrap_or_default();
-            let mut adapter_target = target.clone();
-            if let Some(object) = adapter_target.as_object_mut() {
-                object
-                    .entry("tenant_id")
-                    .or_insert_with(|| json!(tenant_id));
-                object
-                    .entry("resource_id")
-                    .or_insert_with(|| json!(resource_id));
-            }
             let probe = AdapterRequest {
                 tenant_id,
                 resource_id: *resource_id,
@@ -329,15 +422,8 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
             .as_ref()
             .map(|scope| (scope.protocols.clone(), scope.credential.as_ref().cloned()))
             .unwrap_or_default();
-        let mut adapter_target = target.clone();
-        if let Some(object) = adapter_target.as_object_mut() {
-            object
-                .entry("tenant_id")
-                .or_insert_with(|| json!(tenant_id));
-            object
-                .entry("resource_id")
-                .or_insert_with(|| json!(resource_id));
-        }
+        let adapter_target =
+            Self::authorized_target(tenant_id, resource_id, adapter_id, target, scope.as_ref())?;
         let probe = AdapterRequest {
             tenant_id,
             resource_id,
@@ -696,15 +782,13 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
             // approved. A target containing only identity fields cannot be
             // verified by Linux Native or Ansible and would silently discard
             // the operation parameters (interface, action, expected value).
-            let mut target = request.plan.desired_state.clone();
-            if let Some(object) = target.as_object_mut() {
-                object
-                    .entry("tenant_id")
-                    .or_insert_with(|| json!(request.plan.tenant_id));
-                object
-                    .entry("resource_id")
-                    .or_insert_with(|| json!(resource_id));
-            }
+            let target = Self::authorized_target(
+                request.plan.tenant_id,
+                *resource_id,
+                &request.plan.adapter_id,
+                &request.plan.desired_state,
+                scope.as_ref(),
+            )?;
             let probe = AdapterRequest {
                 tenant_id: request.plan.tenant_id,
                 resource_id: *resource_id,
@@ -891,7 +975,10 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, Mutex},
+    };
 
     use async_trait::async_trait;
     use sea_orm::{DatabaseBackend, MockDatabase};
@@ -907,7 +994,166 @@ mod tests {
         OperationsAdapterBridge,
     };
 
-    use super::AdapterRegistryOperationsBridge;
+    use super::{AdapterRegistryOperationsBridge, AuthorizationContext};
+
+    #[test]
+    fn discovery_authorization_must_match_resource_and_adapter() {
+        let resource_id = Uuid::new_v4();
+        assert!(
+            AdapterRegistryOperationsBridge::authorization_identity_matches(
+                resource_id,
+                "ansible-runner",
+                resource_id,
+                "ansible-runner"
+            )
+        );
+        assert!(
+            !AdapterRegistryOperationsBridge::authorization_identity_matches(
+                Uuid::new_v4(),
+                "ansible-runner",
+                resource_id,
+                "ansible-runner"
+            )
+        );
+        assert!(
+            !AdapterRegistryOperationsBridge::authorization_identity_matches(
+                resource_id,
+                "linux-native",
+                resource_id,
+                "ansible-runner"
+            )
+        );
+    }
+
+    #[test]
+    fn ansible_target_is_bound_to_authorization_host_and_resource_identity() {
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let scope = AuthorizationContext {
+            protocols: vec!["ansible".into()],
+            capabilities: BTreeSet::from(["state.read".into()]),
+            target: json!({
+                "tenant_id": tenant_id,
+                "resource_id": resource_id,
+                "inventory": "hosts/production.ini",
+                "limit": "switch-01",
+                "management_address": "192.0.2.10"
+            }),
+            credential: None,
+        };
+
+        let resolved = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"playbook":"switch.yml","action":"set_mtu","interface":"eth0","mtu":9000}),
+            Some(&scope),
+        )
+        .unwrap();
+        assert_eq!(resolved["inventory"], "hosts/production.ini");
+        assert_eq!(resolved["limit"], "switch-01");
+        assert_eq!(resolved["resource_id"], json!(resource_id));
+        assert_eq!(resolved["tenant_id"], json!(tenant_id));
+        assert_eq!(resolved["playbook"], "switch.yml");
+        assert_eq!(resolved["management_address"], "192.0.2.10");
+
+        let retargeted = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"inventory":"hosts/staging.ini","limit":"switch-01"}),
+            Some(&scope),
+        )
+        .unwrap_err();
+        assert!(retargeted.to_string().contains("inventory"));
+
+        for phase in ["Apply", "Verify", "Rollback"] {
+            let changed_host = AdapterRegistryOperationsBridge::authorized_target(
+                tenant_id,
+                resource_id,
+                "ansible-runner",
+                &json!({"limit":"switch-02","action":"set_mtu","mtu":9000}),
+                Some(&scope),
+            )
+            .unwrap_err();
+            assert!(
+                changed_host.to_string().contains("limit"),
+                "{phase} must retain the same authorized Ansible host"
+            );
+        }
+
+        let changed_adapter_target = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"management_address":"192.0.2.99"}),
+            Some(&scope),
+        )
+        .unwrap_err();
+        assert!(
+            changed_adapter_target
+                .to_string()
+                .contains("management_address")
+        );
+
+        let spoofed_resource = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"resource_id":Uuid::new_v4()}),
+            Some(&scope),
+        )
+        .unwrap_err();
+        assert!(spoofed_resource.to_string().contains("resource_id"));
+
+        let mut wrong_scope = AuthorizationContext {
+            protocols: vec!["ansible".into()],
+            capabilities: BTreeSet::from(["state.read".into()]),
+            target: scope.target.clone(),
+            credential: None,
+        };
+        wrong_scope.target["resource_id"] = json!(Uuid::new_v4());
+        let mismatched_authorization = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"action":"set_mtu"}),
+            Some(&wrong_scope),
+        )
+        .unwrap_err();
+        assert!(mismatched_authorization.to_string().contains("resource_id"));
+
+        let mut unbound_scope = AuthorizationContext {
+            protocols: vec!["ansible".into()],
+            capabilities: BTreeSet::from(["state.read".into()]),
+            target: scope.target.clone(),
+            credential: None,
+        };
+        unbound_scope
+            .target
+            .as_object_mut()
+            .unwrap()
+            .remove("tenant_id");
+        let missing_tenant_binding = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"action":"set_mtu"}),
+            Some(&unbound_scope),
+        )
+        .unwrap_err();
+        assert!(missing_tenant_binding.to_string().contains("tenant_id"));
+
+        let missing_grant = AdapterRegistryOperationsBridge::authorized_target(
+            tenant_id,
+            resource_id,
+            "ansible-runner",
+            &json!({"inventory":"hosts/production.ini","limit":"switch-01"}),
+            None,
+        )
+        .unwrap_err();
+        assert!(missing_grant.to_string().contains("explicit Resource"));
+    }
 
     struct CapturingVerifyAdapter {
         received: Arc<Mutex<Option<Value>>>,

@@ -186,6 +186,12 @@ struct InterfaceRelationScope {
     target_type: String,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct InterfaceRelationMembership {
+    kind: String,
+    is_source: bool,
+}
+
 async fn validate_interface_relation_scope(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
@@ -205,14 +211,14 @@ async fn validate_interface_relation_scope(
             if scope.source_type != "bridge"
                 || matches!(scope.target_type.as_str(), "bridge" | "tunnel")
             {
-                return Err(NetworkError::Invalid(
+                return Err(NetworkError::Conflict(
                     "bridge_member requires a Bridge source and a non-Bridge, non-tunnel member",
                 ));
             }
         }
         "bond_member" => {
             if scope.source_type != "bond" || scope.target_type != "physical" {
-                return Err(NetworkError::Invalid(
+                return Err(NetworkError::Conflict(
                     "bond_member requires a Bond source and a physical member",
                 ));
             }
@@ -220,9 +226,51 @@ async fn validate_interface_relation_scope(
         _ => return Ok(()),
     }
     if scope.source_resource_id != scope.target_resource_id {
-        return Err(NetworkError::Invalid(
+        return Err(NetworkError::Conflict(
             "Bridge/Bond and member Interfaces must belong to the same Resource",
         ));
+    }
+    Ok(())
+}
+
+async fn validate_interface_type_change(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    interface_id: Uuid,
+    new_type: &str,
+) -> Result<(), NetworkError> {
+    let memberships = select_all::<InterfaceRelationMembership>(
+        db,
+        "SELECT kind, source_interface_id = $2 AS is_source FROM interface_relations WHERE tenant_id = $1 AND (source_interface_id = $2 OR target_interface_id = $2)",
+        vec![tenant_id.into(), interface_id.into()],
+    )
+    .await?;
+
+    for membership in memberships {
+        let valid = match (membership.kind.as_str(), membership.is_source) {
+            ("bridge_member", true) => new_type == "bridge",
+            ("bridge_member", false) => !matches!(new_type, "bridge" | "tunnel"),
+            ("bond_member", true) => new_type == "bond",
+            ("bond_member", false) => new_type == "physical",
+            _ => true,
+        };
+        if !valid {
+            return Err(NetworkError::Conflict(
+                match (membership.kind.as_str(), membership.is_source) {
+                    ("bridge_member", true) => {
+                        "Interface type cannot change while it is the source of a Bridge membership"
+                    }
+                    ("bridge_member", false) => {
+                        "Bridge members cannot be changed to Bridge or tunnel Interfaces"
+                    }
+                    ("bond_member", true) => {
+                        "Interface type cannot change while it is the source of a Bond membership"
+                    }
+                    ("bond_member", false) => "Bond members must remain physical Interfaces",
+                    _ => "Interface type is incompatible with an existing relation",
+                },
+            ));
+        }
     }
     Ok(())
 }
@@ -703,6 +751,9 @@ pub async fn update_interface(
             80,
             "interface_type is required (up to 80 characters)",
         )?);
+        if let Some(new_type) = input.interface_type.as_deref() {
+            validate_interface_type_change(db, tenant_id, interface_id, new_type).await?;
+        }
     }
     if let Some(mac) = input.mac_address.take() {
         input.mac_address = Some(normalize_mac(mac)?);

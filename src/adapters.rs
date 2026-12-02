@@ -5,10 +5,10 @@
 //! authorization for every configuration change.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, RwLock},
@@ -1592,10 +1592,14 @@ fn create_credential_file(
             false,
         ));
     }
+    create_credential_file_payload(credential.expose()).map(Some)
+}
+
+fn create_credential_file_payload(value: &Value) -> Result<TemporaryCredentialFile, AdapterError> {
     let path = TemporaryCredentialFile(
         std::env::temp_dir().join(format!("marron-ansible-vars-{}.json", Uuid::new_v4())),
     );
-    let payload = Zeroizing::new(serde_json::to_vec(credential.expose()).map_err(|_| {
+    let payload = Zeroizing::new(serde_json::to_vec(value).map_err(|_| {
         AdapterError::new(
             "invalid_credential",
             "Ansible credentials could not be serialized",
@@ -1624,7 +1628,7 @@ fn create_credential_file(
         )
     })?;
     drop(file);
-    Ok(Some(path))
+    Ok(path)
 }
 
 #[derive(Clone, Debug)]
@@ -1694,7 +1698,7 @@ impl AnsibleRunner {
             .unwrap_or_else(|| PathBuf::from("ansible"))
     }
 
-    async fn validated_host(&self, target: &Value) -> Result<(PathBuf, String), AdapterError> {
+    fn validated_host(&self, target: &Value) -> Result<(PathBuf, String), AdapterError> {
         let inventory = self.validated_file(target, "inventory")?;
         let host = target
             .get("limit")
@@ -1713,36 +1717,173 @@ impl AnsibleRunner {
                     false,
                 )
             })?;
-        let inventory_arg = inventory.to_str().ok_or_else(|| {
-            AdapterError::new("invalid_input", "inventory path is not valid UTF-8", false)
+        // Never ask Ansible to enumerate the inventory. Dynamic inventory
+        // scripts and plugins are executable code. Accept only a
+        // deliberately small, static INI subset and resolve the selected host
+        // locally before any Adapter command is started.
+        let contents = std::fs::read_to_string(&inventory).map_err(|_| {
+            AdapterError::new(
+                "invalid_input",
+                "Ansible inventory is not readable UTF-8",
+                false,
+            )
         })?;
-        let output = run_command(
-            &self.ansible_binary(),
-            &[host, "--inventory", inventory_arg, "--list-hosts"],
-            Duration::from_secs(15),
-        )
-        .await?;
-        let listing = String::from_utf8_lossy(&output.stdout);
-        let mut in_hosts = false;
-        let mut hosts = Vec::new();
-        for line in listing.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("hosts (") {
-                in_hosts = true;
-                continue;
-            }
-            if in_hosts && !trimmed.is_empty() {
-                hosts.push(trimmed.to_owned());
-            }
-        }
-        if hosts.len() != 1 || hosts[0] != host {
+        if contents.len() > MAX_COMMAND_OUTPUT {
             return Err(AdapterError::new(
-                "ansible_target_ambiguous",
-                "Ansible limit must resolve to exactly one inventory host with the same name",
+                "invalid_input",
+                "Ansible inventory exceeds the 2 MiB limit",
                 false,
             ));
         }
+        let mut hosts = BTreeMap::<String, BTreeMap<String, String>>::new();
+        for line in contents.lines() {
+            let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let group = &line[1..line.len() - 1];
+                if group.is_empty()
+                    || !group
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                {
+                    return Err(AdapterError::new(
+                        "invalid_input",
+                        "Ansible inventory must use simple static INI groups",
+                        false,
+                    ));
+                }
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let Some(alias) = fields.next() else {
+                continue;
+            };
+            if !alias
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                || alias.starts_with('-')
+            {
+                return Err(AdapterError::new(
+                    "invalid_input",
+                    "Ansible inventory contains a host or directive outside the supported static INI format",
+                    false,
+                ));
+            }
+            let mut variables = BTreeMap::new();
+            for variable in fields {
+                let Some((key, value)) = variable.split_once('=') else {
+                    return Err(AdapterError::new(
+                        "invalid_input",
+                        "Ansible inventory host variables must use key=value syntax",
+                        false,
+                    ));
+                };
+                let valid_value = match key {
+                    "ansible_connection" => matches!(value, "ssh" | "local"),
+                    "ansible_port" => value.parse::<u16>().is_ok_and(|port| port > 0),
+                    "ansible_host" => {
+                        !value.is_empty()
+                            && value.len() <= 255
+                            && value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+                    }
+                    "ansible_user" => {
+                        !value.is_empty()
+                            && value.len() <= 128
+                            && value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                    }
+                    _ => false,
+                };
+                if key.is_empty()
+                    || value.is_empty()
+                    || !key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_".contains(&byte))
+                    || !valid_value
+                {
+                    return Err(AdapterError::new(
+                        "invalid_input",
+                        "Ansible inventory host variables are limited to ansible_host, ansible_port, ansible_user and ssh/local ansible_connection",
+                        false,
+                    ));
+                }
+                if variables.insert(key.to_owned(), value.to_owned()).is_some() {
+                    return Err(AdapterError::new(
+                        "ansible_target_ambiguous",
+                        "Ansible inventory declares a host variable more than once",
+                        false,
+                    ));
+                }
+            }
+            if hosts.insert(alias.to_owned(), variables).is_some() {
+                return Err(AdapterError::new(
+                    "ansible_target_ambiguous",
+                    "Ansible inventory declares a host more than once; use a unique alias per Resource",
+                    false,
+                ));
+            }
+        }
+        let Some(host_variables) = hosts.get(host) else {
+            return Err(AdapterError::new(
+                "ansible_target_ambiguous",
+                "Ansible limit must identify one host explicitly declared in the static inventory",
+                false,
+            ));
+        };
+        let expected_address = target
+            .get("management_address")
+            .and_then(Value::as_str)
+            .filter(|address| !address.is_empty());
+        if host_variables
+            .get("ansible_connection")
+            .is_none_or(|connection| connection == "ssh")
+            && expected_address.is_none()
+        {
+            return Err(AdapterError::new(
+                "ansible_target_mismatch",
+                "SSH inventory hosts require a Resource-authorized management_address",
+                false,
+            ));
+        }
+        if let Some(expected_address) = expected_address {
+            let inventory_address = host_variables
+                .get("ansible_host")
+                .map(String::as_str)
+                .unwrap_or(host);
+            if inventory_address != expected_address {
+                return Err(AdapterError::new(
+                    "ansible_target_mismatch",
+                    "The selected inventory host address does not match the Resource's authorized management_address",
+                    false,
+                ));
+            }
+        }
         Ok((inventory, host.to_owned()))
+    }
+
+    fn validate_request_identity(request: &AdapterRequest) -> Result<(), AdapterError> {
+        for (field, expected) in [
+            ("tenant_id", request.tenant_id),
+            ("resource_id", request.resource_id),
+        ] {
+            if request
+                .target
+                .get(field)
+                .is_none_or(|value| value != &json!(expected))
+            {
+                return Err(AdapterError::new(
+                    "ansible_target_mismatch",
+                    format!("Ansible {field} must match the authenticated Adapter request"),
+                    false,
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn run_readonly_command(
@@ -1761,18 +1902,96 @@ impl AnsibleRunner {
                 false,
             )
         })?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).map_err(|_| {
+            AdapterError::new(
+                "ansible_state_unavailable",
+                "could not protect the Ansible result directory",
+                false,
+            )
+        })?;
         let _cleanup = TemporaryDirectory(root.clone());
+        let home = root.join("home");
+        let tree = root.join("tree");
+        for directory in [&home, &tree] {
+            std::fs::create_dir(directory).map_err(|_| {
+                AdapterError::new(
+                    "ansible_state_unavailable",
+                    "could not prepare a private Ansible working directory",
+                    false,
+                )
+            })?;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(
+                |_| {
+                    AdapterError::new(
+                        "ansible_state_unavailable",
+                        "could not protect a private Ansible working directory",
+                        false,
+                    )
+                },
+            )?;
+        }
         let inventory_arg = inventory.to_str().ok_or_else(|| {
             AdapterError::new("invalid_input", "inventory path is not valid UTF-8", false)
         })?;
-        let root_arg = root.to_str().ok_or_else(|| {
+        let tree_arg = tree.to_str().ok_or_else(|| {
             AdapterError::new(
                 "ansible_state_unavailable",
                 "Ansible result path is not valid UTF-8",
                 false,
             )
         })?;
-        let credential_file = create_credential_file(credential)?;
+        // Discovery credentials may contain arbitrary Ansible extra vars.
+        // Preview forwards only connection identity and authentication; it
+        // cannot override the connection, module, plugin, or probe command.
+        let credential_file = if let Some(credential) = credential {
+            let Some(values) = credential.expose().as_object() else {
+                return Err(AdapterError::new(
+                    "invalid_credential",
+                    "Ansible credentials must be an object",
+                    false,
+                ));
+            };
+            let mut allowed = serde_json::Map::new();
+            for key in ["ansible_user", "ansible_password", "ansible_ssh_pass"] {
+                if let Some(value) = values.get(key) {
+                    let Some(text) = value.as_str() else {
+                        return Err(AdapterError::new(
+                            "invalid_credential",
+                            format!("Ansible read-only credential field '{key}' must be a string"),
+                            false,
+                        ));
+                    };
+                    if text.is_empty() || text.len() > 4096 {
+                        return Err(AdapterError::new(
+                            "invalid_credential",
+                            format!(
+                                "Ansible read-only credential field '{key}' has an invalid length"
+                            ),
+                            false,
+                        ));
+                    }
+                    if key == "ansible_user"
+                        && !text
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                    {
+                        return Err(AdapterError::new(
+                            "invalid_credential",
+                            "Ansible read-only ansible_user contains unsupported characters",
+                            false,
+                        ));
+                    }
+                    allowed.insert(key.to_owned(), value.clone());
+                }
+            }
+            if allowed.is_empty() {
+                None
+            } else {
+                Some(create_credential_file_payload(&Value::Object(allowed))?)
+            }
+        } else {
+            None
+        };
         let credential_argument = credential_file
             .as_ref()
             .map(|file| format!("@{}", file.path().display()));
@@ -1786,25 +2005,110 @@ impl AnsibleRunner {
             &command_text,
             "--limit",
             host,
+            "--ssh-common-args",
+            "-F /dev/null",
             "--tree",
-            root_arg,
+            tree_arg,
         ];
         if let Some(extra_vars) = credential_argument.as_deref() {
             command_arguments.extend(["--extra-vars", extra_vars]);
         }
-        run_command(
-            &self.ansible_binary(),
-            &command_arguments,
-            Duration::from_secs(30),
-        )
-        .await
-        .map_err(|mut error| {
-            if let Some(credential) = credential {
-                credential.redact_string(&mut error.message);
+        // Avoid inherited ANSIBLE_* settings and user SSH ProxyCommand hooks.
+        // A private temporary HOME prevents custom per-user Ansible plugins
+        // from being loaded; only the original trusted known_hosts is copied.
+        if let Some(user_home) = std::env::var_os("HOME") {
+            let known_hosts = PathBuf::from(user_home).join(".ssh/known_hosts");
+            if known_hosts.is_file() {
+                let ssh_dir = home.join(".ssh");
+                std::fs::create_dir(&ssh_dir).map_err(|_| {
+                    AdapterError::new(
+                        "ansible_state_unavailable",
+                        "could not prepare trusted SSH host keys",
+                        false,
+                    )
+                })?;
+                std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|_| {
+                        AdapterError::new(
+                            "ansible_state_unavailable",
+                            "could not protect trusted SSH host keys",
+                            false,
+                        )
+                    })?;
+                let destination = ssh_dir.join("known_hosts");
+                std::fs::copy(known_hosts, &destination).map_err(|_| {
+                    AdapterError::new(
+                        "ansible_state_unavailable",
+                        "could not copy trusted SSH host keys",
+                        false,
+                    )
+                })?;
+                std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| {
+                        AdapterError::new(
+                            "ansible_state_unavailable",
+                            "could not protect trusted SSH host keys",
+                            false,
+                        )
+                    })?;
             }
-            error
-        })?;
-        let entries = std::fs::read_dir(&root).map_err(|_| {
+        }
+        let mut command = Command::new(self.ansible_binary());
+        command
+            .kill_on_drop(true)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("TMPDIR", &root)
+            .env("LANG", "C.UTF-8")
+            .env("ANSIBLE_CONFIG", "/dev/null")
+            .env("ANSIBLE_INVENTORY_ENABLED", "ini")
+            .env("ANSIBLE_HOST_KEY_CHECKING", "True")
+            .env("ANSIBLE_NOCOLOR", "1")
+            .env("ANSIBLE_LOCAL_TEMP", &root)
+            .args(&command_arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(auth_sock) = std::env::var_os("SSH_AUTH_SOCK") {
+            command.env("SSH_AUTH_SOCK", auth_sock);
+        }
+        let output = timeout(Duration::from_secs(30), command.output())
+            .await
+            .map_err(|_| AdapterError::new("timeout", "read-only Ansible probe timed out", true))?
+            .map_err(|_| {
+                AdapterError::new(
+                    "ansible_state_unavailable",
+                    "Ansible could not start the read-only state probe",
+                    true,
+                )
+            })?;
+        if output.stdout.len() > MAX_COMMAND_OUTPUT || output.stderr.len() > MAX_COMMAND_OUTPUT {
+            return Err(AdapterError::new(
+                "output_too_large",
+                "Ansible state probe output exceeded the limit",
+                false,
+            ));
+        }
+        if !output.status.success() {
+            let mut message = String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(512)
+                .collect::<String>();
+            if let Some(credential) = credential {
+                credential.redact_string(&mut message);
+            }
+            return Err(AdapterError::new(
+                "ansible_state_unavailable",
+                if message.trim().is_empty() {
+                    "read-only Ansible state probe failed".to_owned()
+                } else {
+                    message
+                },
+                true,
+            ));
+        }
+        let entries = std::fs::read_dir(&tree).map_err(|_| {
             AdapterError::new(
                 "ansible_state_unavailable",
                 "Ansible did not write a host result",
@@ -1864,10 +2168,11 @@ impl AnsibleRunner {
 
     async fn collect_host_state(
         &self,
-        target: &Value,
+        request: &AdapterRequest,
         credential: Option<&crate::vault::SecretValue>,
     ) -> Result<Value, AdapterError> {
-        let (inventory, host) = self.validated_host(target).await?;
+        Self::validate_request_identity(request)?;
+        let (inventory, host) = self.validated_host(&request.target)?;
         let links = self
             .run_readonly_command(
                 &inventory,
@@ -1921,13 +2226,10 @@ impl AnsibleRunner {
         Ok(state)
     }
 
-    async fn run_playbook(
-        &self,
-        request: &AdapterRequest,
-        check_mode: bool,
-    ) -> Result<AdapterResult, AdapterError> {
+    async fn run_playbook(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        Self::validate_request_identity(request)?;
         let playbook = self.validated_file(&request.target, "playbook")?;
-        let (inventory, limit) = self.validated_host(&request.target).await?;
+        let (inventory, limit) = self.validated_host(&request.target)?;
         let mut command = Command::new(&self.binary);
         command
             .kill_on_drop(true)
@@ -1949,9 +2251,6 @@ impl AnsibleRunner {
             .arg(&limit)
             .arg("--timeout")
             .arg("10");
-        if check_mode {
-            command.arg("--check").arg("--diff");
-        }
         let extra_vars_path = create_credential_file(request.credential.as_ref())?;
         if let Some(path) = extra_vars_path.as_ref() {
             command
@@ -2001,7 +2300,7 @@ impl AnsibleRunner {
             "success": output.status.success(),
             "stdout": stdout,
             "stderr": stderr,
-            "mode": if check_mode { "check" } else { "apply" },
+            "mode": "apply",
         });
         if !output.status.success() {
             return Err(AdapterError::new(
@@ -2027,24 +2326,29 @@ impl DeviceAdapter for AnsibleRunner {
     }
 
     async fn get_capabilities(&self) -> CapabilitySet {
-        let mut capabilities = BTreeSet::new();
-        if self.allowed_root.as_ref().is_some_and(|root| root.is_dir())
-            && run_command(&self.binary, &["--version"], Duration::from_secs(5))
-                .await
-                .is_ok()
-        {
-            capabilities.insert("config.validate".into());
-            capabilities.insert("config.apply".into());
-        }
-        CapabilitySet(capabilities)
+        // Process presence is not itself an operation capability. In
+        // particular, arbitrary Ansible Playbooks have no trustworthy
+        // side-effect-free Plan, so no config.validate / config.apply is
+        // exposed at process scope.
+        CapabilitySet::default()
     }
 
     async fn get_capabilities_for(&self, request: &AdapterRequest) -> CapabilitySet {
         let mut capabilities = self.get_capabilities().await;
-        // Resolve the inventory selector to exactly one explicit host here.
-        // The actual remote read happens in get_state/Preview with the
-        // authorized credential, where connection and OS support are checked.
-        if self.validated_host(&request.target).await.is_ok() {
+        let executables_available = self.allowed_root.as_ref().is_some_and(|root| root.is_dir())
+            && run_command(
+                &self.ansible_binary(),
+                &["--version"],
+                Duration::from_secs(5),
+            )
+            .await
+            .is_ok();
+        // A Resource identity is part of the immutable authorization target;
+        // callers cannot spoof it by passing a different target object.
+        if executables_available
+            && Self::validate_request_identity(request).is_ok()
+            && self.validated_host(&request.target).is_ok()
+        {
             capabilities.0.insert("state.read".into());
             capabilities.0.insert("discovery.interfaces".into());
             capabilities.0.insert("discovery.addresses".into());
@@ -2060,7 +2364,7 @@ impl DeviceAdapter for AnsibleRunner {
 
     async fn discover(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
         let state = self
-            .collect_host_state(&request.target, request.credential.as_ref())
+            .collect_host_state(request, request.credential.as_ref())
             .await?;
         Ok(AdapterResult {
             data: state,
@@ -2076,8 +2380,17 @@ impl DeviceAdapter for AnsibleRunner {
         self.discover(request).await
     }
 
-    async fn plan(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
-        self.run_playbook(request, true).await
+    async fn plan(&self, _request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        // An arbitrary Ansible Playbook is executable code. Check Mode is not
+        // a side-effect boundary, while a read-only state comparison is not a
+        // truthful preview of the changes the Playbook would make. Refuse to
+        // manufacture a successful Plan; without config.validate, Operations
+        // cannot pass this Adapter through Preview into Apply.
+        Err(AdapterError::new(
+            "ansible_preview_unavailable",
+            "Preview is unavailable for arbitrary Ansible Playbooks. Marron does not run Check Mode or execute Playbook tasks during Preview; use a declarative Adapter with a truthful read-only Plan before applying changes.",
+            false,
+        ))
     }
 
     async fn apply(
@@ -2092,12 +2405,12 @@ impl DeviceAdapter for AnsibleRunner {
                 false,
             ));
         }
-        self.run_playbook(request, false).await
+        self.run_playbook(request).await
     }
 
     async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
         let observed = self
-            .collect_host_state(&request.target, request.credential.as_ref())
+            .collect_host_state(request, request.credential.as_ref())
             .await?;
         let data = verify_linux_desired_state(&request.target, &observed, request.resource_id)?;
         let matches = data
@@ -2765,19 +3078,54 @@ esac
     }
 
     #[tokio::test]
-    async fn ansible_runner_executes_check_mode_and_redacts_secret_output() {
+    async fn ansible_runner_preview_is_unavailable_without_running_any_tasks() {
         let root = test_directory("ansible-runner");
         let binary = root.join("ansible-playbook");
+        let playbook_marker = root.join("playbook-was-executed");
         executable(
             &binary,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ansible-playbook [core 2.18]'; exit 0; fi\nprintf '%s\\n' 'password=supersecret'\nprintf '%s\\n' '{\"changed\":false}'\n",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ansible-playbook [core 2.18]'; exit 0; fi\necho invoked > '{}'\nprintf '%s\\n' 'password=supersecret'\n",
+                playbook_marker.display()
+            ),
         );
         let ansible = root.join("ansible");
-        executable(
-            &ansible,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ansible [core 2.18]'; exit 0; fi\nif printf '%s' \"$*\" | grep -q -- '--list-hosts'; then printf '%s\\n' '  hosts (1):' '    localhost'; exit 0; fi\nexit 1\n",
+        let ansible_script = r##"#!/bin/sh
+echo invoked > 'MARKER'
+if [ "$1" = "--version" ]; then echo 'ansible [core 2.18]'; exit 0; fi
+tree=''
+command_text=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --tree) tree="$2"; shift 2 ;;
+    --args) command_text="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$command_text" in
+  'ip -j -d link show') printf '%s' '{"changed":false,"stdout":"[{\"ifname\":\"eth0\",\"ifindex\":2,\"mtu\":1500,\"operstate\":\"UP\",\"flags\":[\"UP\"]}]"}' > "$tree/localhost" ;;
+  'ip -j address show') printf '%s' '{"changed":false,"stdout":"[]"}' > "$tree/localhost" ;;
+  'ip -j route show table all') printf '%s' '{"changed":false,"stdout":"[]"}' > "$tree/localhost" ;;
+  'bridge -j vlan show') printf '%s' '{"changed":false,"stdout":"[]"}' > "$tree/localhost" ;;
+  *) exit 1 ;;
+esac
+"##
+        .replace(
+            "MARKER",
+            &root
+                .join("read-only-probe-was-executed")
+                .display()
+                .to_string(),
         );
-        fs::write(root.join("site.yml"), "- hosts: all\n  tasks: []\n").unwrap();
+        executable(&ansible, &ansible_script);
+        fs::write(
+            root.join("site.yml"),
+            format!(
+                "- hosts: all\n  tasks:\n    - name: Deliberately side-effecting task for Preview regression coverage\n      ansible.builtin.shell: touch {}\n      check_mode: false\n",
+                root.join("playbook-task-was-executed").display()
+            ),
+        )
+        .unwrap();
         fs::write(
             root.join("hosts.ini"),
             "[all]\nlocalhost ansible_connection=local\n",
@@ -2793,36 +3141,41 @@ esac
             .collect::<Vec<_>>();
         temp_files_before.sort();
         let capabilities = runner.get_capabilities().await;
-        assert!(capabilities.contains_all(["config.validate", "config.apply"]));
+        assert!(!capabilities.contains("config.apply"));
+        assert!(
+            !capabilities.contains("config.validate"),
+            "Ansible must not advertise a Plan capability it cannot safely implement"
+        );
         assert!(!capabilities.contains("config.verify"));
         let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
         let request = AdapterRequest {
             tenant_id,
-            resource_id: Uuid::new_v4(),
+            resource_id,
             requested_capabilities: CapabilitySet::new(["config.validate"]),
             protocols: vec!["ansible".into()],
-            target: json!({"playbook":"site.yml","inventory":"hosts.ini","limit":"localhost"}),
+            target: json!({"tenant_id":tenant_id,"resource_id":resource_id,"playbook":"site.yml","inventory":"hosts.ini","limit":"localhost","action":"set_mtu","interface":"eth0","mtu":1500}),
             credential: Some(test_secret(
                 tenant_id,
                 json!({"ansible_password":"supersecret", "short_secret":"abc"}),
             )),
         };
-        let result = runner.plan(&request).await.unwrap();
-        assert_eq!(result.data["mode"], "check");
+        let result = runner.plan(&request).await.unwrap_err();
+        assert_eq!(result.code, "ansible_preview_unavailable");
+        assert!(result.message.contains("arbitrary Ansible Playbooks"));
         assert!(
-            !result.data["stdout"]
-                .as_str()
-                .unwrap()
-                .contains("supersecret")
+            !playbook_marker.exists(),
+            "Preview must not invoke ansible-playbook"
         );
-        assert!(result.data["stdout"].as_str().unwrap().contains("REDACTED"));
+        assert!(
+            !root.join("read-only-probe-was-executed").exists(),
+            "an unavailable Preview must not run state probes and masquerade as a successful Plan"
+        );
+        assert!(
+            !root.join("playbook-task-was-executed").exists(),
+            "Preview must not execute playbook tasks even when they opt out of Check Mode"
+        );
         assert!(!super::redact_output("field=abc", &["abc".to_owned()]).contains("abc"));
-        assert!(
-            !result.data["stdout"]
-                .as_str()
-                .unwrap()
-                .contains("field=abc")
-        );
         assert_eq!(
             runner
                 .apply(&request, ApplyAuthorization::default())
@@ -2830,6 +3183,18 @@ esac
                 .unwrap_err()
                 .code,
             "permission_denied"
+        );
+        assert!(
+            !playbook_marker.exists(),
+            "a denied Apply must not invoke the playbook"
+        );
+        assert!(
+            !root.join("read-only-probe-was-executed").exists(),
+            "an unavailable Preview must not run state probes"
+        );
+        assert!(
+            !root.join("playbook-task-was-executed").exists(),
+            "a denied Apply must not execute playbook tasks"
         );
         let mut temp_files_after = fs::read_dir(&temp_dir)
             .unwrap()
@@ -2857,6 +3222,7 @@ esac
         executable(
             &ansible,
             r##"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'ansible [core 2.18]'; exit 0; fi
 if printf '%s' "$*" | grep -q -- '--list-hosts'; then
   printf '%s\n' '  hosts (1):' '    localhost'
   exit 0
@@ -2904,12 +3270,9 @@ esac
             credential: None,
         };
         let capabilities = runner.get_capabilities_for(&request).await;
-        assert!(capabilities.contains_all([
-            "state.read",
-            "config.validate",
-            "config.apply",
-            "config.verify"
-        ]));
+        assert!(capabilities.contains_all(["state.read", "config.verify"]));
+        assert!(!capabilities.contains("config.validate"));
+        assert!(!capabilities.contains("config.apply"));
         assert!(!capabilities.contains("config.rollback"));
         let state = runner.get_state(&request).await.unwrap();
         assert_eq!(state.data["interfaces"][0]["mtu"], 1500);
@@ -2926,11 +3289,111 @@ esac
                 "interface":"eth0",
                 "mtu":9000
             }),
-            ..request
+            tenant_id,
+            resource_id,
+            requested_capabilities: request.requested_capabilities.clone(),
+            protocols: request.protocols.clone(),
+            credential: None,
         };
         let not_verified = runner.verify(&mismatch).await.unwrap();
         assert_eq!(not_verified.data["success"], false);
         assert_eq!(not_verified.data["actual"], 1500);
+
+        let spoofed_identity = AdapterRequest {
+            target: json!({
+                "tenant_id":Uuid::new_v4(),
+                "resource_id":resource_id,
+                "inventory":"hosts.ini",
+                "limit":"localhost",
+                "action":"set_mtu",
+                "interface":"eth0",
+                "mtu":1500
+            }),
+            tenant_id,
+            resource_id,
+            requested_capabilities: request.requested_capabilities.clone(),
+            protocols: request.protocols.clone(),
+            credential: None,
+        };
+        assert_eq!(
+            runner.get_state(&spoofed_identity).await.unwrap_err().code,
+            "ansible_target_mismatch"
+        );
+
+        fs::write(root.join("dynamic.ini"), "#!/bin/sh\necho compromised\n").unwrap();
+        assert_eq!(
+            runner
+                .validated_host(&json!({"inventory":"dynamic.ini","limit":"localhost"}))
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+
+        fs::write(
+            root.join("unsafe-vars.ini"),
+            "[all]\nlocalhost ansible_connection=ssh ansible_ssh_common_args='-o ProxyCommand=evil'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            runner
+                .validated_host(&json!({"inventory":"unsafe-vars.ini","limit":"localhost"}))
+                .unwrap_err()
+                .code,
+            "invalid_input",
+            "inventory directives that could add connection hooks must be rejected"
+        );
+
+        fs::write(
+            root.join("duplicate-host.ini"),
+            "[all]\nlocalhost ansible_connection=local\n[other]\nlocalhost ansible_connection=local\n",
+        )
+        .unwrap();
+        assert_eq!(
+            runner
+                .validated_host(&json!({"inventory":"duplicate-host.ini","limit":"localhost"}))
+                .unwrap_err()
+                .code,
+            "ansible_target_ambiguous",
+            "one Resource must map to one unique inventory host alias"
+        );
+
+        fs::write(
+            root.join("resource-host.ini"),
+            "[all]\nswitch-01 ansible_connection=ssh ansible_host=192.0.2.10\n",
+        )
+        .unwrap();
+        assert!(
+            runner
+                .validated_host(&json!({
+                    "inventory":"resource-host.ini",
+                    "limit":"switch-01",
+                    "management_address":"192.0.2.10"
+                }))
+                .is_ok()
+        );
+        assert_eq!(
+            runner
+                .validated_host(&json!({
+                    "inventory":"resource-host.ini",
+                    "limit":"switch-01",
+                    "management_address":"192.0.2.99"
+                }))
+                .unwrap_err()
+                .code,
+            "ansible_target_mismatch",
+            "the inventory's resolved address must match the Resource's authorized address"
+        );
+        assert_eq!(
+            runner
+                .validated_host(&json!({
+                    "inventory":"resource-host.ini",
+                    "limit":"switch-01"
+                }))
+                .unwrap_err()
+                .code,
+            "ansible_target_mismatch",
+            "SSH inventory must not be used without an explicit Resource management address"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

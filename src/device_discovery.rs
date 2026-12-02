@@ -13,8 +13,9 @@ use std::{
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -464,6 +465,7 @@ pub async fn create_authorization(
         last_error_code: Set(None),
         last_error_message: Set(None),
         lease_until: Set(None),
+        lease_owner: Set(None),
         created_by_principal_id: Set(principal_id),
         created_at: Set(now),
         updated_at: Set(now),
@@ -600,6 +602,14 @@ pub async fn update_authorization(
             discovery_authorization::Column::NextRunAt,
             Expr::value(next_run_at),
         )
+        .col_expr(
+            discovery_authorization::Column::LeaseUntil,
+            Expr::value(None::<DateTime<Utc>>),
+        )
+        .col_expr(
+            discovery_authorization::Column::LeaseOwner,
+            Expr::value(None::<Uuid>),
+        )
         .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
         .filter(discovery_authorization::Column::Id.eq(authorization_id))
         .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
@@ -679,7 +689,7 @@ pub async fn run_authorization(
     if !authorization.enabled || !authorization.read_allowed {
         return Err(DeviceDiscoveryError::Disabled);
     }
-    let lease_until = claim_authorization(db, &authorization)
+    let (lease_until, lease_owner) = claim_authorization(db, &authorization)
         .await?
         .ok_or(DeviceDiscoveryError::AlreadyRunning)?;
     let protocols = authorization
@@ -704,6 +714,7 @@ pub async fn run_authorization(
             db,
             &authorization,
             lease_until,
+            lease_owner,
             &protocol,
             AdapterError::new(
                 "discovery_source_not_found",
@@ -714,7 +725,7 @@ pub async fn run_authorization(
         .await;
     };
     if !source.enabled {
-        update_next_run(db, &authorization, lease_until).await?;
+        update_next_run(db, &authorization, lease_until, lease_owner).await?;
         return Err(DeviceDiscoveryError::Disabled);
     }
     let Some(adapter) = registry.get(&authorization.adapter_id) else {
@@ -722,6 +733,7 @@ pub async fn run_authorization(
             db,
             &authorization,
             lease_until,
+            lease_owner,
             &protocol,
             AdapterError::new(
                 "adapter_not_found",
@@ -738,6 +750,7 @@ pub async fn run_authorization(
                 db,
                 &authorization,
                 lease_until,
+                lease_owner,
                 &protocol,
                 AdapterError::new("invalid_capabilities", safe_error_summary(&error), false),
             )
@@ -774,7 +787,15 @@ pub async fn run_authorization(
             ),
             false,
         );
-        return record_failed_observation(db, &authorization, lease_until, &protocol, error).await;
+        return record_failed_observation(
+            db,
+            &authorization,
+            lease_until,
+            lease_owner,
+            &protocol,
+            error,
+        )
+        .await;
     }
     let credential = if let Some(credential_id) = authorization.credential_id {
         let Some(vault) = vault else {
@@ -782,6 +803,7 @@ pub async fn run_authorization(
                 db,
                 &authorization,
                 lease_until,
+                lease_owner,
                 &protocol,
                 AdapterError::new(
                     "credential_vault_unavailable",
@@ -800,6 +822,7 @@ pub async fn run_authorization(
                 db,
                 &authorization,
                 lease_until,
+                lease_owner,
                 &protocol,
                 AdapterError::new(
                     "credential_not_found",
@@ -816,6 +839,7 @@ pub async fn run_authorization(
                     db,
                     &authorization,
                     lease_until,
+                    lease_owner,
                     &protocol,
                     AdapterError::new(
                         "credential_decryption_failed",
@@ -859,6 +883,7 @@ pub async fn run_authorization(
                         db,
                         &authorization,
                         lease_until,
+                        lease_owner,
                         &protocol,
                         AdapterError::new("invalid_observation", message, false),
                     )
@@ -866,68 +891,137 @@ pub async fn run_authorization(
                 }
                 Err(error) => return Err(error),
             };
-            let now = Utc::now();
-            let observation = device_observation::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                tenant_id: Set(tenant_id),
-                authorization_id: Set(authorization.id),
-                resource_id: Set(authorization.resource_id),
-                adapter_id: Set(authorization.adapter_id.clone()),
-                protocol: Set(protocol),
-                observed_at: Set(now),
-                received_at: Set(now),
-                success: Set(true),
-                normalized_data: Set(normalized.clone()),
-                error_code: Set(None),
-                error_message: Set(None),
-            }
-            .insert(db)
-            .await?;
-            let snapshot = device_snapshot::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                tenant_id: Set(tenant_id),
-                resource_id: Set(authorization.resource_id),
-                observation_id: Set(observation.id),
-                normalized_data: Set(normalized.clone()),
-                created_at: Set(now),
-            }
-            .insert(db)
-            .await?;
-            let drift_count = reconcile_drift(
+            persist_successful_observation(
                 db,
-                tenant_id,
-                authorization.resource_id,
-                &observation,
-                &snapshot,
-                &normalized,
+                &authorization,
+                lease_until,
+                lease_owner,
+                &protocol,
+                normalized,
             )
-            .await?;
-            update_next_run(db, &authorization, lease_until).await?;
-            Ok(DiscoveryRunResult {
-                observation: observation.into(),
-                snapshot: Some(snapshot.into()),
-                drift_count,
-            })
+            .await
         }
         Err(error) => {
-            record_failed_observation(db, &authorization, lease_until, &protocol, error).await
+            record_failed_observation(
+                db,
+                &authorization,
+                lease_until,
+                lease_owner,
+                &protocol,
+                error,
+            )
+            .await
         }
     }
+}
+
+async fn persist_successful_observation(
+    db: &DatabaseConnection,
+    authorization: &discovery_authorization::Model,
+    lease_until: DateTime<Utc>,
+    lease_owner: Uuid,
+    protocol: &str,
+    normalized: Value,
+) -> Result<DiscoveryRunResult, DeviceDiscoveryError> {
+    // The adapter may have taken long enough for its lease to expire. Lock
+    // and validate the exact owner inside the same transaction as every
+    // Observation / Snapshot / Drift write. A competing Core cannot reclaim
+    // the lease between this check and commit.
+    let transaction = db.begin().await?;
+    let Some(current_authorization) = lock_owned_authorization_lease(
+        &transaction,
+        authorization.tenant_id,
+        authorization.id,
+        lease_until,
+        lease_owner,
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(DeviceDiscoveryError::AlreadyRunning);
+    };
+    let now = Utc::now();
+    let observation = device_observation::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(authorization.tenant_id),
+        authorization_id: Set(authorization.id),
+        resource_id: Set(authorization.resource_id),
+        adapter_id: Set(authorization.adapter_id.clone()),
+        protocol: Set(protocol.to_owned()),
+        observed_at: Set(now),
+        received_at: Set(now),
+        success: Set(true),
+        normalized_data: Set(normalized.clone()),
+        error_code: Set(None),
+        error_message: Set(None),
+    }
+    .insert(&transaction)
+    .await?;
+    let snapshot = device_snapshot::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(authorization.tenant_id),
+        resource_id: Set(authorization.resource_id),
+        observation_id: Set(observation.id),
+        normalized_data: Set(normalized.clone()),
+        created_at: Set(now),
+    }
+    .insert(&transaction)
+    .await?;
+    let drift_count = reconcile_drift(
+        &transaction,
+        authorization.tenant_id,
+        authorization.resource_id,
+        &observation,
+        &snapshot,
+        &normalized,
+    )
+    .await?;
+    update_next_run(
+        &transaction,
+        &current_authorization,
+        lease_until,
+        lease_owner,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(DiscoveryRunResult {
+        observation: observation.into(),
+        snapshot: Some(snapshot.into()),
+        drift_count,
+    })
 }
 
 async fn record_failed_observation(
     db: &DatabaseConnection,
     authorization: &discovery_authorization::Model,
     lease_until: DateTime<Utc>,
+    lease_owner: Uuid,
     protocol: &str,
     error: AdapterError,
 ) -> Result<DiscoveryRunResult, DeviceDiscoveryError> {
+    let transaction = db.begin().await?;
+    let Some(current_authorization) = lock_owned_authorization_lease(
+        &transaction,
+        authorization.tenant_id,
+        authorization.id,
+        lease_until,
+        lease_owner,
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(DeviceDiscoveryError::AlreadyRunning);
+    };
     let now = Utc::now();
     let message = sanitize_error_message(&error.message);
     let error_code = error.code.clone();
     let retryable = error.retryable;
-    let failures = authorization.consecutive_failures.saturating_add(1);
-    let delay = discovery_retry_delay(authorization.poll_interval_seconds, failures, retryable);
+    let failures = current_authorization.consecutive_failures.saturating_add(1);
+    let delay = discovery_retry_delay(
+        current_authorization.poll_interval_seconds,
+        failures,
+        retryable,
+    );
     let observation = device_observation::ActiveModel {
         id: Set(Uuid::new_v4()),
         tenant_id: Set(authorization.tenant_id),
@@ -942,13 +1036,13 @@ async fn record_failed_observation(
         error_code: Set(Some(error.code)),
         error_message: Set(Some(message.clone())),
     }
-    .insert(db)
+    .insert(&transaction)
     .await?;
     // A worker may finish after its lease expired and another Core claimed
     // the authorization. Only the owner of this exact lease may update the
     // scheduler counters or release it; never overwrite newer row contents
     // from the Model snapshot loaded before discovery started.
-    discovery_authorization::Entity::update_many()
+    let result = discovery_authorization::Entity::update_many()
         .col_expr(
             discovery_authorization::Column::ConsecutiveFailures,
             Expr::value(failures),
@@ -966,6 +1060,10 @@ async fn record_failed_observation(
             Expr::value(None::<DateTime<Utc>>),
         )
         .col_expr(
+            discovery_authorization::Column::LeaseOwner,
+            Expr::value(None::<Uuid>),
+        )
+        .col_expr(
             discovery_authorization::Column::NextRunAt,
             Expr::value(now + chrono::Duration::seconds(delay)),
         )
@@ -973,8 +1071,15 @@ async fn record_failed_observation(
         .filter(discovery_authorization::Column::Id.eq(authorization.id))
         .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
         .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
-        .exec(db)
+        .filter(discovery_authorization::Column::LeaseOwner.eq(lease_owner))
+        .filter(discovery_authorization::Column::LeaseUntil.gt(now))
+        .exec(&transaction)
         .await?;
+    if result.rows_affected != 1 {
+        transaction.rollback().await?;
+        return Err(DeviceDiscoveryError::AlreadyRunning);
+    }
+    transaction.commit().await?;
     Ok(DiscoveryRunResult {
         observation: observation.into(),
         snapshot: None,
@@ -983,12 +1088,13 @@ async fn record_failed_observation(
 }
 
 async fn update_next_run(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     authorization: &discovery_authorization::Model,
     lease_until: DateTime<Utc>,
+    lease_owner: Uuid,
 ) -> Result<(), DbErr> {
     let now = Utc::now();
-    discovery_authorization::Entity::update_many()
+    let result = discovery_authorization::Entity::update_many()
         .col_expr(
             discovery_authorization::Column::NextRunAt,
             Expr::value(
@@ -1011,13 +1117,40 @@ async fn update_next_run(
             discovery_authorization::Column::LeaseUntil,
             Expr::value(None::<DateTime<Utc>>),
         )
+        .col_expr(
+            discovery_authorization::Column::LeaseOwner,
+            Expr::value(None::<Uuid>),
+        )
         .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
         .filter(discovery_authorization::Column::Id.eq(authorization.id))
         .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
         .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
+        .filter(discovery_authorization::Column::LeaseOwner.eq(lease_owner))
+        .filter(discovery_authorization::Column::LeaseUntil.gt(now))
         .exec(db)
         .await?;
+    if result.rows_affected != 1 {
+        return Err(DbErr::Custom("discovery lease ownership was lost".into()));
+    }
     Ok(())
+}
+
+async fn lock_owned_authorization_lease(
+    transaction: &DatabaseTransaction,
+    tenant_id: Uuid,
+    authorization_id: Uuid,
+    lease_until: DateTime<Utc>,
+    lease_owner: Uuid,
+) -> Result<Option<discovery_authorization::Model>, DbErr> {
+    discovery_authorization::Entity::find()
+        .filter(discovery_authorization::Column::Id.eq(authorization_id))
+        .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
+        .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
+        .filter(discovery_authorization::Column::LeaseOwner.eq(lease_owner))
+        .filter(discovery_authorization::Column::LeaseUntil.gt(Utc::now()))
+        .lock_exclusive()
+        .one(transaction)
+        .await
 }
 
 fn discovery_retry_delay(poll_interval_seconds: i32, failures: i32, retryable: bool) -> i64 {
@@ -1035,15 +1168,25 @@ fn discovery_retry_delay(poll_interval_seconds: i32, failures: i32, retryable: b
 async fn claim_authorization(
     db: &DatabaseConnection,
     authorization: &discovery_authorization::Model,
-) -> Result<Option<DateTime<Utc>>, DbErr> {
-    let now = Utc::now();
+) -> Result<Option<(DateTime<Utc>, Uuid)>, DbErr> {
+    // PostgreSQL TIMESTAMPTZ stores microseconds. Keep the in-memory token
+    // timestamp at the same precision so the value returned to the worker is
+    // exactly the persisted lease timestamp, including equality checks.
+    let current_time = Utc::now();
+    let now = DateTime::<Utc>::from_timestamp_micros(current_time.timestamp_micros())
+        .expect("current UTC timestamp fits PostgreSQL microsecond precision");
     let lease_until = now + chrono::Duration::minutes(5);
+    let lease_owner = Uuid::new_v4();
     let result = discovery_authorization::Entity::update_many()
         .col_expr(
             discovery_authorization::Column::LeaseUntil,
             Expr::value(lease_until),
         )
         .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
+        .col_expr(
+            discovery_authorization::Column::LeaseOwner,
+            Expr::value(lease_owner),
+        )
         .filter(discovery_authorization::Column::Id.eq(authorization.id))
         .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
         // Do not start work from a stale configuration read if an update was
@@ -1058,7 +1201,7 @@ async fn claim_authorization(
         )
         .exec(db)
         .await?;
-    Ok((result.rows_affected > 0).then_some(lease_until))
+    Ok((result.rows_affected == 1).then_some((lease_until, lease_owner)))
 }
 
 pub async fn list_observations(
@@ -1184,7 +1327,7 @@ pub async fn get_desired_state(
 }
 
 async fn reconcile_drift(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     tenant_id: Uuid,
     resource_id: Uuid,
     observation: &device_observation::Model,
@@ -1710,7 +1853,15 @@ mod tests {
         MAX_POLL_INTERVAL_SECONDS, discovery_retry_delay, flatten_json, sanitize_observed_data,
         set_json_pointer,
     };
+    use crate::adapters::AdapterError;
+    use crate::entities::{device_observation, device_snapshot, drift_candidate};
+    use chrono::Utc;
+    use sea_orm::{
+        ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, EntityTrait,
+        QueryFilter, Statement, TransactionTrait,
+    };
     use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn observation_sanitization_removes_secrets_recursively() {
@@ -1754,5 +1905,233 @@ mod tests {
         );
         assert_eq!(discovery_retry_delay(300, 1, false), 21_600);
         assert_eq!(discovery_retry_delay(86_400, i32::MAX, true), 86_400);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn discovery_lease_ownership_rejects_expired_workers() {
+        use crate::{entities::discovery_authorization, migration::Migrator};
+        use sea_orm_migration::MigratorTrait;
+
+        let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+            .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let mut options = ConnectOptions::new(database_url);
+        options
+            .max_connections(4)
+            .min_connections(1)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .sqlx_logging(false);
+        let db = Database::connect(options)
+            .await
+            .expect("connect Discovery lease integration PostgreSQL database");
+        Migrator::up(&db, None)
+            .await
+            .expect("apply Marron migrations");
+
+        let tenant_id = Uuid::new_v4();
+        let principal_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let source_id = Uuid::new_v4();
+        let authorization_id = Uuid::new_v4();
+        let slug = format!("discovery-lease-{}", Uuid::new_v4().simple());
+        for (sql, values) in [
+            (
+                "INSERT INTO tenants (id,slug,name) VALUES ($1,$2,'Discovery Lease Integration')",
+                vec![tenant_id.into(), slug.into()],
+            ),
+            (
+                "INSERT INTO principals (id,tenant_id,kind) VALUES ($1,$2,'user')",
+                vec![principal_id.into(), tenant_id.into()],
+            ),
+            (
+                "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','lease-test')",
+                vec![resource_id.into(), tenant_id.into()],
+            ),
+            (
+                "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'lease-test','lease-test',$3)",
+                vec![source_id.into(), tenant_id.into(), principal_id.into()],
+            ),
+            (
+                "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,poll_interval_seconds,read_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'lease-test','[]'::jsonb,'[]'::jsonb,300,true,true,$5)",
+                vec![
+                    authorization_id.into(),
+                    tenant_id.into(),
+                    source_id.into(),
+                    resource_id.into(),
+                    principal_id.into(),
+                ],
+            ),
+            (
+                "INSERT INTO resource_desired_states (id,tenant_id,resource_id,state,version,updated_by_principal_id) VALUES ($1,$2,$3,$4::jsonb,1,$5)",
+                vec![
+                    Uuid::new_v4().into(),
+                    tenant_id.into(),
+                    resource_id.into(),
+                    json!({"network":{"mtu":1500}}).to_string().into(),
+                    principal_id.into(),
+                ],
+            ),
+        ] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                sql,
+                values,
+            ))
+            .await
+            .expect("create Discovery lease fixture");
+        }
+
+        let authorization = discovery_authorization::Entity::find_by_id(authorization_id)
+            .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
+            .one(&db)
+            .await
+            .expect("load Discovery authorization")
+            .expect("fixture authorization exists");
+        let first_lease = super::claim_authorization(&db, &authorization)
+            .await
+            .expect("claim initial lease")
+            .expect("initial lease is available");
+        let persisted = discovery_authorization::Entity::find_by_id(authorization_id)
+            .one(&db)
+            .await
+            .expect("read claimed authorization")
+            .expect("authorization remains present");
+        assert_eq!(persisted.lease_owner, Some(first_lease.1));
+        assert_eq!(persisted.lease_until, Some(first_lease.0));
+        assert!(
+            super::claim_authorization(&db, &authorization)
+                .await
+                .expect("second claim query")
+                .is_none(),
+            "a second worker must not claim a live lease"
+        );
+
+        let transaction = db.begin().await.expect("begin first-owner transaction");
+        assert!(
+            super::lock_owned_authorization_lease(
+                &transaction,
+                tenant_id,
+                authorization_id,
+                first_lease.0,
+                first_lease.1,
+            )
+            .await
+            .expect("validate first lease owner")
+            .is_some()
+        );
+        transaction
+            .rollback()
+            .await
+            .expect("release first-owner row lock");
+
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE discovery_authorizations SET lease_until=now() - interval '1 second' WHERE tenant_id=$1 AND id=$2 AND lease_owner=$3",
+            vec![tenant_id.into(), authorization_id.into(), first_lease.1.into()],
+        ))
+        .await
+        .expect("expire first worker lease");
+        let refreshed_authorization = discovery_authorization::Entity::find_by_id(authorization_id)
+            .one(&db)
+            .await
+            .expect("reload expired authorization")
+            .expect("authorization remains present");
+        let second_lease = super::claim_authorization(&db, &refreshed_authorization)
+            .await
+            .expect("claim expired lease")
+            .expect("expired lease can be reclaimed");
+        assert_ne!(first_lease.1, second_lease.1);
+
+        // Worker B persists its newest state, snapshot, drift and scheduler
+        // result through the same transaction while holding the replacement lease.
+        let worker_b = super::persist_successful_observation(
+            &db,
+            &refreshed_authorization,
+            second_lease.0,
+            second_lease.1,
+            "lease-test",
+            json!({"network":{"mtu":9000}}),
+        )
+        .await
+        .expect("current owner can persist a successful result");
+        let worker_b_snapshot = worker_b.snapshot.as_ref().expect("successful snapshot");
+        assert_eq!(worker_b.drift_count, 1);
+
+        // Delayed Worker A cannot persist either a late successful or failed
+        // observation after the newer owner has committed.
+        assert!(matches!(
+            super::persist_successful_observation(
+                &db,
+                &authorization,
+                first_lease.0,
+                first_lease.1,
+                "lease-test",
+                json!({"network":{"mtu":1500}}),
+            )
+            .await,
+            Err(super::DeviceDiscoveryError::AlreadyRunning)
+        ));
+        assert!(matches!(
+            super::record_failed_observation(
+                &db,
+                &authorization,
+                first_lease.0,
+                first_lease.1,
+                "lease-test",
+                AdapterError::new("late_worker_error", "stale worker failed", false),
+            )
+            .await,
+            Err(super::DeviceDiscoveryError::AlreadyRunning)
+        ));
+
+        assert!(
+            super::update_next_run(&db, &authorization, first_lease.0, first_lease.1)
+                .await
+                .is_err(),
+            "a stale worker must not update scheduler state after the current worker completes"
+        );
+        let observations = device_observation::Entity::find()
+            .filter(device_observation::Column::AuthorizationId.eq(authorization_id))
+            .all(&db)
+            .await
+            .expect("read observations");
+        assert_eq!(
+            observations.len(),
+            1,
+            "stale worker must not insert Observation"
+        );
+        assert_eq!(observations[0].id, worker_b.observation.id);
+        assert_eq!(observations[0].normalized_data["network"]["mtu"], 9000);
+
+        let snapshots = device_snapshot::Entity::find()
+            .filter(device_snapshot::Column::ResourceId.eq(resource_id))
+            .all(&db)
+            .await
+            .expect("read snapshots");
+        assert_eq!(snapshots.len(), 1, "stale worker must not insert Snapshot");
+        assert_eq!(snapshots[0].id, worker_b_snapshot.id);
+        assert_eq!(snapshots[0].normalized_data["network"]["mtu"], 9000);
+
+        let drift = drift_candidate::Entity::find()
+            .filter(drift_candidate::Column::ResourceId.eq(resource_id))
+            .all(&db)
+            .await
+            .expect("read drift candidates");
+        assert_eq!(drift.len(), 1, "stale worker must not overwrite Drift");
+        assert_eq!(drift[0].observation_id, worker_b.observation.id);
+        assert_eq!(drift[0].snapshot_id, worker_b_snapshot.id);
+        assert_eq!(drift[0].desired_value, Some(json!(1500)));
+        assert_eq!(drift[0].observed_value, Some(json!(9000)));
+
+        let released = discovery_authorization::Entity::find_by_id(authorization_id)
+            .one(&db)
+            .await
+            .expect("read scheduler state after stale worker attempts")
+            .expect("authorization remains present");
+        assert_eq!(released.lease_until, None);
+        assert_eq!(released.lease_owner, None);
+        assert_eq!(released.consecutive_failures, 0);
+        assert_eq!(released.last_error_code, None);
+        assert!(released.next_run_at > Utc::now());
     }
 }

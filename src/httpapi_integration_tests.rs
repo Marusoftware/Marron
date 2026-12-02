@@ -11,7 +11,8 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectOptions, Database, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend,
+    EntityTrait, QueryFilter, Set, Statement,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{Value, json};
@@ -794,6 +795,24 @@ async fn phase1_http_api_integration() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let response = request(
         &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{bond_id}"),
+        Some(&owner.token),
+        Some(json!({"interface_type":"physical"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{eth1_id}"),
+        Some(&owner.token),
+        Some(json!({"interface_type":"virtual"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
         Method::POST,
         "/api/v1/interfaces",
         Some(&owner.token),
@@ -849,6 +868,20 @@ async fn phase1_http_api_integration() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    let source_type_change = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE interfaces SET interface_type='physical' WHERE tenant_id=$1 AND id=$2",
+            vec![
+                owner.tenant_id.into(),
+                Uuid::parse_str(&bridge_id).unwrap().into(),
+            ],
+        ))
+        .await;
+    assert!(
+        source_type_change.is_err(),
+        "PostgreSQL must prevent a Bridge source from changing to a non-Bridge type"
+    );
     let response = request(
         &app,
         Method::POST,
@@ -868,6 +901,20 @@ async fn phase1_http_api_integration() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    let target_type_change = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE interfaces SET interface_type='virtual' WHERE tenant_id=$1 AND id=$2",
+            vec![
+                owner.tenant_id.into(),
+                Uuid::parse_str(&eth1_id).unwrap().into(),
+            ],
+        ))
+        .await;
+    assert!(
+        target_type_change.is_err(),
+        "PostgreSQL must prevent a Bond member from changing to a non-physical type"
+    );
     let response = request(
         &app,
         Method::POST,

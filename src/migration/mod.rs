@@ -10,6 +10,7 @@ pub mod m20261202_000009_device_adapters_discovery;
 pub mod m20261202_000010_create_operations;
 pub mod m20261202_000011_create_map_groups;
 pub mod m20261202_000012_phase2_review_fixes;
+pub mod m20261202_000013_phase2_hardening;
 
 use sea_orm_migration::prelude::*;
 
@@ -31,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000010_create_operations::Migration),
             Box::new(m20261202_000011_create_map_groups::Migration),
             Box::new(m20261202_000012_phase2_review_fixes::Migration),
+            Box::new(m20261202_000013_phase2_hardening::Migration),
         ]
     }
 }

@@ -79,14 +79,24 @@ when a management link may be disabled), so Apply requires approval from a
 second principal. `ApplyAuthorization` is passed as approved only after the
 Operations workflow has validated that approval.
 
-The built-in Ansible Runner resolves `inventory` and `limit` to exactly one
-host, provides read-only `state.read` for Preview and Verify, and compares the
-requested state with fresh observed state. It does not advertise
-`config.backup` or `config.rollback`, so plans using Ansible cannot promise a
-rollback. Linux Native exposes target capabilities only when the Adapter is
-bound to that Resource and its original network namespace still matches;
-Apply / Rollback additionally require `CAP_NET_ADMIN` and confirmed absence
-of competing network managers.
+The built-in Ansible Runner currently provides read-only Discovery and Verify
+only. It resolves a static INI inventory to one unique host alias and binds
+that inventory / alias pair plus the Resource's `management_address` to one
+Resource through the persisted Discovery Authorization target. SSH inventory
+hosts must resolve to that exact address; changing an inventory alias to point
+at another address is rejected. The Operations bridge treats the saved
+authorization target as authoritative and rejects Resource, Adapter,
+inventory, host, or management-address mismatches in every execution phase.
+Because arbitrary Ansible Playbooks cannot be safely simulated (Check Mode can execute tasks,
+including `check_mode: false`, and state-only comparison is not a truthful
+preview), `plan()` returns `ansible_preview_unavailable` and the Runner does
+not advertise `config.validate` or `config.apply`. Operations therefore
+cannot treat an Ansible Plan as previewed or proceed to Apply. This is an
+intentional safety restriction until a constrained declarative planner exists.
+Backup and Rollback are unavailable. Linux Native exposes target capabilities
+only when the Adapter is bound to that Resource and its original network
+namespace still matches; Apply / Rollback additionally require
+`CAP_NET_ADMIN` and confirmed absence of competing network managers.
 
 `POST /operations/plans` accepts an optional `authorization_ids` object keyed
 by Resource UUID. Each value is that Resource's Discovery Authorization UUID.
