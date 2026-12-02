@@ -529,6 +529,14 @@ pub async fn preview_plan(
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
         })?;
+    let authorization_snapshot = authorization_target_snapshot(
+        db,
+        tenant_id,
+        &details.plan.adapter_id,
+        &details.resource_ids,
+        &authorization_ids,
+    )
+    .await?;
     if !matches!(
         details.plan.status.as_str(),
         "draft"
@@ -552,6 +560,7 @@ pub async fn preview_plan(
             &details.plan.adapter_id,
             &details.resource_ids,
             &authorization_ids,
+            &authorization_snapshot.targets,
             &details.plan.desired_state,
         )
         .await
@@ -578,6 +587,7 @@ pub async fn preview_plan(
                 &details.plan.adapter_id,
                 *resource_id,
                 &authorization_ids,
+                &authorization_snapshot.targets,
                 &details.plan.desired_state,
             )
             .await
@@ -590,6 +600,7 @@ pub async fn preview_plan(
         operation: details.plan.operation.clone(),
         resource_ids: details.resource_ids.clone(),
         authorization_ids,
+        authorization_targets: authorization_snapshot.targets.clone(),
         desired_state: details.plan.desired_state.clone(),
         current_states: serde_json::to_value(&current_states)
             .map_err(|_| OperationsError::Invalid("could not serialize current state"))?,
@@ -598,6 +609,19 @@ pub async fn preview_plan(
         .plan(request.clone())
         .await
         .map_err(OperationsError::Adapter)?;
+    let latest_authorization_snapshot = authorization_target_snapshot(
+        db,
+        tenant_id,
+        &details.plan.adapter_id,
+        &details.resource_ids,
+        &request.authorization_ids,
+    )
+    .await?;
+    if latest_authorization_snapshot.fingerprints != authorization_snapshot.fingerprints {
+        return Err(OperationsError::Conflict(
+            "a Discovery authorization target changed while Preview was being generated; request a fresh Preview",
+        ));
+    }
     if adapter_plan.steps.is_empty() || adapter_plan.steps.len() > MAX_PLAN_STEPS {
         return Err(OperationsError::Invalid(
             "Adapter Registry returned an empty or oversized plan",
@@ -652,6 +676,7 @@ pub async fn preview_plan(
     let preconditions = json!({
         "resource_states": current_states,
         "adapter": adapter_plan.preconditions,
+        "authorization_target_fingerprints": authorization_snapshot.fingerprints,
     });
     let adapter_preview = serde_json::to_value(&adapter_plan)
         .map_err(|_| OperationsError::Invalid("could not serialize adapter preview"))?;
@@ -949,6 +974,74 @@ struct PlanUpdateGuard {
     plan_digest: Option<String>,
 }
 
+#[derive(FromQueryResult)]
+struct AuthorizationTargetRow {
+    resource_id: Uuid,
+    adapter_id: String,
+    target: JsonValue,
+}
+
+struct AuthorizationTargetSnapshot {
+    targets: BTreeMap<Uuid, JsonValue>,
+    fingerprints: BTreeMap<Uuid, String>,
+}
+
+/// Capture the immutable Resource / Adapter / target binding that a Plan is
+/// previewed against. The fingerprint is included in the Plan digest; the
+/// target itself is passed to every later bridge call and compared with the
+/// currently persisted authorization immediately before adapter execution.
+async fn authorization_target_snapshot(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    adapter_id: &str,
+    resource_ids: &[Uuid],
+    authorization_ids: &BTreeMap<Uuid, Uuid>,
+) -> Result<AuthorizationTargetSnapshot, OperationsError> {
+    let mut targets = BTreeMap::new();
+    let mut fingerprints = BTreeMap::new();
+    for (resource_id, authorization_id) in authorization_ids {
+        if !resource_ids.contains(resource_id) {
+            return Err(OperationsError::Conflict(
+                "a Discovery authorization references a Resource outside this Plan",
+            ));
+        }
+        let row: Option<AuthorizationTargetRow> = fetch_one(
+            db,
+            "SELECT resource_id, adapter_id, target FROM discovery_authorizations \
+             WHERE tenant_id = $1 AND id = $2 AND resource_id = $3",
+            vec![
+                tenant_id.into(),
+                (*authorization_id).into(),
+                (*resource_id).into(),
+            ],
+        )
+        .await?;
+        let Some(row) = row else {
+            return Err(OperationsError::Conflict(
+                "a selected Discovery authorization no longer belongs to this Tenant and Resource",
+            ));
+        };
+        if row.resource_id != *resource_id || row.adapter_id != adapter_id {
+            return Err(OperationsError::Conflict(
+                "a selected Discovery authorization belongs to a different Resource or Adapter",
+            ));
+        }
+        let fingerprint = json_digest(&json!({
+            "authorization_id": authorization_id,
+            "tenant_id": tenant_id,
+            "resource_id": resource_id,
+            "adapter_id": adapter_id,
+            "target": row.target,
+        }))?;
+        targets.insert(*resource_id, row.target);
+        fingerprints.insert(*resource_id, fingerprint);
+    }
+    Ok(AuthorizationTargetSnapshot {
+        targets,
+        fingerprints,
+    })
+}
+
 pub async fn apply_plan(
     db: &DatabaseConnection,
     registry: &dyn OperationsAdapterBridge,
@@ -975,6 +1068,7 @@ pub async fn apply_plan(
                 &active.plan.adapter_id,
                 &active.resource_ids,
                 &active.request.plan.authorization_ids,
+                &active.request.plan.authorization_targets,
                 &active.request.plan.desired_state,
             )
             .await
@@ -1099,6 +1193,7 @@ pub async fn verify_plan(
                 &active.plan.adapter_id,
                 &active.resource_ids,
                 &active.request.plan.authorization_ids,
+                &active.request.plan.authorization_targets,
                 &active.request.plan.desired_state,
             )
             .await
@@ -1228,7 +1323,7 @@ pub async fn rollback_plan(
         rollback_request.backup_references = backup.backups;
         rollback_request.backup_payloads = Some(serde_json::to_value(backup_payloads)
             .map_err(|_| OperationsError::Invalid("could not load pre-change backup payloads"))?);
-        let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids, &active.request.plan.desired_state)
+        let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids, &active.request.plan.authorization_targets, &active.request.plan.desired_state)
             .await.map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.rollback")?;
         let report = registry.rollback(&rollback_request).await.map_err(OperationsError::Adapter)?;
@@ -1367,12 +1462,37 @@ async fn start_run(
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
         })?;
+    let authorization_snapshot = authorization_target_snapshot(
+        &tx,
+        tenant_id,
+        &details.plan.adapter_id,
+        &details.resource_ids,
+        &authorization_ids,
+    )
+    .await?;
+    let expected_fingerprints: BTreeMap<Uuid, String> = details
+        .plan
+        .preconditions
+        .get("authorization_target_fingerprints")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            OperationsError::Conflict("the saved Discovery authorization target binding is invalid")
+        })?
+        .unwrap_or_default();
+    if authorization_snapshot.fingerprints != expected_fingerprints {
+        return Err(OperationsError::Conflict(
+            "a Discovery authorization target changed after Preview; generate a new Preview before execution",
+        ));
+    }
     let request = AdapterPlanRequest {
         tenant_id,
         adapter_id: details.plan.adapter_id.clone(),
         operation: details.plan.operation.clone(),
         resource_ids: details.resource_ids.clone(),
         authorization_ids,
+        authorization_targets: authorization_snapshot.targets,
         desired_state: details.plan.desired_state.clone(),
         current_states: details
             .plan
@@ -1474,6 +1594,7 @@ async fn check_preconditions(
                 &active.plan.adapter_id,
                 *resource_id,
                 &active.request.plan.authorization_ids,
+                &active.request.plan.authorization_targets,
                 &active.request.plan.desired_state,
             )
             .await

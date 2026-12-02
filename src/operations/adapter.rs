@@ -26,6 +26,9 @@ pub struct AdapterPlanRequest {
     /// The production bridge resolves protocols and credentials through
     /// Agent 3's tenant- and Resource-scoped authorization helpers.
     pub authorization_ids: BTreeMap<Uuid, Uuid>,
+    /// Exact Resource-scoped target captured at Preview. Later phases must
+    /// reject an authorization whose persisted target differs from this map.
+    pub authorization_targets: BTreeMap<Uuid, Value>,
     pub desired_state: Value,
     pub current_states: Value,
 }
@@ -143,6 +146,7 @@ pub trait OperationsAdapterBridge: Send + Sync {
         adapter_id: &str,
         resource_ids: &[Uuid],
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        authorization_targets: &BTreeMap<Uuid, Value>,
         target: &Value,
     ) -> Result<CapabilityReport, AdapterError>;
 
@@ -152,6 +156,7 @@ pub trait OperationsAdapterBridge: Send + Sync {
         adapter_id: &str,
         resource_id: Uuid,
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        authorization_targets: &BTreeMap<Uuid, Value>,
         target: &Value,
     ) -> Result<Value, AdapterError>;
 
@@ -193,6 +198,7 @@ impl OperationsAdapterBridge for UnavailableOperationsAdapterBridge {
         _adapter_id: &str,
         _resource_ids: &[Uuid],
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
         Err(unavailable())
@@ -204,6 +210,7 @@ impl OperationsAdapterBridge for UnavailableOperationsAdapterBridge {
         _adapter_id: &str,
         _resource_id: Uuid,
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<Value, AdapterError> {
         Err(unavailable())

@@ -3,7 +3,14 @@
 //! Run against a disposable PostgreSQL database with:
 //! `MARRON_TEST_DATABASE_URL=... cargo test --locked phase2_operations_http_api_integration -- --ignored --nocapture`
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -166,6 +173,9 @@ async fn json_body(response: Response) -> Value {
 #[derive(Clone)]
 struct FakeOperationsBridge {
     db: sea_orm::DatabaseConnection,
+    apply_calls: Arc<AtomicUsize>,
+    verify_calls: Arc<AtomicUsize>,
+    rollback_calls: Arc<AtomicUsize>,
 }
 
 fn successful_steps(request: &AdapterExecutionRequest) -> Vec<AdapterStepResult> {
@@ -191,6 +201,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         adapter_id: &str,
         _resource_ids: &[Uuid],
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
         Ok(CapabilityReport {
@@ -215,6 +226,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         _adapter_id: &str,
         _resource_id: Uuid,
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<Value, AdapterError> {
         Ok(json!({"link": "up", "mtu": 1500}))
@@ -296,6 +308,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         &self,
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterExecutionReport, AdapterError> {
+        self.apply_calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(
             request.backup_references.len(),
             request.plan.resource_ids.len()
@@ -311,6 +324,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         &self,
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterVerifyReport, AdapterError> {
+        self.verify_calls.fetch_add(1, Ordering::SeqCst);
         Ok(AdapterVerifyReport {
             verified: true,
             summary: "fake verification succeeded".into(),
@@ -323,6 +337,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         &self,
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterExecutionReport, AdapterError> {
+        self.rollback_calls.fetch_add(1, Ordering::SeqCst);
         if request.backup_payloads.is_none() || request.backup_references.is_empty() {
             return Err(AdapterError::Failed(
                 "rollback did not receive the stored backup payload".into(),
@@ -368,7 +383,40 @@ async fn phase2_operations_http_api_integration() {
     .await
     .expect("create Operations integration Resource");
 
-    let bridge = Arc::new(FakeOperationsBridge { db: db.clone() });
+    let source_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id, tenant_id, name, driver, created_by_principal_id) VALUES ($1, $2, 'operations-integration-source', 'fake-operations', $3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create Operations integration Discovery source");
+    let authorization_id = Uuid::new_v4();
+    let original_target = json!({"endpoint": "192.0.2.10"});
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations (id, tenant_id, source_id, resource_id, adapter_id, protocols, capabilities, target, read_allowed, config_change_allowed, enabled, created_by_principal_id) VALUES ($1, $2, $3, $4, 'fake-operations', '[]'::jsonb, '[]'::jsonb, $5, true, true, true, $6)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            original_target.clone().into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create Resource-scoped Discovery authorization");
+
+    let apply_calls = Arc::new(AtomicUsize::new(0));
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let rollback_calls = Arc::new(AtomicUsize::new(0));
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: apply_calls.clone(),
+        verify_calls: verify_calls.clone(),
+        rollback_calls: rollback_calls.clone(),
+    });
     let app =
         httpapi::router_with_components(db.clone(), adapters::default_registry(), None, bridge);
 
@@ -382,7 +430,7 @@ async fn phase2_operations_http_api_integration() {
             "operation": "configure-interface",
             "adapter_id": "fake-operations",
             "resource_ids": [resource_id],
-            "authorization_ids": {},
+            "authorization_ids": {(resource_id.to_string()): authorization_id},
             "desired_state": {"interface": "eth0", "mtu": 9000}
         })),
     )
@@ -402,7 +450,7 @@ async fn phase2_operations_http_api_integration() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let preview = json_body(response).await;
-    let digest = preview["plan_digest"]
+    let mut digest = preview["plan_digest"]
         .as_str()
         .expect("preview digest")
         .to_owned();
@@ -436,6 +484,67 @@ async fn phase2_operations_http_api_integration() {
     assert_eq!(approved["status"], "approved");
     assert_eq!(approved["approvals"].as_array().unwrap().len(), 1);
 
+    // An authorization retargeted after approval no longer matches the
+    // fingerprint included in the Plan digest and must not reach Apply.
+    let retargeted_target = json!({"endpoint": "192.0.2.99"});
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE discovery_authorizations SET target = $1 WHERE tenant_id = $2 AND id = $3",
+        vec![
+            retargeted_target.clone().into(),
+            owner.tenant_id.into(),
+            authorization_id.into(),
+        ],
+    ))
+    .await
+    .expect("retarget Discovery authorization after Preview");
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/apply"),
+        Some(&owner.token),
+        Some(json!({"plan_digest": digest})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        json_body(response)
+            .await
+            .to_string()
+            .contains("target changed after Preview")
+    );
+    assert_eq!(
+        apply_calls.load(Ordering::SeqCst),
+        0,
+        "retargeted Apply must not reach the Adapter bridge"
+    );
+
+    // A new Preview pins the newly selected target and requires a fresh
+    // approval of the new digest before Apply can proceed.
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let refreshed_preview = json_body(response).await;
+    digest = refreshed_preview["plan_digest"]
+        .as_str()
+        .expect("refreshed preview digest")
+        .to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest": digest, "decision": "approved"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
     let response = request(
         &app,
         Method::POST,
@@ -449,10 +558,23 @@ async fn phase2_operations_http_api_integration() {
     assert_eq!(applied["plan"]["status"], "applied");
     assert_eq!(applied["run"]["phase"], "apply");
     assert_eq!(applied["run"]["status"], "succeeded");
+    assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
     assert!(
         !applied.to_string().contains("backup-payload-must-not-leak"),
         "raw backup payloads must not be serialized into operation responses"
     );
+
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE discovery_authorizations SET target = $1 WHERE tenant_id = $2 AND id = $3",
+        vec![
+            original_target.clone().into(),
+            owner.tenant_id.into(),
+            authorization_id.into(),
+        ],
+    ))
+    .await
+    .expect("change Discovery target after Apply");
 
     let response = request(
         &app,
@@ -462,7 +584,34 @@ async fn phase2_operations_http_api_integration() {
         Some(json!({"plan_digest": digest})),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        verify_calls.load(Ordering::SeqCst),
+        0,
+        "retargeted Verify must not reach the Adapter bridge"
+    );
+
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE discovery_authorizations SET target = $1 WHERE tenant_id = $2 AND id = $3",
+        vec![
+            retargeted_target.clone().into(),
+            owner.tenant_id.into(),
+            authorization_id.into(),
+        ],
+    ))
+    .await
+    .expect("restore pinned Discovery target before Verify");
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/verify"),
+        Some(&owner.token),
+        Some(json!({"plan_digest": digest})),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
     let verified = json_body(response).await;
     assert_eq!(verified["plan"]["status"], "verified");
     assert_eq!(verified["run"]["phase"], "verify");
@@ -470,6 +619,43 @@ async fn phase2_operations_http_api_integration() {
 
     // A successfully verified change remains explicitly reversible while its
     // preview digest and complete pre-change backup are still available.
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE discovery_authorizations SET target = $1 WHERE tenant_id = $2 AND id = $3",
+        vec![
+            original_target.clone().into(),
+            owner.tenant_id.into(),
+            authorization_id.into(),
+        ],
+    ))
+    .await
+    .expect("change Discovery target before Rollback");
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/rollback"),
+        Some(&owner.token),
+        Some(json!({"plan_digest": digest})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        rollback_calls.load(Ordering::SeqCst),
+        0,
+        "retargeted Rollback must not reach the Adapter bridge"
+    );
+
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE discovery_authorizations SET target = $1 WHERE tenant_id = $2 AND id = $3",
+        vec![
+            retargeted_target.clone().into(),
+            owner.tenant_id.into(),
+            authorization_id.into(),
+        ],
+    ))
+    .await
+    .expect("restore pinned Discovery target before Rollback");
     let response = request(
         &app,
         Method::POST,
@@ -479,6 +665,7 @@ async fn phase2_operations_http_api_integration() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
     let rolled_back = json_body(response).await;
     assert_eq!(rolled_back["plan"]["status"], "rolled_back");
     assert_eq!(rolled_back["run"]["phase"], "rollback");

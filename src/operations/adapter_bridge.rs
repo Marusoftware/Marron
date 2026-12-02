@@ -48,6 +48,10 @@ struct AuthorizationContext {
     credential: Option<SecretValue>,
 }
 
+fn authorization_target_matches(expected: Option<&Value>, current: &Value) -> bool {
+    expected == Some(current)
+}
+
 impl AdapterRegistryOperationsBridge {
     pub fn new(
         db: DatabaseConnection,
@@ -76,12 +80,14 @@ impl AdapterRegistryOperationsBridge {
         authorized_resource_id == resource_id && authorized_adapter_id == adapter_id
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn authorization_context(
         &self,
         tenant_id: Uuid,
         resource_id: Uuid,
         adapter_id: &str,
         authorization_id: Option<Uuid>,
+        expected_target: Option<&Value>,
         for_configuration: bool,
         load_credential: bool,
     ) -> Result<Option<AuthorizationContext>, AdapterError> {
@@ -107,6 +113,11 @@ impl AdapterRegistryOperationsBridge {
         {
             return Err(AdapterError::Failed(
                 "Discovery authorization does not grant this Resource and Adapter operation".into(),
+            ));
+        }
+        if !authorization_target_matches(expected_target, &authorization.target) {
+            return Err(AdapterError::Failed(
+                "Discovery authorization target changed after the Plan Preview".into(),
             ));
         }
 
@@ -248,6 +259,7 @@ impl AdapterRegistryOperationsBridge {
         target: Value,
         requested_capabilities: CapabilitySet,
         authorization_id: Option<Uuid>,
+        expected_target: Option<&Value>,
         for_configuration: bool,
     ) -> Result<AdapterRequest, AdapterError> {
         let scope = self
@@ -256,6 +268,7 @@ impl AdapterRegistryOperationsBridge {
                 resource_id,
                 adapter_id,
                 authorization_id,
+                expected_target,
                 for_configuration,
                 true,
             )
@@ -352,6 +365,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         adapter_id: &str,
         resource_ids: &[Uuid],
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        authorization_targets: &BTreeMap<Uuid, Value>,
         target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
         let adapter = self.adapter(adapter_id)?;
@@ -364,6 +378,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     *resource_id,
                     adapter_id,
                     authorization_id,
+                    authorization_targets.get(resource_id),
                     false,
                     true,
                 )
@@ -404,6 +419,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         adapter_id: &str,
         resource_id: Uuid,
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        authorization_targets: &BTreeMap<Uuid, Value>,
         target: &Value,
     ) -> Result<Value, AdapterError> {
         let adapter = self.adapter(adapter_id)?;
@@ -414,6 +430,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                 resource_id,
                 adapter_id,
                 authorization_id,
+                authorization_targets.get(&resource_id),
                 false,
                 true,
             )
@@ -471,6 +488,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     request.desired_state.clone(),
                     CapabilitySet::new(["config.validate"]),
                     authorization_id,
+                    request.authorization_targets.get(resource_id),
                     false,
                 )
                 .await?;
@@ -558,6 +576,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     request.plan.desired_state.clone(),
                     CapabilitySet::new(["config.backup"]),
                     authorization_id,
+                    request.plan.authorization_targets.get(resource_id),
                     true,
                 )
                 .await
@@ -681,6 +700,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     request.plan.desired_state.clone(),
                     CapabilitySet::new(["config.apply"]),
                     authorization_id,
+                    request.plan.authorization_targets.get(resource_id),
                     true,
                 )
                 .await?;
@@ -770,6 +790,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     *resource_id,
                     &request.plan.adapter_id,
                     authorization_id,
+                    request.plan.authorization_targets.get(resource_id),
                     false,
                     true,
                 )
@@ -896,6 +917,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     request.plan.desired_state.clone(),
                     CapabilitySet::new(["config.rollback"]),
                     authorization_id,
+                    request.plan.authorization_targets.get(resource_id),
                     true,
                 )
                 .await?;
@@ -995,6 +1017,28 @@ mod tests {
     };
 
     use super::{AdapterRegistryOperationsBridge, AuthorizationContext};
+
+    #[test]
+    fn adapter_calls_require_the_exact_target_captured_by_preview() {
+        let previewed = json!({
+            "inventory": "hosts/production.ini",
+            "limit": "switch-01",
+            "management_address": "192.0.2.10"
+        });
+        assert!(super::authorization_target_matches(
+            Some(&previewed),
+            &previewed
+        ));
+        assert!(!super::authorization_target_matches(None, &previewed));
+        assert!(!super::authorization_target_matches(
+            Some(&previewed),
+            &json!({
+                "inventory": "hosts/production.ini",
+                "limit": "switch-02",
+                "management_address": "192.0.2.20"
+            })
+        ));
+    }
 
     #[test]
     fn discovery_authorization_must_match_resource_and_adapter() {
@@ -1212,6 +1256,7 @@ mod tests {
                 operation: "set_mtu".into(),
                 resource_ids: vec![resource_id],
                 authorization_ids: Default::default(),
+                authorization_targets: Default::default(),
                 desired_state: desired_state.clone(),
                 current_states: json!({}),
             },

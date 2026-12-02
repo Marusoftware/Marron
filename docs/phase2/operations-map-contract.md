@@ -103,7 +103,14 @@ by Resource UUID. Each value is that Resource's Discovery Authorization UUID.
 The IDs are tenant-bound, unique within a Plan, persisted in
 `operation_plans.adapter_authorizations`, included in the Plan digest, and
 passed with the tenant ID through `AdapterPlanRequest` and
-`AdapterExecutionRequest`. The UI lists the readable authorizations for the
+`AdapterExecutionRequest`. Preview also captures each selected authorization's
+Resource / Adapter / target fingerprint in Plan preconditions, so the Plan
+digest pins the exact host mapping that was reviewed and approved. Preview
+checks the mapping again after Adapter planning; Apply, Verify, and Rollback
+recheck it before starting a run, and the production bridge compares the live
+authorization target with the pinned target again at each Adapter call. A
+changed mapping requires a new Preview and approval; it cannot silently
+retarget an already-approved Plan. The UI lists the readable authorizations for the
 selected Adapter and only lets configuration-granted authorizations be
 selected. An omitted authorization is suitable only for an Adapter that does
 not need a Discovery credential or protocol grant. A production bridge must
