@@ -65,7 +65,7 @@ The initial relation kinds are:
 | `virtual_parent` | Virtual Interface | parent Interface | Virtual Interface is backed by the parent. |
 | `tunnel_underlay` | Tunnel Interface | underlay Interface | Tunnel uses the underlay. |
 
-The `kind` column is extensible text. The database checks that `bridge_member`, `bond_member`, `vlan_parent`, `virtual_parent`, and `tunnel_underlay` use the expected source Interface type. `lower_interface` is intentionally generic. The database rejects self-edges and any directed cycle, including cycles spanning multiple relation kinds. Relation direction is significant; consumers should not silently reverse edges.
+The `kind` column is extensible text. The database checks that `bridge_member`, `bond_member`, `vlan_parent`, `virtual_parent`, and `tunnel_underlay` use the expected source Interface type. For existing Bridge / Bond memberships, changing either the source or target Interface type is also validated: Bridge sources must remain `bridge`, Bond sources must remain `bond`, Bridge members cannot become `bridge` / `tunnel`, and Bond members must remain `physical`. Rust API validation returns Conflict for these incompatible changes, and the PostgreSQL trigger independently rejects direct SQL updates. Migration `0013_phase2_hardening` adds source-side checks while retaining target-side checks; its Down migration restores the earlier target-only trigger function. `lower_interface` is intentionally generic. The database rejects self-edges and any directed cycle, including cycles spanning multiple relation kinds. Relation direction is significant; consumers should not silently reverse edges.
 
 ## VLAN and L2Domain contract for Agent 2
 
