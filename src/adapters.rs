@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs::OpenOptions,
     io::Write,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, RwLock},
@@ -112,6 +113,14 @@ pub trait DeviceAdapter: Send + Sync {
 
     async fn get_capabilities(&self) -> CapabilitySet;
 
+    /// Resolve capabilities for one explicit target. Adapters with device or
+    /// namespace bindings must fail closed when the target cannot be proven.
+    async fn get_capabilities_for(&self, _request: &AdapterRequest) -> CapabilitySet {
+        // A process-wide capability declaration cannot prove compatibility
+        // with a particular device. Adapters must opt in with target checks.
+        CapabilitySet::default()
+    }
+
     async fn discover(&self, _request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
         Err(AdapterError::unsupported("discover"))
     }
@@ -196,7 +205,7 @@ impl AdapterRegistry {
 
 pub fn default_registry() -> AdapterRegistry {
     let registry = AdapterRegistry::default();
-    registry.register(Arc::new(LinuxNativeAdapter::default()));
+    registry.register(Arc::new(LinuxNativeAdapter::from_env()));
     registry.register(Arc::new(AnsibleRunner::from_env()));
     registry
 }
@@ -230,10 +239,50 @@ pub async fn require_capability(
 pub struct LinuxNativeAdapter {
     ip_binary: PathBuf,
     bridge_binary: PathBuf,
+    binding: Option<LinuxNativeBinding>,
+    namespace_path: PathBuf,
     #[cfg(test)]
     test_network_admin: bool,
     #[cfg(test)]
     test_unmanaged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetworkNamespaceIdentity {
+    device: u64,
+    inode: u64,
+    link: String,
+}
+
+impl NetworkNamespaceIdentity {
+    fn read(path: &Path) -> Result<Self, AdapterError> {
+        let metadata = std::fs::metadata(path).map_err(|_| {
+            AdapterError::new(
+                "network_namespace_unavailable",
+                "the bound network namespace is no longer available",
+                true,
+            )
+        })?;
+        let link = std::fs::read_link(path).map_err(|_| {
+            AdapterError::new(
+                "network_namespace_unavailable",
+                "the bound network namespace identity cannot be read",
+                true,
+            )
+        })?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            link: link.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LinuxNativeBinding {
+    tenant_id: Uuid,
+    resource_id: Uuid,
+    namespace: NetworkNamespaceIdentity,
 }
 
 impl Default for LinuxNativeAdapter {
@@ -241,6 +290,8 @@ impl Default for LinuxNativeAdapter {
         Self {
             ip_binary: PathBuf::from("ip"),
             bridge_binary: PathBuf::from("bridge"),
+            binding: None,
+            namespace_path: PathBuf::from("/proc/self/ns/net"),
             #[cfg(test)]
             test_network_admin: false,
             #[cfg(test)]
@@ -254,11 +305,138 @@ impl LinuxNativeAdapter {
         Self {
             ip_binary: ip_binary.into(),
             bridge_binary: bridge_binary.into(),
+            binding: None,
+            namespace_path: PathBuf::from("/proc/self/ns/net"),
             #[cfg(test)]
             test_network_admin: false,
             #[cfg(test)]
             test_unmanaged: false,
         }
+    }
+
+    /// Bind this adapter to exactly one Resource and the network namespace
+    /// occupied by the Adapter process at configuration time. The adapter
+    /// cannot target another namespace or a remote Resource.
+    pub fn bind_to_current_namespace(
+        mut self,
+        tenant_id: Uuid,
+        resource_id: Uuid,
+    ) -> Result<Self, AdapterError> {
+        let namespace = NetworkNamespaceIdentity::read(&self.namespace_path)?;
+        self.binding = Some(LinuxNativeBinding {
+            tenant_id,
+            resource_id,
+            namespace,
+        });
+        Ok(self)
+    }
+
+    fn from_env() -> Self {
+        let adapter = Self::default();
+        let tenant_id = std::env::var("MARRON_LINUX_NATIVE_TENANT_ID")
+            .ok()
+            .and_then(|value| Uuid::parse_str(&value).ok());
+        let resource_id = std::env::var("MARRON_LINUX_NATIVE_RESOURCE_ID")
+            .ok()
+            .and_then(|value| Uuid::parse_str(&value).ok());
+        match (tenant_id, resource_id) {
+            (Some(tenant_id), Some(resource_id)) => {
+                match adapter
+                    .clone()
+                    .bind_to_current_namespace(tenant_id, resource_id)
+                {
+                    Ok(adapter) => adapter,
+                    Err(error) => {
+                        tracing::warn!(code = %error.code, "Linux Native Adapter remains unbound: {}", error.message);
+                        adapter
+                    }
+                }
+            }
+            _ => {
+                tracing::info!(
+                    "Linux Native Adapter is unbound; configure MARRON_LINUX_NATIVE_TENANT_ID and MARRON_LINUX_NATIVE_RESOURCE_ID to enable a single-Resource binding"
+                );
+                adapter
+            }
+        }
+    }
+
+    fn validate_target(&self, request: &AdapterRequest) -> Result<(), AdapterError> {
+        let binding = self.binding.as_ref().ok_or_else(|| {
+            AdapterError::new(
+                "resource_not_bound",
+                "Linux Native is not bound to a specific tenant, Resource, and network namespace",
+                false,
+            )
+        })?;
+        if request.tenant_id != binding.tenant_id || request.resource_id != binding.resource_id {
+            return Err(AdapterError::new(
+                "resource_binding_mismatch",
+                "request tenant or Resource does not match the Linux Native binding",
+                false,
+            ));
+        }
+        for (field, expected) in [
+            ("tenant_id", binding.tenant_id),
+            ("resource_id", binding.resource_id),
+        ] {
+            if let Some(value) = request.target.get(field) {
+                let actual = value.as_str().and_then(|value| Uuid::parse_str(value).ok());
+                if actual != Some(expected) {
+                    return Err(AdapterError::new(
+                        "resource_binding_mismatch",
+                        format!("Adapter target {field} does not match the Linux Native binding"),
+                        false,
+                    ));
+                }
+            }
+        }
+        let current = NetworkNamespaceIdentity::read(&self.namespace_path)?;
+        if current != binding.namespace {
+            return Err(AdapterError::new(
+                "network_namespace_mismatch",
+                "the Adapter process is no longer in its bound network namespace",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn runtime_capabilities(&self) -> CapabilitySet {
+        let mut capabilities = BTreeSet::new();
+        if self.ip_json(&["-j", "-d", "link", "show"]).await.is_ok() {
+            capabilities.insert("discovery.interfaces".into());
+            capabilities.insert("state.read".into());
+            capabilities.insert("config.backup".into());
+            capabilities.insert("config.verify".into());
+            capabilities.insert("config.validate".into());
+        }
+        if self.ip_json(&["-j", "address", "show"]).await.is_ok() {
+            capabilities.insert("discovery.addresses".into());
+        }
+        if self
+            .ip_json(&["-j", "route", "show", "table", "all"])
+            .await
+            .is_ok()
+        {
+            capabilities.insert("discovery.routes".into());
+        }
+        if run_command(
+            &self.bridge_binary,
+            &["-j", "vlan", "show"],
+            COMMAND_TIMEOUT,
+        )
+        .await
+        .is_ok()
+        {
+            capabilities.insert("discovery.vlans".into());
+        }
+        if self.has_network_admin() && self.manager_state().await == NetworkManagerState::Unmanaged
+        {
+            capabilities.insert("config.apply".into());
+            capabilities.insert("config.rollback".into());
+        }
+        CapabilitySet(capabilities)
     }
 
     #[cfg(test)]
@@ -444,6 +622,7 @@ impl LinuxNativeAdapter {
                         )
                     })?;
                 Ok(vec![
+                    "ip".into(),
                     "link".into(),
                     "set".into(),
                     "dev".into(),
@@ -462,6 +641,7 @@ impl LinuxNativeAdapter {
                         AdapterError::new("invalid_input", "state must be up or down", false)
                     })?;
                 Ok(vec![
+                    "ip".into(),
                     "link".into(),
                     "set".into(),
                     "dev".into(),
@@ -469,9 +649,91 @@ impl LinuxNativeAdapter {
                     state.into(),
                 ])
             }
+            "set_address" => {
+                let address = validated_ip_cidr(request.target.get("address"))?;
+                Ok(vec![
+                    "ip".into(),
+                    "address".into(),
+                    "replace".into(),
+                    address,
+                    "dev".into(),
+                    interface.into(),
+                ])
+            }
+            "add_bridge_vlan" | "remove_bridge_vlan" => {
+                let vlan_id = request
+                    .target
+                    .get("vlan_id")
+                    .and_then(Value::as_u64)
+                    .filter(|vlan| (1..=4094).contains(vlan))
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_input",
+                            "vlan_id must be between 1 and 4094",
+                            false,
+                        )
+                    })?;
+                // Preview checks command availability before the plan can be approved.
+                run_command(
+                    &self.bridge_binary,
+                    &["-j", "vlan", "show"],
+                    COMMAND_TIMEOUT,
+                )
+                .await?;
+                let verb = if action == "add_bridge_vlan" {
+                    "add"
+                } else {
+                    "del"
+                };
+                Ok(vec![
+                    "bridge".into(),
+                    "vlan".into(),
+                    verb.into(),
+                    "dev".into(),
+                    interface.into(),
+                    "vid".into(),
+                    vlan_id.to_string(),
+                ])
+            }
+            "set_bridge_vlan_filtering" => {
+                let enabled = request
+                    .target
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        AdapterError::new("invalid_input", "enabled must be a boolean", false)
+                    })?;
+                let links = self
+                    .ip_json(&["-j", "-d", "link", "show", "dev", interface])
+                    .await?;
+                let is_bridge = links.as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.pointer("/linkinfo/info_kind").and_then(Value::as_str)
+                            == Some("bridge")
+                    })
+                });
+                if !is_bridge {
+                    return Err(AdapterError::new(
+                        "invalid_input",
+                        "set_bridge_vlan_filtering requires an existing Bridge interface",
+                        false,
+                    ));
+                }
+                Ok(vec![
+                    "ip".into(),
+                    "link".into(),
+                    "set".into(),
+                    "dev".into(),
+                    interface.into(),
+                    "type".into(),
+                    "bridge".into(),
+                    "vlan_filtering".into(),
+                    if enabled { "1".into() } else { "0".into() },
+                ])
+            }
             _ => Err(AdapterError::new(
                 "unsupported_configuration",
-                "Linux Native currently supports set_mtu and set_link_state",
+                "Linux Native does not support the requested configuration action",
                 false,
             )),
         }
@@ -479,9 +741,20 @@ impl LinuxNativeAdapter {
 
     async fn execute_ip(&self, arguments: &[String]) -> Result<AdapterResult, AdapterError> {
         let args = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-        let output = run_command(&self.ip_binary, &args, COMMAND_TIMEOUT).await?;
+        let (binary, args) = match args.split_first() {
+            Some((&"ip", args)) => (&self.ip_binary, args),
+            Some((&"bridge", args)) => (&self.bridge_binary, args),
+            _ => {
+                return Err(AdapterError::new(
+                    "invalid_operation",
+                    "configuration command must start with ip or bridge",
+                    false,
+                ));
+            }
+        };
+        let output = run_command(binary, args, COMMAND_TIMEOUT).await?;
         Ok(AdapterResult {
-            data: json!({"exit_code": output.status_code, "stdout": String::from_utf8_lossy(&output.stdout)}),
+            data: json!({"exit_code": output.status_code, "success": output.status_code == 0, "stdout": String::from_utf8_lossy(&output.stdout)}),
             metadata: json!({"adapter": self.id()}),
         })
     }
@@ -501,43 +774,20 @@ impl DeviceAdapter for LinuxNativeAdapter {
     }
 
     async fn get_capabilities(&self) -> CapabilitySet {
-        let mut capabilities = BTreeSet::new();
-        if self.ip_json(&["-j", "-d", "link", "show"]).await.is_ok() {
-            capabilities.insert("discovery.interfaces".into());
-            capabilities.insert("state.read".into());
-            capabilities.insert("config.backup".into());
-            capabilities.insert("config.verify".into());
-            capabilities.insert("config.validate".into());
+        // A process capability is not evidence that this Adapter is assigned
+        // to a particular device. Resource-scoped queries use the method below.
+        CapabilitySet::default()
+    }
+
+    async fn get_capabilities_for(&self, request: &AdapterRequest) -> CapabilitySet {
+        if self.validate_target(request).is_err() {
+            return CapabilitySet::default();
         }
-        if self.ip_json(&["-j", "address", "show"]).await.is_ok() {
-            capabilities.insert("discovery.addresses".into());
-        }
-        if self
-            .ip_json(&["-j", "route", "show", "table", "all"])
-            .await
-            .is_ok()
-        {
-            capabilities.insert("discovery.routes".into());
-        }
-        if run_command(
-            &self.bridge_binary,
-            &["-j", "vlan", "show"],
-            COMMAND_TIMEOUT,
-        )
-        .await
-        .is_ok()
-        {
-            capabilities.insert("discovery.vlans".into());
-        }
-        if self.has_network_admin() && self.manager_state().await == NetworkManagerState::Unmanaged
-        {
-            capabilities.insert("config.apply".into());
-            capabilities.insert("config.rollback".into());
-        }
-        CapabilitySet(capabilities)
+        self.runtime_capabilities().await
     }
 
     async fn discover(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        self.validate_target(request)?;
         let state = self.collect_state(&request.requested_capabilities).await?;
         Ok(AdapterResult {
             data: normalize_linux_state(state),
@@ -550,12 +800,14 @@ impl DeviceAdapter for LinuxNativeAdapter {
     }
 
     async fn plan(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        self.validate_target(request)?;
         let arguments = self.validated_operation(request).await?;
         Ok(AdapterResult {
             data: json!({
+                "success": true,
                 "adapter": self.id(),
                 "resource_id": request.resource_id,
-                "command_preview": std::iter::once("ip".to_owned()).chain(arguments).collect::<Vec<_>>(),
+                "command_preview": arguments,
                 "requires_explicit_approval": true,
             }),
             metadata: json!({"read_only": true}),
@@ -567,6 +819,7 @@ impl DeviceAdapter for LinuxNativeAdapter {
         request: &AdapterRequest,
         authorization: ApplyAuthorization,
     ) -> Result<AdapterResult, AdapterError> {
+        self.validate_target(request)?;
         if !authorization.approved || !authorization.change_allowed {
             return Err(AdapterError::new(
                 "permission_denied",
@@ -605,14 +858,28 @@ impl DeviceAdapter for LinuxNativeAdapter {
     }
 
     async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
-        let state = self.discover(request).await?;
+        self.validate_target(request)?;
+        let state = self
+            .collect_state(&CapabilitySet::new([
+                "discovery.interfaces",
+                "discovery.addresses",
+                "discovery.vlans",
+            ]))
+            .await?;
+        let observed = normalize_linux_state(state);
+        let data = verify_linux_desired_state(&request.target, &observed, request.resource_id)?;
+        let matched = data
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(AdapterResult {
-            data: state.data,
-            metadata: json!({"adapter": self.id(), "verified": true}),
+            data,
+            metadata: json!({"adapter": self.id(), "verified": matched}),
         })
     }
 
     async fn backup_config(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        self.validate_target(request)?;
         let capabilities = CapabilitySet::new([
             "discovery.interfaces",
             "discovery.addresses",
@@ -632,6 +899,7 @@ impl DeviceAdapter for LinuxNativeAdapter {
         backup: &Value,
         authorization: ApplyAuthorization,
     ) -> Result<AdapterResult, AdapterError> {
+        self.validate_target(request)?;
         if !authorization.approved || !authorization.change_allowed {
             return Err(AdapterError::new(
                 "permission_denied",
@@ -672,7 +940,7 @@ impl DeviceAdapter for LinuxNativeAdapter {
                 false,
             ));
         }
-        let interfaces = backup
+        let prior_interfaces = backup
             .pointer("/state/interfaces")
             .and_then(Value::as_array)
             .ok_or_else(|| {
@@ -682,36 +950,486 @@ impl DeviceAdapter for LinuxNativeAdapter {
                     false,
                 )
             })?;
-        let prior = interfaces
+        let prior_interface = prior_interfaces
             .iter()
             .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
             .ok_or_else(|| {
                 AdapterError::new("invalid_backup", "interface is absent from backup", false)
             })?;
-        let mtu = prior.get("mtu").and_then(Value::as_u64).ok_or_else(|| {
-            AdapterError::new(
-                "invalid_backup",
-                "backup has no MTU for the interface",
+        let action = request
+            .target
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::new("invalid_input", "action is required", false))?;
+        match action {
+            "set_mtu" | "set_link_state" => {
+                let mtu = prior_interface
+                    .get("mtu")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_backup",
+                            "backup has no MTU for the interface",
+                            false,
+                        )
+                    })?;
+                let flags = prior_interface
+                    .get("flags")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let was_up = flags.iter().any(|flag| flag.as_str() == Some("UP"));
+                let args = vec![
+                    "ip".to_owned(),
+                    "link".to_owned(),
+                    "set".to_owned(),
+                    "dev".to_owned(),
+                    interface.to_owned(),
+                    "mtu".to_owned(),
+                    mtu.to_string(),
+                    if was_up { "up".into() } else { "down".into() },
+                ];
+                self.execute_ip(&args).await
+            }
+            "set_address" => {
+                let desired = validated_ip_cidr(request.target.get("address"))?;
+                let prior_addresses = backup
+                    .pointer("/state/addresses")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_backup",
+                            "backup does not contain address state",
+                            false,
+                        )
+                    })?;
+                let prior_for_interface = prior_addresses
+                    .iter()
+                    .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface));
+                let prior_values = prior_for_interface
+                    .and_then(|item| item.get("addr_info"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let existed_before = prior_values.iter().any(|item| {
+                    item.get("local")
+                        .and_then(Value::as_str)
+                        .zip(item.get("prefixlen").and_then(Value::as_u64))
+                        .is_some_and(|(local, prefix)| format!("{local}/{prefix}") == desired)
+                });
+                if !existed_before {
+                    let current = self
+                        .ip_json(&["-j", "address", "show", "dev", interface])
+                        .await?;
+                    let exists_now = current
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| item.get("addr_info").and_then(Value::as_array))
+                        .flatten()
+                        .any(|item| {
+                            item.get("local")
+                                .and_then(Value::as_str)
+                                .zip(item.get("prefixlen").and_then(Value::as_u64))
+                                .is_some_and(|(local, prefix)| {
+                                    format!("{local}/{prefix}") == desired
+                                })
+                        });
+                    if exists_now {
+                        let args = vec![
+                            "ip".to_owned(),
+                            "address".into(),
+                            "del".into(),
+                            desired.clone(),
+                            "dev".into(),
+                            interface.into(),
+                        ];
+                        let result = self.execute_ip(&args).await?;
+                        if result.data.get("success").and_then(Value::as_bool) != Some(true) {
+                            return Ok(result);
+                        }
+                    }
+                }
+                for address in prior_values {
+                    let Some(local) = address.get("local").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(prefix) = address.get("prefixlen").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let cidr = format!("{local}/{prefix}");
+                    if cidr == desired || !cidr.contains('/') {
+                        continue;
+                    }
+                    let args = vec![
+                        "ip".to_owned(),
+                        "address".into(),
+                        "replace".into(),
+                        cidr,
+                        "dev".into(),
+                        interface.into(),
+                    ];
+                    let result = self.execute_ip(&args).await?;
+                    if result.data.get("success").and_then(Value::as_bool) != Some(true) {
+                        return Ok(result);
+                    }
+                }
+                Ok(AdapterResult::new(
+                    json!({"success":true,"restored":"addresses","interface":interface}),
+                ))
+            }
+            "add_bridge_vlan" | "remove_bridge_vlan" => {
+                let vlan_id = request
+                    .target
+                    .get("vlan_id")
+                    .and_then(Value::as_u64)
+                    .filter(|vlan| (1..=4094).contains(vlan))
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_input",
+                            "vlan_id must be between 1 and 4094",
+                            false,
+                        )
+                    })?;
+                let prior_memberships = backup
+                    .pointer("/state/bridge_vlans")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_backup",
+                            "backup does not contain bridge VLAN state",
+                            false,
+                        )
+                    })?;
+                let prior_present = prior_memberships
+                    .iter()
+                    .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+                    .flat_map(|item| {
+                        item.get("vlans")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                    })
+                    .any(|item| {
+                        item.get("vlan")
+                            .or_else(|| item.get("vlan_id"))
+                            .and_then(Value::as_u64)
+                            == Some(vlan_id)
+                    });
+                let observed = run_command(
+                    &self.bridge_binary,
+                    &["-j", "vlan", "show", "dev", interface],
+                    COMMAND_TIMEOUT,
+                )
+                .await?;
+                let current: Value = serde_json::from_slice(&observed.stdout).map_err(|_| {
+                    AdapterError::new(
+                        "invalid_adapter_output",
+                        "bridge returned invalid VLAN JSON",
+                        false,
+                    )
+                })?;
+                let current_present = current
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|item| {
+                        item.get("vlans")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                    })
+                    .any(|item| {
+                        item.get("vlan")
+                            .or_else(|| item.get("vlan_id"))
+                            .and_then(Value::as_u64)
+                            == Some(vlan_id)
+                    });
+                if current_present == prior_present {
+                    return Ok(AdapterResult::new(
+                        json!({"success":true,"restored":"bridge_vlan","interface":interface,"vlan_id":vlan_id}),
+                    ));
+                }
+                let verb = if prior_present { "add" } else { "del" };
+                let args = vec![
+                    "bridge".to_owned(),
+                    "vlan".into(),
+                    verb.into(),
+                    "dev".into(),
+                    interface.into(),
+                    "vid".into(),
+                    vlan_id.to_string(),
+                ];
+                self.execute_ip(&args).await
+            }
+            "set_bridge_vlan_filtering" => {
+                let prior = prior_interface
+                    .pointer("/linkinfo/info_data/vlan_filtering")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_backup",
+                            "backup does not contain Bridge VLAN filtering state",
+                            false,
+                        )
+                    })?;
+                let args = vec![
+                    "ip".to_owned(),
+                    "link".into(),
+                    "set".into(),
+                    "dev".into(),
+                    interface.into(),
+                    "type".into(),
+                    "bridge".into(),
+                    "vlan_filtering".into(),
+                    if prior { "1".into() } else { "0".into() },
+                ];
+                self.execute_ip(&args).await
+            }
+            _ => Err(AdapterError::new(
+                "unsupported_rollback",
+                "rollback is not supported for this configuration action",
                 false,
-            )
-        })?;
-        let mut args = vec![
-            "link".to_owned(),
-            "set".to_owned(),
-            "dev".to_owned(),
-            interface.to_owned(),
-            "mtu".to_owned(),
-            mtu.to_string(),
-        ];
-        let flags = prior
-            .get("flags")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let was_up = flags.iter().any(|flag| flag.as_str() == Some("UP"));
-        args.push(if was_up { "up".into() } else { "down".into() });
-        self.execute_ip(&args).await
+            )),
+        }
     }
+}
+
+fn validated_ip_cidr(value: Option<&Value>) -> Result<String, AdapterError> {
+    let value = value
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::new("invalid_input", "address must be an IP prefix", false))?;
+    let (address, prefix) = value.split_once('/').ok_or_else(|| {
+        AdapterError::new(
+            "invalid_input",
+            "address must include a prefix length",
+            false,
+        )
+    })?;
+    let parsed: std::net::IpAddr = address.parse().map_err(|_| {
+        AdapterError::new(
+            "invalid_input",
+            "address must contain a valid IPv4 or IPv6 address",
+            false,
+        )
+    })?;
+    let prefix: u8 = prefix.parse().map_err(|_| {
+        AdapterError::new("invalid_input", "address prefix length is invalid", false)
+    })?;
+    let maximum = if parsed.is_ipv4() { 32 } else { 128 };
+    if prefix > maximum {
+        return Err(AdapterError::new(
+            "invalid_input",
+            "address prefix length is out of range",
+            false,
+        ));
+    }
+    Ok(format!("{parsed}/{prefix}"))
+}
+
+fn verify_linux_desired_state(
+    target: &Value,
+    observed: &Value,
+    resource_id: Uuid,
+) -> Result<Value, AdapterError> {
+    let interface = target
+        .get("interface")
+        .and_then(Value::as_str)
+        .filter(|name| valid_interface_name(name))
+        .ok_or_else(|| AdapterError::new("invalid_input", "valid interface is required", false))?;
+    let action = target
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::new("invalid_input", "action is required", false))?;
+    let interface_state = observed
+        .get("interfaces")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("name").and_then(Value::as_str) == Some(interface))
+        });
+    let mut field = action.to_owned();
+    let (expected, actual, matches, error) = match action {
+        "set_mtu" => {
+            let expected = target
+                .get("mtu")
+                .and_then(Value::as_u64)
+                .filter(|value| (576..=65_535).contains(value))
+                .ok_or_else(|| {
+                    AdapterError::new("invalid_input", "valid MTU is required", false)
+                })?;
+            let actual = interface_state.and_then(|item| item.get("mtu")).cloned();
+            let matches = actual.as_ref() == Some(&json!(expected));
+            (
+                json!(expected),
+                actual,
+                matches,
+                if interface_state.is_none() {
+                    Some("the requested interface does not exist")
+                } else if !matches {
+                    Some("observed MTU differs from the requested MTU")
+                } else {
+                    None
+                },
+            )
+        }
+        "set_link_state" => {
+            let state = target
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|state| matches!(*state, "up" | "down"))
+                .ok_or_else(|| {
+                    AdapterError::new("invalid_input", "link state must be up or down", false)
+                })?;
+            let actual_up = interface_state
+                .and_then(|item| item.get("flags"))
+                .and_then(Value::as_array)
+                .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP")));
+            let actual = interface_state.map(|_| if actual_up { "up" } else { "down" });
+            let matches = actual == Some(state);
+            field = "link_state".into();
+            (
+                json!(state),
+                actual.map(Value::from),
+                matches,
+                if interface_state.is_none() {
+                    Some("the requested interface does not exist")
+                } else if !matches {
+                    Some("observed link state differs from the requested state")
+                } else {
+                    None
+                },
+            )
+        }
+        "set_address" => {
+            let expected = validated_ip_cidr(target.get("address"))?;
+            let actual = observed
+                .get("addresses")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+                })
+                .and_then(|item| item.get("addr_info"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let local = item.get("local")?.as_str()?;
+                            let prefix = item.get("prefixlen")?.as_u64()?;
+                            Some(format!("{local}/{prefix}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let matches = actual.iter().any(|address| address == &expected);
+            field = "addresses".into();
+            (
+                json!(expected),
+                Some(json!(actual)),
+                matches,
+                if interface_state.is_none() {
+                    Some("the requested interface does not exist")
+                } else if !matches {
+                    Some("the requested IP Address is absent from the interface")
+                } else {
+                    None
+                },
+            )
+        }
+        "add_bridge_vlan" | "remove_bridge_vlan" => {
+            let vlan = target
+                .get("vlan_id")
+                .and_then(Value::as_u64)
+                .filter(|vlan| (1..=4094).contains(vlan))
+                .ok_or_else(|| {
+                    AdapterError::new("invalid_input", "vlan_id must be between 1 and 4094", false)
+                })?;
+            let present = observed
+                .get("bridge_vlans")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+                .flat_map(|item| {
+                    item.get("vlans")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .any(|item| {
+                    item.get("vlan")
+                        .or_else(|| item.get("vlan_id"))
+                        .and_then(Value::as_u64)
+                        == Some(vlan)
+                });
+            let expected_present = action == "add_bridge_vlan";
+            let matches = present == expected_present;
+            field = "bridge_vlans".into();
+            (
+                json!({"vlan_id":vlan,"present":expected_present}),
+                Some(json!({"vlan_id":vlan,"present":present})),
+                matches,
+                if interface_state.is_none() {
+                    Some("the requested interface does not exist")
+                } else if !matches {
+                    Some("bridge VLAN membership differs from the requested state")
+                } else {
+                    None
+                },
+            )
+        }
+        "set_bridge_vlan_filtering" => {
+            let enabled = target
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    AdapterError::new("invalid_input", "enabled must be a boolean", false)
+                })?;
+            let actual = interface_state
+                .and_then(|item| item.pointer("/info/vlan_filtering"))
+                .and_then(|value| {
+                    value
+                        .as_bool()
+                        .or_else(|| value.as_u64().map(|enabled| enabled != 0))
+                });
+            let matches = actual == Some(enabled);
+            field = "vlan_filtering".into();
+            (
+                json!(enabled),
+                actual.map(Value::Bool),
+                matches,
+                if interface_state.is_none() {
+                    Some("the requested interface does not exist")
+                } else if actual.is_none() {
+                    Some("the observed Bridge VLAN filtering state is unavailable")
+                } else if !matches {
+                    Some("Bridge VLAN filtering differs from the requested state")
+                } else {
+                    None
+                },
+            )
+        }
+        _ => {
+            return Err(AdapterError::new(
+                "unsupported_verification",
+                "the adapter does not support verification for this configuration action",
+                false,
+            ));
+        }
+    };
+    Ok(json!({
+        "success": matches,
+        "target": {"resource_id": resource_id, "interface": interface, "field": field},
+        "expected": expected,
+        "actual": actual,
+        "matches": matches,
+        "error": error,
+        "observed_state": observed,
+    }))
 }
 
 fn normalize_linux_state(raw: Value) -> Value {
@@ -841,6 +1559,14 @@ async fn run_command(
 
 struct TemporaryCredentialFile(PathBuf);
 
+struct TemporaryDirectory(PathBuf);
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 impl TemporaryCredentialFile {
     fn path(&self) -> &Path {
         &self.0
@@ -851,6 +1577,54 @@ impl Drop for TemporaryCredentialFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+fn create_credential_file(
+    credential: Option<&crate::vault::SecretValue>,
+) -> Result<Option<TemporaryCredentialFile>, AdapterError> {
+    let Some(credential) = credential else {
+        return Ok(None);
+    };
+    if !credential.expose().is_object() {
+        return Err(AdapterError::new(
+            "invalid_credential",
+            "Ansible credentials must be an object",
+            false,
+        ));
+    }
+    let path = TemporaryCredentialFile(
+        std::env::temp_dir().join(format!("marron-ansible-vars-{}.json", Uuid::new_v4())),
+    );
+    let payload = Zeroizing::new(serde_json::to_vec(credential.expose()).map_err(|_| {
+        AdapterError::new(
+            "invalid_credential",
+            "Ansible credentials could not be serialized",
+            false,
+        )
+    })?);
+    let mut file_options = OpenOptions::new();
+    file_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file_options.mode(0o600);
+    }
+    let mut file = file_options.open(path.path()).map_err(|_| {
+        AdapterError::new(
+            "credential_file_failed",
+            "could not create the temporary Ansible credential file",
+            false,
+        )
+    })?;
+    file.write_all(&payload).map_err(|_| {
+        AdapterError::new(
+            "credential_file_failed",
+            "could not write the temporary Ansible credential file",
+            false,
+        )
+    })?;
+    drop(file);
+    Ok(Some(path))
 }
 
 #[derive(Clone, Debug)]
@@ -911,15 +1685,18 @@ impl AnsibleRunner {
         Ok(candidate)
     }
 
-    async fn run_playbook(
-        &self,
-        request: &AdapterRequest,
-        check_mode: bool,
-    ) -> Result<AdapterResult, AdapterError> {
-        let playbook = self.validated_file(&request.target, "playbook")?;
-        let inventory = self.validated_file(&request.target, "inventory")?;
-        let limit = request
-            .target
+    fn ansible_binary(&self) -> PathBuf {
+        self.binary
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join("ansible"))
+            .filter(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("ansible"))
+    }
+
+    async fn validated_host(&self, target: &Value) -> Result<(PathBuf, String), AdapterError> {
+        let inventory = self.validated_file(target, "inventory")?;
+        let host = target
             .get("limit")
             .and_then(Value::as_str)
             .filter(|value| {
@@ -927,15 +1704,230 @@ impl AnsibleRunner {
                     && value.len() <= 255
                     && value
                         .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.:,!-".contains(&byte))
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
             })
             .ok_or_else(|| {
                 AdapterError::new(
                     "invalid_input",
-                    "limit is required and must contain only host/group selector characters",
+                    "limit must identify exactly one inventory host",
                     false,
                 )
             })?;
+        let inventory_arg = inventory.to_str().ok_or_else(|| {
+            AdapterError::new("invalid_input", "inventory path is not valid UTF-8", false)
+        })?;
+        let output = run_command(
+            &self.ansible_binary(),
+            &[host, "--inventory", inventory_arg, "--list-hosts"],
+            Duration::from_secs(15),
+        )
+        .await?;
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let mut in_hosts = false;
+        let mut hosts = Vec::new();
+        for line in listing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("hosts (") {
+                in_hosts = true;
+                continue;
+            }
+            if in_hosts && !trimmed.is_empty() {
+                hosts.push(trimmed.to_owned());
+            }
+        }
+        if hosts.len() != 1 || hosts[0] != host {
+            return Err(AdapterError::new(
+                "ansible_target_ambiguous",
+                "Ansible limit must resolve to exactly one inventory host with the same name",
+                false,
+            ));
+        }
+        Ok((inventory, host.to_owned()))
+    }
+
+    async fn run_readonly_command(
+        &self,
+        inventory: &Path,
+        host: &str,
+        arguments: &[&str],
+        credential: Option<&crate::vault::SecretValue>,
+    ) -> Result<String, AdapterError> {
+        let command_text = arguments.join(" ");
+        let root = std::env::temp_dir().join(format!("marron-ansible-read-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).map_err(|_| {
+            AdapterError::new(
+                "ansible_state_unavailable",
+                "could not create the Ansible result directory",
+                false,
+            )
+        })?;
+        let _cleanup = TemporaryDirectory(root.clone());
+        let inventory_arg = inventory.to_str().ok_or_else(|| {
+            AdapterError::new("invalid_input", "inventory path is not valid UTF-8", false)
+        })?;
+        let root_arg = root.to_str().ok_or_else(|| {
+            AdapterError::new(
+                "ansible_state_unavailable",
+                "Ansible result path is not valid UTF-8",
+                false,
+            )
+        })?;
+        let credential_file = create_credential_file(credential)?;
+        let credential_argument = credential_file
+            .as_ref()
+            .map(|file| format!("@{}", file.path().display()));
+        let mut command_arguments = vec![
+            host,
+            "--inventory",
+            inventory_arg,
+            "--module-name",
+            "command",
+            "--args",
+            &command_text,
+            "--limit",
+            host,
+            "--tree",
+            root_arg,
+        ];
+        if let Some(extra_vars) = credential_argument.as_deref() {
+            command_arguments.extend(["--extra-vars", extra_vars]);
+        }
+        run_command(
+            &self.ansible_binary(),
+            &command_arguments,
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|mut error| {
+            if let Some(credential) = credential {
+                credential.redact_string(&mut error.message);
+            }
+            error
+        })?;
+        let entries = std::fs::read_dir(&root).map_err(|_| {
+            AdapterError::new(
+                "ansible_state_unavailable",
+                "Ansible did not write a host result",
+                true,
+            )
+        })?;
+        let files = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        if files.len() != 1 || files[0].file_name().and_then(|name| name.to_str()) != Some(host) {
+            return Err(AdapterError::new(
+                "ansible_target_ambiguous",
+                "Ansible did not return exactly one result for the selected host",
+                false,
+            ));
+        }
+        let payload: Value = serde_json::from_slice(&std::fs::read(&files[0]).map_err(|_| {
+            AdapterError::new(
+                "ansible_state_unavailable",
+                "could not read Ansible host result",
+                true,
+            )
+        })?)
+        .map_err(|_| {
+            AdapterError::new(
+                "invalid_adapter_output",
+                "Ansible returned invalid host JSON",
+                false,
+            )
+        })?;
+        if payload.get("failed").and_then(Value::as_bool) == Some(true)
+            || payload.get("unreachable").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(AdapterError::new(
+                "ansible_state_unavailable",
+                format!("read-only command failed on the selected host: {command_text}"),
+                true,
+            ));
+        }
+        let mut stdout = payload
+            .get("stdout")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                AdapterError::new(
+                    "invalid_adapter_output",
+                    "Ansible result did not include stdout",
+                    false,
+                )
+            })?;
+        if let Some(credential) = credential {
+            credential.redact_string(&mut stdout);
+        }
+        Ok(stdout)
+    }
+
+    async fn collect_host_state(
+        &self,
+        target: &Value,
+        credential: Option<&crate::vault::SecretValue>,
+    ) -> Result<Value, AdapterError> {
+        let (inventory, host) = self.validated_host(target).await?;
+        let links = self
+            .run_readonly_command(
+                &inventory,
+                &host,
+                &["ip", "-j", "-d", "link", "show"],
+                credential,
+            )
+            .await?;
+        let addresses = self
+            .run_readonly_command(
+                &inventory,
+                &host,
+                &["ip", "-j", "address", "show"],
+                credential,
+            )
+            .await?;
+        let routes = self
+            .run_readonly_command(
+                &inventory,
+                &host,
+                &["ip", "-j", "route", "show", "table", "all"],
+                credential,
+            )
+            .await?;
+        let bridge_vlans = self
+            .run_readonly_command(
+                &inventory,
+                &host,
+                &["bridge", "-j", "vlan", "show"],
+                credential,
+            )
+            .await?;
+        let parse = |text: String, field: &str| {
+            serde_json::from_str::<Value>(&text).map_err(|_| {
+                AdapterError::new(
+                    "invalid_adapter_output",
+                    format!("remote {field} command returned invalid JSON"),
+                    false,
+                )
+            })
+        };
+        let mut state = normalize_linux_state(json!({
+            "interfaces": parse(links, "interface")?,
+            "addresses": parse(addresses, "address")?,
+            "routes": parse(routes, "route")?,
+            "bridge_vlans": parse(bridge_vlans, "bridge VLAN")?,
+        }));
+        if let Some(credential) = credential {
+            credential.redact(&mut state);
+        }
+        Ok(state)
+    }
+
+    async fn run_playbook(
+        &self,
+        request: &AdapterRequest,
+        check_mode: bool,
+    ) -> Result<AdapterResult, AdapterError> {
+        let playbook = self.validated_file(&request.target, "playbook")?;
+        let (inventory, limit) = self.validated_host(&request.target).await?;
         let mut command = Command::new(&self.binary);
         command
             .kill_on_drop(true)
@@ -954,61 +1946,18 @@ impl AnsibleRunner {
             .arg("--inventory")
             .arg(inventory)
             .arg("--limit")
-            .arg(limit)
+            .arg(&limit)
             .arg("--timeout")
             .arg("10");
         if check_mode {
             command.arg("--check").arg("--diff");
         }
-        let extra_vars_path = if let Some(credential) = &request.credential {
-            if !credential.expose().is_object() {
-                return Err(AdapterError::new(
-                    "invalid_credential",
-                    "Ansible credentials must be an object",
-                    false,
-                ));
-            }
-            let path = TemporaryCredentialFile(
-                std::env::temp_dir().join(format!("marron-ansible-vars-{}.json", Uuid::new_v4())),
-            );
-            let payload =
-                Zeroizing::new(serde_json::to_vec(credential.expose()).map_err(|_| {
-                    AdapterError::new(
-                        "invalid_credential",
-                        "Ansible credentials could not be serialized",
-                        false,
-                    )
-                })?);
-            let mut file_options = OpenOptions::new();
-            file_options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                file_options.mode(0o600);
-            }
-            let mut file = file_options.open(path.path()).map_err(|_| {
-                AdapterError::new(
-                    "credential_file_failed",
-                    "could not create the temporary Ansible credential file",
-                    false,
-                )
-            })?;
-            let write_result = file.write_all(&payload);
-            drop(file);
-            if write_result.is_err() {
-                return Err(AdapterError::new(
-                    "credential_file_failed",
-                    "could not write the temporary Ansible credential file",
-                    false,
-                ));
-            }
+        let extra_vars_path = create_credential_file(request.credential.as_ref())?;
+        if let Some(path) = extra_vars_path.as_ref() {
             command
                 .arg("--extra-vars")
                 .arg(format!("@{}", path.path().display()));
-            Some(path)
-        } else {
-            None
-        };
+        }
         command
             .arg(playbook)
             .stdin(Stdio::null())
@@ -1086,9 +2035,45 @@ impl DeviceAdapter for AnsibleRunner {
         {
             capabilities.insert("config.validate".into());
             capabilities.insert("config.apply".into());
-            capabilities.insert("config.verify".into());
         }
         CapabilitySet(capabilities)
+    }
+
+    async fn get_capabilities_for(&self, request: &AdapterRequest) -> CapabilitySet {
+        let mut capabilities = self.get_capabilities().await;
+        // Resolve the inventory selector to exactly one explicit host here.
+        // The actual remote read happens in get_state/Preview with the
+        // authorized credential, where connection and OS support are checked.
+        if self.validated_host(&request.target).await.is_ok() {
+            capabilities.0.insert("state.read".into());
+            capabilities.0.insert("discovery.interfaces".into());
+            capabilities.0.insert("discovery.addresses".into());
+            capabilities.0.insert("discovery.routes".into());
+            capabilities.0.insert("config.verify".into());
+        } else {
+            capabilities.0.remove("config.validate");
+            capabilities.0.remove("config.apply");
+            capabilities.0.remove("config.verify");
+        }
+        capabilities
+    }
+
+    async fn discover(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        let state = self
+            .collect_host_state(&request.target, request.credential.as_ref())
+            .await?;
+        Ok(AdapterResult {
+            data: state,
+            metadata: json!({
+                "adapter": self.id(),
+                "protocol": "ansible",
+                "read_only": true
+            }),
+        })
+    }
+
+    async fn get_state(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
+        self.discover(request).await
     }
 
     async fn plan(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
@@ -1111,9 +2096,18 @@ impl DeviceAdapter for AnsibleRunner {
     }
 
     async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
-        let mut result = self.run_playbook(request, true).await?;
-        result.metadata["verified"] = Value::Bool(true);
-        Ok(result)
+        let observed = self
+            .collect_host_state(&request.target, request.credential.as_ref())
+            .await?;
+        let data = verify_linux_desired_state(&request.target, &observed, request.resource_id)?;
+        let matches = data
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(AdapterResult {
+            data,
+            metadata: json!({"adapter": self.id(), "verified": matches}),
+        })
     }
 }
 
@@ -1133,10 +2127,28 @@ fn collect_secret_values(value: &Value) -> Vec<String> {
 }
 
 fn redact_output(output: &str, secrets: &[String]) -> String {
-    let mut sanitized = output.to_owned();
-    for secret in secrets {
-        if !secret.is_empty() {
-            sanitized = sanitized.replace(secret, "[REDACTED]");
+    let mut ordered = secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut sanitized = String::with_capacity(output.len());
+    let mut offset = 0;
+    while offset < output.len() {
+        let remainder = &output[offset..];
+        if let Some(secret) = ordered
+            .iter()
+            .find(|secret| remainder.starts_with(secret.as_str()))
+        {
+            sanitized.push_str("[REDACTED]");
+            offset += secret.len();
+        } else {
+            let character = remainder
+                .chars()
+                .next()
+                .expect("offset is always a UTF-8 character boundary");
+            sanitized.push(character);
+            offset += character.len_utf8();
         }
     }
     let mut output = String::new();
@@ -1174,9 +2186,11 @@ mod tests {
     use super::{
         AdapterRequest, AnsibleRunner, ApplyAuthorization, CapabilitySet, DeviceAdapter,
         LinuxNativeAdapter, normalize_linux_state, valid_interface_name,
+        verify_linux_desired_state,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use tokio::process::Command;
     use uuid::Uuid;
 
     fn test_directory(name: &str) -> PathBuf {
@@ -1237,7 +2251,6 @@ mod tests {
 
     #[tokio::test]
     async fn linux_apply_fails_closed_without_explicit_approval() {
-        let adapter = LinuxNativeAdapter::default();
         let request = AdapterRequest {
             tenant_id: Uuid::new_v4(),
             resource_id: Uuid::new_v4(),
@@ -1246,6 +2259,9 @@ mod tests {
             target: json!({"action":"set_mtu","interface":"eth0","mtu":1500}),
             credential: None,
         };
+        let adapter = LinuxNativeAdapter::default()
+            .bind_to_current_namespace(request.tenant_id, request.resource_id)
+            .unwrap();
         let result = adapter.apply(&request, ApplyAuthorization::default()).await;
         assert_eq!(result.unwrap_err().code, "permission_denied");
     }
@@ -1295,8 +2311,20 @@ esac
             &bridge,
             "#!/bin/sh\nprintf '%s' '[{\"ifname\":\"br0\",\"vlans\":[{\"vlan\":100}]}]'\n",
         );
-        let adapter = LinuxNativeAdapter::new(&ip, &bridge);
-        let capabilities = adapter.get_capabilities().await;
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let adapter = LinuxNativeAdapter::new(&ip, &bridge)
+            .bind_to_current_namespace(tenant_id, resource_id)
+            .unwrap();
+        let request = AdapterRequest {
+            tenant_id,
+            resource_id,
+            requested_capabilities: CapabilitySet::default(),
+            protocols: vec!["iproute2".into()],
+            target: json!({"tenant_id":tenant_id,"resource_id":resource_id}),
+            credential: None,
+        };
+        let capabilities = adapter.get_capabilities_for(&request).await;
         assert!(capabilities.contains_all([
             "discovery.interfaces",
             "discovery.addresses",
@@ -1305,12 +2333,8 @@ esac
             "state.read",
         ]));
         let request = AdapterRequest {
-            tenant_id: Uuid::new_v4(),
-            resource_id: Uuid::new_v4(),
             requested_capabilities: capabilities,
-            protocols: vec!["iproute2".into()],
-            target: json!({}),
-            credential: None,
+            ..request
         };
         let result = adapter.discover(&request).await.unwrap();
         assert_eq!(result.data["interfaces"][0]["name"], "br0");
@@ -1350,18 +2374,22 @@ esac
         );
         executable(&ip, &script);
         executable(&bridge, "#!/bin/sh\nprintf '%s' '[]'\n");
-        let mut adapter = LinuxNativeAdapter::new(&ip, &bridge);
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let mut adapter = LinuxNativeAdapter::new(&ip, &bridge)
+            .bind_to_current_namespace(tenant_id, resource_id)
+            .unwrap();
         adapter.enable_isolated_test_changes();
-        let capabilities = adapter.get_capabilities().await;
-        assert!(capabilities.contains("config.apply"));
         let request = AdapterRequest {
-            tenant_id: Uuid::new_v4(),
-            resource_id: Uuid::new_v4(),
+            tenant_id,
+            resource_id,
             requested_capabilities: CapabilitySet::new(["config.apply"]),
             protocols: Vec::new(),
-            target: json!({"action":"set_mtu","interface":"br0","mtu":9000}),
+            target: json!({"tenant_id":tenant_id,"resource_id":resource_id,"action":"set_mtu","interface":"br0","mtu":9000}),
             credential: None,
         };
+        let capabilities = adapter.get_capabilities_for(&request).await;
+        assert!(capabilities.contains("config.apply"));
         let result = adapter
             .apply(
                 &request,
@@ -1421,12 +2449,333 @@ esac
     }
 
     #[tokio::test]
+    async fn linux_binding_rejects_resource_and_target_spoofing_before_commands() {
+        let root = test_directory("linux-binding");
+        let ip = root.join("ip");
+        let bridge = root.join("bridge");
+        let calls = root.join("calls.log");
+        executable(
+            &ip,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s' '[]'\n",
+                calls.display()
+            ),
+        );
+        executable(&bridge, "#!/bin/sh\nprintf '%s' '[]'\n");
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let adapter = LinuxNativeAdapter::new(&ip, &bridge)
+            .bind_to_current_namespace(tenant_id, resource_id)
+            .unwrap();
+        let request = AdapterRequest {
+            tenant_id,
+            resource_id: Uuid::new_v4(),
+            requested_capabilities: CapabilitySet::new(["config.apply"]),
+            protocols: Vec::new(),
+            target: json!({"resource_id":resource_id}),
+            credential: None,
+        };
+        assert_eq!(
+            adapter.discover(&request).await.unwrap_err().code,
+            "resource_binding_mismatch"
+        );
+        assert!(adapter.get_capabilities_for(&request).await.0.is_empty());
+
+        let spoofed = AdapterRequest {
+            resource_id,
+            target: json!({"tenant_id":Uuid::new_v4(),"resource_id":resource_id}),
+            ..request
+        };
+        assert_eq!(
+            adapter.plan(&spoofed).await.unwrap_err().code,
+            "resource_binding_mismatch"
+        );
+        assert_eq!(
+            adapter
+                .apply(
+                    &spoofed,
+                    ApplyAuthorization {
+                        approved: true,
+                        change_allowed: true
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "resource_binding_mismatch"
+        );
+        assert!(
+            !calls.exists(),
+            "no iproute2 command may run for a mismatched target"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn linux_binding_stops_when_namespace_identity_changes_or_disappears() {
+        let root = test_directory("linux-netns-binding");
+        let ip = root.join("ip");
+        let bridge = root.join("bridge");
+        let calls = root.join("calls.log");
+        executable(
+            &ip,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s' '[]'\n",
+                calls.display()
+            ),
+        );
+        executable(&bridge, "#!/bin/sh\nprintf '%s' '[]'\n");
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let mut adapter = LinuxNativeAdapter::new(&ip, &bridge)
+            .bind_to_current_namespace(tenant_id, resource_id)
+            .unwrap();
+        let request = AdapterRequest {
+            tenant_id,
+            resource_id,
+            requested_capabilities: CapabilitySet::new(["state.read"]),
+            protocols: Vec::new(),
+            target: json!({"tenant_id":tenant_id,"resource_id":resource_id}),
+            credential: None,
+        };
+
+        let fake_namespace = root.join("netns");
+        std::os::unix::fs::symlink("/proc/self/ns/mnt", &fake_namespace).unwrap();
+        adapter.namespace_path = fake_namespace.clone();
+        assert_eq!(
+            adapter.get_state(&request).await.unwrap_err().code,
+            "network_namespace_mismatch"
+        );
+        assert_eq!(
+            adapter.backup_config(&request).await.unwrap_err().code,
+            "network_namespace_mismatch"
+        );
+        assert_eq!(
+            adapter
+                .rollback(
+                    &request,
+                    &json!({}),
+                    ApplyAuthorization {
+                        approved: true,
+                        change_allowed: true
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            "network_namespace_mismatch"
+        );
+        assert!(adapter.get_capabilities_for(&request).await.0.is_empty());
+        assert!(!calls.exists());
+
+        fs::remove_file(&fake_namespace).unwrap();
+        assert_eq!(
+            adapter.discover(&request).await.unwrap_err().code,
+            "network_namespace_unavailable"
+        );
+        assert!(!calls.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an explicitly isolated CAP_NET_ADMIN network namespace"]
+    async fn linux_native_adapter_real_network_namespace_round_trip() {
+        const INTERFACE: &str = "marron-e2e0";
+
+        assert_eq!(
+            std::env::var("MARRON_LINUX_NATIVE_NETNS_TEST").as_deref(),
+            Ok("1"),
+            "set MARRON_LINUX_NATIVE_NETNS_TEST=1 only inside the disposable network namespace"
+        );
+        let host_netns = std::env::var("MARRON_TEST_HOST_NETNS")
+            .expect("the test launcher must provide the host network namespace identifier");
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net")
+                .unwrap()
+                .to_string_lossy(),
+            host_netns,
+            "this test must run in a network namespace separate from the host"
+        );
+        assert!(
+            super::network_admin_capability(),
+            "the isolated test namespace must have CAP_NET_ADMIN"
+        );
+
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let adapter = LinuxNativeAdapter {
+            test_unmanaged: true,
+            ..LinuxNativeAdapter::default()
+        }
+        .bind_to_current_namespace(tenant_id, resource_id)
+        .unwrap();
+        // The disposable container has no host systemd service manager to
+        // inspect. Isolation and CAP_NET_ADMIN are checked above; only the
+        // network-manager probe is overridden for this namespace-only test.
+        assert_eq!(
+            adapter.manager_state().await,
+            super::NetworkManagerState::Unmanaged,
+            "the isolated test namespace must not have a configured network manager"
+        );
+
+        let create = Command::new("ip")
+            .args(["link", "add", INTERFACE, "type", "dummy"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            create.status.success(),
+            "could not create the disposable dummy interface: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+        let setup = Command::new("ip")
+            .args(["link", "set", "dev", INTERFACE, "up"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            setup.status.success(),
+            "could not bring up the disposable dummy interface: {}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+
+        let request = AdapterRequest {
+            tenant_id,
+            resource_id,
+            requested_capabilities: CapabilitySet::new([
+                "state.read",
+                "config.backup",
+                "config.validate",
+                "config.verify",
+                "config.apply",
+                "config.rollback",
+            ]),
+            protocols: vec!["iproute2".into()],
+            target: json!({"tenant_id":tenant_id,"resource_id":resource_id,"action":"set_mtu","interface":INTERFACE,"mtu":9000}),
+            credential: None,
+        };
+
+        let capabilities = adapter.get_capabilities_for(&request).await;
+        assert!(
+            capabilities.contains_all([
+                "state.read",
+                "config.backup",
+                "config.validate",
+                "config.verify",
+                "config.apply",
+                "config.rollback",
+            ]),
+            "unexpected Linux Native capabilities in the isolated namespace: {:?}",
+            capabilities.0
+        );
+
+        let discovered = adapter.discover(&request).await.unwrap();
+        let original = discovered.data["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == INTERFACE)
+            .expect("discovery should find the dummy interface");
+        assert_eq!(original["mtu"], 1500);
+
+        let preview = adapter.plan(&request).await.unwrap();
+        assert_eq!(
+            preview.data["command_preview"],
+            json!(["ip", "link", "set", "dev", INTERFACE, "mtu", "9000"])
+        );
+
+        let backup = adapter.backup_config(&request).await.unwrap();
+        assert!(
+            backup
+                .data
+                .pointer("/state/interfaces")
+                .and_then(Value::as_array)
+                .is_some(),
+            "backup should contain the live interface state"
+        );
+
+        let denied = adapter
+            .apply(&request, ApplyAuthorization::default())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "permission_denied");
+
+        let applied = adapter
+            .apply(
+                &request,
+                ApplyAuthorization {
+                    approved: true,
+                    change_allowed: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.data["exit_code"], 0);
+        assert_eq!(applied.metadata["changed"], true);
+
+        let verified = adapter.verify(&request).await.unwrap();
+        assert_eq!(verified.metadata["verified"], true);
+        let changed = verified.data["observed_state"]["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == INTERFACE)
+            .expect("verification should find the dummy interface");
+        assert_eq!(changed["mtu"], 9000);
+
+        let rolled_back = adapter
+            .rollback(
+                &request,
+                &backup.data,
+                ApplyAuthorization {
+                    approved: true,
+                    change_allowed: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rolled_back.data["exit_code"], 0);
+
+        let restored = adapter.verify(&request).await.unwrap();
+        let restored_interface = restored.data["observed_state"]["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == INTERFACE)
+            .expect("post-rollback verification should find the dummy interface");
+        assert_eq!(restored_interface["mtu"], 1500);
+        assert!(
+            restored_interface["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|flag| flag == "UP")
+        );
+
+        let cleanup = Command::new("ip")
+            .args(["link", "del", "dev", INTERFACE])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            cleanup.status.success(),
+            "could not remove the disposable dummy interface: {}",
+            String::from_utf8_lossy(&cleanup.stderr)
+        );
+    }
+
+    #[tokio::test]
     async fn ansible_runner_executes_check_mode_and_redacts_secret_output() {
         let root = test_directory("ansible-runner");
         let binary = root.join("ansible-playbook");
         executable(
             &binary,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ansible-playbook [core 2.18]'; exit 0; fi\nprintf '%s\\n' 'password=supersecret'\nprintf '%s\\n' '{\"changed\":false}'\n",
+        );
+        let ansible = root.join("ansible");
+        executable(
+            &ansible,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ansible [core 2.18]'; exit 0; fi\nif printf '%s' \"$*\" | grep -q -- '--list-hosts'; then printf '%s\\n' '  hosts (1):' '    localhost'; exit 0; fi\nexit 1\n",
         );
         fs::write(root.join("site.yml"), "- hosts: all\n  tasks: []\n").unwrap();
         fs::write(
@@ -1444,7 +2793,8 @@ esac
             .collect::<Vec<_>>();
         temp_files_before.sort();
         let capabilities = runner.get_capabilities().await;
-        assert!(capabilities.contains_all(["config.validate", "config.apply", "config.verify"]));
+        assert!(capabilities.contains_all(["config.validate", "config.apply"]));
+        assert!(!capabilities.contains("config.verify"));
         let tenant_id = Uuid::new_v4();
         let request = AdapterRequest {
             tenant_id,
@@ -1490,5 +2840,184 @@ esac
         temp_files_after.sort();
         assert_eq!(temp_files_after, temp_files_before);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ansible_runner_reads_one_selected_host_and_verifies_observed_mtu() {
+        let root = test_directory("ansible-state");
+        let playbook = root.join("ansible-playbook");
+        executable(&playbook, "#!/bin/sh\nexit 0\n");
+        fs::write(root.join("site.yml"), "- hosts: localhost\n  tasks: []\n").unwrap();
+        fs::write(
+            root.join("hosts.ini"),
+            "[all]\nlocalhost ansible_connection=local\n",
+        )
+        .unwrap();
+        let ansible = root.join("ansible");
+        executable(
+            &ansible,
+            r##"#!/bin/sh
+if printf '%s' "$*" | grep -q -- '--list-hosts'; then
+  printf '%s\n' '  hosts (1):' '    localhost'
+  exit 0
+fi
+tree=''
+command_text=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --tree) tree="$2"; shift 2 ;;
+    --args) command_text="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$command_text" in
+  'ip -j -d link show') printf '%s' '{"changed":false,"stdout":"[{\"ifname\":\"eth0\",\"ifindex\":2,\"mtu\":1500,\"operstate\":\"UP\",\"flags\":[\"UP\"]}]"}' > "$tree/localhost" ;;
+  'ip -j address show') printf '%s' '{"changed":false,"stdout":"[]"}' > "$tree/localhost" ;;
+  'ip -j route show table all') printf '%s' '{"changed":false,"stdout":"[]"}' > "$tree/localhost" ;;
+  'bridge -j vlan show') printf '%s' '{"changed":false,"stdout":"[]"}' > "$tree/localhost" ;;
+  *) exit 1 ;;
+esac
+"##,
+        );
+        let runner = AnsibleRunner::new(&playbook, &root);
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let request = AdapterRequest {
+            tenant_id,
+            resource_id,
+            requested_capabilities: CapabilitySet::new([
+                "state.read",
+                "config.validate",
+                "config.verify",
+            ]),
+            protocols: vec!["ansible".into()],
+            target: json!({
+                "tenant_id":tenant_id,
+                "resource_id":resource_id,
+                "playbook":"site.yml",
+                "inventory":"hosts.ini",
+                "limit":"localhost",
+                "action":"set_mtu",
+                "interface":"eth0",
+                "mtu":1500
+            }),
+            credential: None,
+        };
+        let capabilities = runner.get_capabilities_for(&request).await;
+        assert!(capabilities.contains_all([
+            "state.read",
+            "config.validate",
+            "config.apply",
+            "config.verify"
+        ]));
+        assert!(!capabilities.contains("config.rollback"));
+        let state = runner.get_state(&request).await.unwrap();
+        assert_eq!(state.data["interfaces"][0]["mtu"], 1500);
+        let verified = runner.verify(&request).await.unwrap();
+        assert_eq!(verified.data["success"], true);
+        assert_eq!(verified.data["expected"], 1500);
+        let mismatch = AdapterRequest {
+            target: json!({
+                "tenant_id":tenant_id,
+                "resource_id":resource_id,
+                "inventory":"hosts.ini",
+                "limit":"localhost",
+                "action":"set_mtu",
+                "interface":"eth0",
+                "mtu":9000
+            }),
+            ..request
+        };
+        let not_verified = runner.verify(&mismatch).await.unwrap();
+        assert_eq!(not_verified.data["success"], false);
+        assert_eq!(not_verified.data["actual"], 1500);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ansible_output_redaction_handles_short_overlapping_and_unicode_secrets() {
+        let output = "stdout=x, ab, abc, abcdef, 秘密🗝; stderr=bc";
+        let secrets = ["x", "ab", "abc", "abcdef", "bc", "秘密🗝"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let redacted = super::redact_output(output, &secrets);
+        assert_eq!(
+            redacted.trim_end(),
+            "stdout=[REDACTED], [REDACTED], [REDACTED], [REDACTED], [REDACTED]; stderr=[REDACTED]"
+        );
+        assert!(!redacted.contains("abcdef"));
+        assert!(!redacted.contains("秘密🗝"));
+    }
+
+    #[test]
+    fn desired_state_verification_checks_addresses_bridge_vlan_and_filtering() {
+        let resource_id = Uuid::new_v4();
+        let observed = normalize_linux_state(json!({
+            "interfaces":[
+                {"ifname":"eth0","ifindex":2,"mtu":1500,"operstate":"UP","flags":["UP"],"linkinfo":{"info_kind":"physical"}},
+                {"ifname":"br0","ifindex":3,"mtu":1500,"operstate":"UP","flags":["UP"],"linkinfo":{"info_kind":"bridge","info_data":{"vlan_filtering":1}}}
+            ],
+            "addresses":[{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}],
+            "bridge_vlans":[{"ifname":"br0","vlans":[{"vlan":100},{"vlan":200}]}]
+        }));
+
+        let address = verify_linux_desired_state(
+            &json!({"action":"set_address","interface":"eth0","address":"192.0.2.10/24"}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(address["success"], true);
+        let missing_address = verify_linux_desired_state(
+            &json!({"action":"set_address","interface":"eth0","address":"192.0.2.11/24"}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(missing_address["success"], false);
+        assert_eq!(missing_address["expected"], "192.0.2.11/24");
+
+        let vlan_present = verify_linux_desired_state(
+            &json!({"action":"add_bridge_vlan","interface":"br0","vlan_id":100}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(vlan_present["success"], true);
+        let vlan_absent = verify_linux_desired_state(
+            &json!({"action":"remove_bridge_vlan","interface":"br0","vlan_id":300}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(vlan_absent["success"], true);
+        let wrong_vlan = verify_linux_desired_state(
+            &json!({"action":"add_bridge_vlan","interface":"br0","vlan_id":300}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(wrong_vlan["success"], false);
+
+        let filtering = verify_linux_desired_state(
+            &json!({"action":"set_bridge_vlan_filtering","interface":"br0","enabled":true}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(filtering["success"], true);
+        let absent_interface = verify_linux_desired_state(
+            &json!({"action":"set_mtu","interface":"eth9","mtu":9000}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(absent_interface["success"], false);
+        assert_eq!(
+            absent_interface["error"],
+            "the requested interface does not exist"
+        );
     }
 }

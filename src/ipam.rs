@@ -8,18 +8,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, DbErr, ExecResult, FromQueryResult, RuntimeErr, Statement, Value};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_LIST_LIMIT: u64 = 500;
 
-fn deserialize_nullable_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
+use crate::serde_helpers::deserialize_nullable_field;
 
 #[derive(Debug)]
 pub enum IpamError {
@@ -56,6 +50,7 @@ pub struct Prefix {
     pub prefix: String,
     pub family: i32,
     pub l2_domain_id: Option<Uuid>,
+    #[serde(rename = "vrf_domain_id")]
     pub vrf_id: Option<Uuid>,
     pub description: Option<String>,
     pub management_state: String,
@@ -71,6 +66,7 @@ pub struct Prefix {
 pub struct CreatePrefix {
     pub prefix: String,
     pub l2_domain_id: Option<Uuid>,
+    #[serde(rename = "vrf_domain_id", alias = "vrf_id")]
     pub vrf_id: Option<Uuid>,
     pub description: Option<String>,
     pub management_state: Option<String>,
@@ -83,6 +79,7 @@ pub struct UpdatePrefix {
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub l2_domain_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    #[serde(rename = "vrf_domain_id", alias = "vrf_id")]
     pub vrf_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
@@ -134,6 +131,7 @@ pub struct IpAssignment {
     pub scope: String,
     pub l2_domain_id: Uuid,
     pub l2_domain_name: String,
+    #[serde(rename = "vrf_domain_id")]
     pub vrf_id: Option<Uuid>,
     pub vrf_name: Option<String>,
     pub prefix_id: Option<Uuid>,
@@ -150,6 +148,7 @@ pub struct CreateIpAssignment {
     pub interface_id: Uuid,
     pub address: String,
     pub l2_domain_id: Uuid,
+    #[serde(rename = "vrf_domain_id", alias = "vrf_id")]
     pub vrf_id: Option<Uuid>,
     pub prefix_id: Option<Uuid>,
     pub assignment_type: Option<String>,
@@ -161,6 +160,7 @@ pub struct CreateIpAssignment {
 pub struct UpdateIpAssignment {
     pub l2_domain_id: Option<Uuid>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    #[serde(rename = "vrf_domain_id", alias = "vrf_id")]
     pub vrf_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub prefix_id: Option<Option<Uuid>>,
@@ -195,6 +195,7 @@ pub struct SpecialGroup {
     pub addresses: serde_json::Value,
     pub l2_domain_id: Uuid,
     pub l2_domain_name: String,
+    #[serde(rename = "vrf_domain_id")]
     pub vrf_id: Option<Uuid>,
     pub vrf_name: Option<String>,
     pub virtual_router_id: Option<i32>,
@@ -209,6 +210,7 @@ pub struct CreateSpecialGroup {
     pub name: String,
     pub address: String,
     pub l2_domain_id: Uuid,
+    #[serde(rename = "vrf_domain_id", alias = "vrf_id")]
     pub vrf_id: Option<Uuid>,
     pub virtual_router_id: Option<i32>,
     pub description: Option<String>,
@@ -867,7 +869,7 @@ SELECT assignment.id,
     ON address_row.tenant_id=assignment.tenant_id AND address_row.id=assignment.ip_address_id
   JOIN l2_domains domain_row
     ON domain_row.tenant_id=assignment.tenant_id AND domain_row.id=assignment.l2_domain_id
-  LEFT JOIN vrfs vrf_row
+  LEFT JOIN vrf_domains vrf_row
     ON vrf_row.tenant_id=assignment.tenant_id AND vrf_row.id=assignment.vrf_id
   LEFT JOIN ip_prefixes prefix_row
     ON prefix_row.tenant_id=assignment.tenant_id AND prefix_row.id=assignment.prefix_id
@@ -1192,7 +1194,7 @@ SELECT group_row.id,
   FROM vrrp_groups group_row
   JOIN l2_domains domain_row
     ON domain_row.tenant_id=group_row.tenant_id AND domain_row.id=group_row.l2_domain_id
-  LEFT JOIN vrfs vrf_row
+  LEFT JOIN vrf_domains vrf_row
     ON vrf_row.tenant_id=group_row.tenant_id AND vrf_row.id=group_row.vrf_id
   LEFT JOIN vrrp_group_addresses group_address
     ON group_address.tenant_id=group_row.tenant_id AND group_address.group_id=group_row.id
@@ -1218,7 +1220,7 @@ SELECT group_row.id,
     ON address_row.tenant_id=group_row.tenant_id AND address_row.id=group_row.ip_address_id
   JOIN l2_domains domain_row
     ON domain_row.tenant_id=group_row.tenant_id AND domain_row.id=group_row.l2_domain_id
-  LEFT JOIN vrfs vrf_row
+  LEFT JOIN vrf_domains vrf_row
     ON vrf_row.tenant_id=group_row.tenant_id AND vrf_row.id=group_row.vrf_id
 "#;
 
@@ -1240,7 +1242,7 @@ SELECT group_row.id,
     ON address_row.tenant_id=group_row.tenant_id AND address_row.id=group_row.ip_address_id
   JOIN l2_domains domain_row
     ON domain_row.tenant_id=group_row.tenant_id AND domain_row.id=group_row.l2_domain_id
-  LEFT JOIN vrfs vrf_row
+  LEFT JOIN vrf_domains vrf_row
     ON vrf_row.tenant_id=group_row.tenant_id AND vrf_row.id=group_row.vrf_id
 "#;
 

@@ -143,6 +143,7 @@ pub trait OperationsAdapterBridge: Send + Sync {
         adapter_id: &str,
         resource_ids: &[Uuid],
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        target: &Value,
     ) -> Result<CapabilityReport, AdapterError>;
 
     async fn get_state(
@@ -151,6 +152,7 @@ pub trait OperationsAdapterBridge: Send + Sync {
         adapter_id: &str,
         resource_id: Uuid,
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        target: &Value,
     ) -> Result<Value, AdapterError>;
 
     async fn plan(&self, request: AdapterPlanRequest) -> Result<AdapterPlan, AdapterError>;
@@ -191,6 +193,7 @@ impl OperationsAdapterBridge for UnavailableOperationsAdapterBridge {
         _adapter_id: &str,
         _resource_ids: &[Uuid],
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
         Err(unavailable())
     }
@@ -201,6 +204,7 @@ impl OperationsAdapterBridge for UnavailableOperationsAdapterBridge {
         _adapter_id: &str,
         _resource_id: Uuid,
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _target: &Value,
     ) -> Result<Value, AdapterError> {
         Err(unavailable())
     }

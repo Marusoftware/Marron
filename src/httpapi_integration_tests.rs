@@ -601,7 +601,8 @@ async fn phase1_http_api_integration() {
             "name":"eth0",
             "interface_type":"physical",
             "mac_address":"AA-BB-CC-DD-EE-01",
-            "mtu":9000
+            "mtu":9000,
+            "description":"primary uplink"
         })),
     )
     .await;
@@ -609,6 +610,29 @@ async fn phase1_http_api_integration() {
     let eth0 = json_body(response).await;
     let eth0_id = eth0["id"].as_str().unwrap().to_owned();
     assert_eq!(eth0["mac_address"], "aa:bb:cc:dd:ee:01");
+
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{eth0_id}"),
+        Some(&owner.token),
+        Some(json!({"mac_address":null})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched_interface = json_body(response).await;
+    assert_eq!(patched_interface["mac_address"], Value::Null);
+    assert_eq!(patched_interface["description"], "primary uplink");
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/interfaces/{eth0_id}"),
+        Some(&owner.token),
+        Some(json!({"description":null})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["description"], Value::Null);
 
     let response = request(
         &app,
@@ -647,12 +671,25 @@ async fn phase1_http_api_integration() {
         Method::POST,
         "/api/v1/ports",
         Some(&owner.token),
-        Some(json!({"resource_id":resource_a_id,"port_number":"NIC-1","connector":"SFP+","speed_bps":10000000000_i64})),
+        Some(json!({"resource_id":resource_a_id,"port_number":"NIC-1","position":"front","connector":"SFP+","speed_bps":10000000000_i64,"description":"primary port"})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let host_port = json_body(response).await;
     let host_port_id = host_port["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/ports/{host_port_id}"),
+        Some(&owner.token),
+        Some(json!({"connector":null})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched_port = json_body(response).await;
+    assert_eq!(patched_port["connector"], Value::Null);
+    assert_eq!(patched_port["position"], "front");
+    assert_eq!(patched_port["description"], "primary port");
 
     let response = request(
         &app,
@@ -715,6 +752,94 @@ async fn phase1_http_api_integration() {
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let bridge_member_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"name":"br1","interface_type":"bridge"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let second_bridge_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":second_bridge_id,"target_interface_id":eth0_id,"kind":"bridge_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"name":"bond0","interface_type":"bond"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bond_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":bond_id,"target_interface_id":eth1_id,"kind":"bond_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_a_id,"name":"bond1","interface_type":"bond"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let second_bond_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":second_bond_id,"target_interface_id":eth1_id,"kind":"bond_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":bond_id,"target_interface_id":eth0_id,"kind":"bond_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interfaces",
+        Some(&owner.token),
+        Some(json!({"resource_id":resource_b_id,"name":"br-remote","interface_type":"bridge"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let remote_bridge_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/interface-relations",
+        Some(&owner.token),
+        Some(json!({"source_interface_id":remote_bridge_id,"target_interface_id":future_interface_id,"kind":"bridge_member"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let response = request(
         &app,
         Method::PATCH,
@@ -756,9 +881,20 @@ async fn phase1_http_api_integration() {
     let response = request(
         &app,
         Method::POST,
+        "/api/v1/vrf-domains",
+        Some(&owner.token),
+        Some(json!({"name":"tenant-blue","description":"shared routing context"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let domain = json_body(response).await;
+    let domain_id = domain["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
         "/api/v1/vrfs",
         Some(&owner.token),
-        Some(json!({"resource_id":resource_a_id,"name":"tenant-blue","table_id":100})),
+        Some(json!({"resource_id":resource_a_id,"name":"tenant-blue-a","table_id":100,"vrf_domain_id":domain_id})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -769,11 +905,15 @@ async fn phase1_http_api_integration() {
         Method::POST,
         "/api/v1/vrfs",
         Some(&owner.token),
-        Some(json!({"resource_id":resource_b_id,"name":"tenant-blue","table_id":100})),
+        Some(json!({"resource_id":resource_b_id,"name":"tenant-blue-b","table_id":200,"vrf_domain_id":domain_id})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let vrf_b_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let vrf_b = json_body(response).await;
+    let vrf_b_id = vrf_b["id"].as_str().unwrap().to_owned();
+    assert_eq!(vrf["vrf_domain_id"], domain_id);
+    assert_eq!(vrf_b["vrf_domain_id"], domain_id);
+    assert_eq!(vrf_b["table_id"], 200);
     let response = request(
         &app,
         Method::PATCH,

@@ -293,6 +293,16 @@ pub fn router_with_components(
             get(get_vrf).patch(update_vrf).delete(delete_vrf),
         )
         .route(
+            "/api/v1/vrf-domains",
+            get(list_vrf_domains).post(create_vrf_domain),
+        )
+        .route(
+            "/api/v1/vrf-domains/{domain_id}",
+            get(get_vrf_domain)
+                .patch(update_vrf_domain)
+                .delete(delete_vrf_domain),
+        )
+        .route(
             "/api/v1/l2-domains",
             get(list_l2_domains).post(create_l2_domain),
         )
@@ -388,6 +398,10 @@ pub fn router_with_components(
         .route(
             "/api/v1/adapters/{adapter_id}/capabilities",
             get(get_adapter_capabilities),
+        )
+        .route(
+            "/api/v1/resources/{resource_id}/adapters/{adapter_id}/capabilities",
+            post(get_resource_adapter_capabilities),
         )
         .route("/api/v1/device-credentials", post(create_device_credential))
         .route(
@@ -1311,6 +1325,75 @@ async fn delete_vrf(
         .map_err(network_api_error)?
     {
         return Err(ApiError(StatusCode::NOT_FOUND, "VRF not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_vrf_domains(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::VrfDomain>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_vrf_domains(&state.db, context.tenant_id, parse_limit(query.limit)?)
+        .await
+        .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_vrf_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+) -> Result<Json<network::VrfDomain>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = network::get_vrf_domain(&state.db, context.tenant_id, domain_id)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "VRF Domain not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_vrf_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreateVrfDomain>,
+) -> Result<(StatusCode, Json<network::VrfDomain>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::create_vrf_domain(&state.db, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_vrf_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+    Json(input): Json<network::UpdateVrfDomain>,
+) -> Result<Json<network::VrfDomain>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let item = network::update_vrf_domain(&state.db, context.tenant_id, domain_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "VRF Domain not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_vrf_domain(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(domain_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    if !network::delete_vrf_domain(&state.db, context.tenant_id, domain_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "VRF Domain not found".into(),
+        ));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2844,7 +2927,9 @@ async fn list_adapters(
         let capabilities = adapter.get_capabilities().await;
         items.push(serde_json::json!({
             "id": adapter.id(),
-            "available": !capabilities.0.is_empty(),
+            "available": true,
+            "capability_scope": "adapter_process",
+            "target_capability_discovery_required": true,
             "capabilities": capabilities,
         }));
     }
@@ -2861,8 +2946,57 @@ async fn get_adapter_capabilities(
         .await
         .map_err(adapter_api_error)?;
     Ok(Json(
-        serde_json::json!({"adapter_id": adapter_id, "available": !capabilities.0.is_empty(), "capabilities": capabilities}),
+        serde_json::json!({"adapter_id": adapter_id, "available": true, "capability_scope": "adapter_process", "target_capability_discovery_required": true, "capabilities": capabilities}),
     ))
+}
+
+async fn get_resource_adapter_capabilities(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((resource_id, adapter_id)): Path<(Uuid, String)>,
+    Json(input): Json<AdapterTargetBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "adapters:read", Some(resource_id)).await?;
+    let resource = crate::entities::resource::Entity::find_by_id(resource_id)
+        .filter(crate::entities::resource::Column::TenantId.eq(context.tenant_id))
+        .one(&state.db)
+        .await
+        .map_err(|error| database_api_error(error, "failed to load target Resource"))?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Resource not found".into()))?;
+    if !input.target.is_object() || input.target.to_string().len() > 16 * 1024 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "target must be an object no larger than 16 KiB".into(),
+        ));
+    }
+    let adapter = state.adapters.get(&adapter_id).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("Adapter '{adapter_id}' is not registered"),
+        )
+    })?;
+    let mut target = input.target;
+    if let Some(object) = target.as_object_mut() {
+        object.insert("tenant_id".into(), serde_json::json!(context.tenant_id));
+        object.insert("resource_id".into(), serde_json::json!(resource_id));
+    }
+    let capabilities = adapter
+        .get_capabilities_for(&AdapterRequest {
+            tenant_id: context.tenant_id,
+            resource_id,
+            requested_capabilities: CapabilitySet::default(),
+            protocols: Vec::new(),
+            target,
+            credential: None,
+        })
+        .await;
+    Ok(Json(serde_json::json!({
+        "adapter_id": adapter_id,
+        "resource_id": resource.id,
+        "available": !capabilities.0.is_empty(),
+        "capability_scope": "resource",
+        "capabilities": capabilities,
+    })))
 }
 
 async fn create_device_credential(
@@ -2984,6 +3118,7 @@ async fn update_discovery_authorization(
         context.tenant_id,
         authorization_id,
         input,
+        &state.adapters,
     )
     .await
     .map_err(device_discovery_api_error)?;
@@ -3353,6 +3488,10 @@ fn device_discovery_api_error(error: DeviceDiscoveryError) -> ApiError {
         DeviceDiscoveryError::Disabled => ApiError(
             StatusCode::CONFLICT,
             "discovery authorization is disabled".into(),
+        ),
+        DeviceDiscoveryError::AlreadyRunning => ApiError(
+            StatusCode::CONFLICT,
+            "discovery is already running for this Resource".into(),
         ),
         DeviceDiscoveryError::NotAuthorized => ApiError(
             StatusCode::FORBIDDEN,

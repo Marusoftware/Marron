@@ -8,6 +8,8 @@ use sea_orm::{ConnectionTrait, DbErr, ExecResult, FromQueryResult, RuntimeErr, S
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::serde_helpers::deserialize_nullable_field;
+
 const MAX_LIST_LIMIT: u64 = 500;
 
 #[derive(Debug)]
@@ -88,12 +90,16 @@ pub struct CreateInterface {
 pub struct UpdateInterface {
     pub name: Option<String>,
     pub interface_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub mac_address: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub mtu: Option<Option<i32>>,
     pub admin_state: Option<String>,
     pub oper_state: Option<String>,
     pub vlan_filtering: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub vrf_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -130,11 +136,16 @@ pub struct CreatePort {
 #[serde(deny_unknown_fields)]
 pub struct UpdatePort {
     pub port_number: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub position: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub connector: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub speed_bps: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub standard: Option<Option<String>>,
     pub admin_state: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -167,6 +178,55 @@ pub struct UpdateInterfaceRelation {
     pub metadata: Option<serde_json::Value>,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct InterfaceRelationScope {
+    source_resource_id: Uuid,
+    target_resource_id: Uuid,
+    source_type: String,
+    target_type: String,
+}
+
+async fn validate_interface_relation_scope(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    source_interface_id: Uuid,
+    target_interface_id: Uuid,
+    kind: &str,
+) -> Result<(), NetworkError> {
+    let scope = select_one::<InterfaceRelationScope>(
+        db,
+        "SELECT source.resource_id AS source_resource_id, target.resource_id AS target_resource_id, source.interface_type AS source_type, target.interface_type AS target_type FROM interfaces source JOIN interfaces target ON target.tenant_id=source.tenant_id WHERE source.tenant_id=$1 AND source.id=$2 AND target.id=$3",
+        vec![tenant_id.into(), source_interface_id.into(), target_interface_id.into()],
+    )
+    .await?
+    .ok_or(NetworkError::NotFound)?;
+    match kind {
+        "bridge_member" => {
+            if scope.source_type != "bridge"
+                || matches!(scope.target_type.as_str(), "bridge" | "tunnel")
+            {
+                return Err(NetworkError::Invalid(
+                    "bridge_member requires a Bridge source and a non-Bridge, non-tunnel member",
+                ));
+            }
+        }
+        "bond_member" => {
+            if scope.source_type != "bond" || scope.target_type != "physical" {
+                return Err(NetworkError::Invalid(
+                    "bond_member requires a Bond source and a physical member",
+                ));
+            }
+        }
+        _ => return Ok(()),
+    }
+    if scope.source_resource_id != scope.target_resource_id {
+        return Err(NetworkError::Invalid(
+            "Bridge/Bond and member Interfaces must belong to the same Resource",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, FromQueryResult)]
 pub struct InterfacePortBinding {
     pub id: Uuid,
@@ -190,6 +250,7 @@ pub struct Vrf {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub resource_id: Uuid,
+    pub vrf_domain_id: Uuid,
     pub name: String,
     pub table_id: Option<i64>,
     pub route_distinguisher: Option<String>,
@@ -202,18 +263,47 @@ pub struct Vrf {
 #[serde(deny_unknown_fields)]
 pub struct CreateVrf {
     pub resource_id: Uuid,
+    pub vrf_domain_id: Option<Uuid>,
     pub name: String,
     pub table_id: Option<i64>,
     pub route_distinguisher: Option<String>,
     pub description: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, FromQueryResult)]
+pub struct VrfDomain {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateVrfDomain {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateVrfDomain {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub description: Option<Option<String>>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateVrf {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub table_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub route_distinguisher: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -241,6 +331,7 @@ pub struct CreateL2Domain {
 pub struct UpdateL2Domain {
     pub name: Option<String>,
     pub kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -271,7 +362,11 @@ pub struct CreateVlan {
 #[serde(deny_unknown_fields)]
 pub struct UpdateVlan {
     pub vlan_id: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub scope_interface_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -371,11 +466,15 @@ pub struct CreateCable {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateCable {
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub label: Option<Option<String>>,
     pub cable_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub length_mm: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub standard: Option<Option<String>>,
     pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -407,8 +506,10 @@ pub struct CreateConnection {
 pub struct UpdateConnection {
     pub source_port_id: Option<Uuid>,
     pub target_port_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub cable_id: Option<Option<Uuid>>,
     pub state: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub description: Option<Option<String>>,
 }
 
@@ -787,6 +888,14 @@ pub async fn create_interface_relation(
         100,
         "relation kind is required (up to 100 characters)",
     )?;
+    validate_interface_relation_scope(
+        db,
+        tenant_id,
+        input.source_interface_id,
+        input.target_interface_id,
+        &input.kind,
+    )
+    .await?;
     select_one(db, "INSERT INTO interface_relations (tenant_id, source_interface_id, target_interface_id, kind, metadata) VALUES ($1,$2,$3,$4,$5) RETURNING *", vec![tenant_id.into(), input.source_interface_id.into(), input.target_interface_id.into(), input.kind.into(), input.metadata.into()]).await?.ok_or(NetworkError::NotFound)
 }
 
@@ -807,6 +916,19 @@ pub async fn update_interface_relation(
             100,
             "relation kind is required (up to 100 characters)",
         )?);
+    }
+    if let Some(kind) = input.kind.as_deref() {
+        let relation = get_interface_relation(db, tenant_id, relation_id)
+            .await?
+            .ok_or(NetworkError::NotFound)?;
+        validate_interface_relation_scope(
+            db,
+            tenant_id,
+            relation.source_interface_id,
+            relation.target_interface_id,
+            kind,
+        )
+        .await?;
     }
     Ok(select_one(db, "UPDATE interface_relations SET kind = COALESCE($3, kind), metadata = COALESCE($4::jsonb, metadata), updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING *", vec![tenant_id.into(), relation_id.into(), input.kind.into(), input.metadata.map(|value| value.to_string()).into()]).await?)
 }
@@ -881,7 +1003,100 @@ pub async fn create_vrf(
     if input.table_id.is_some_and(|id| id < 0) {
         return Err(NetworkError::Invalid("table_id must be zero or greater"));
     }
-    select_one(db, "INSERT INTO vrfs (tenant_id, resource_id, name, table_id, route_distinguisher, description) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *", vec![tenant_id.into(), input.resource_id.into(), input.name.into(), input.table_id.into(), input.route_distinguisher.into(), input.description.into()]).await?.ok_or(NetworkError::NotFound)
+    select_one(db, "WITH created_domain AS (INSERT INTO vrf_domains (id,tenant_id,name,description) SELECT gen_random_uuid(),$1,$3,$6 WHERE $7::uuid IS NULL RETURNING id) INSERT INTO vrfs (tenant_id,resource_id,vrf_domain_id,name,table_id,route_distinguisher,description) VALUES ($1,$2,COALESCE($7::uuid,(SELECT id FROM created_domain)),$3,$4,$5,$6) RETURNING *", vec![tenant_id.into(), input.resource_id.into(), input.name.into(), input.table_id.into(), input.route_distinguisher.into(), input.description.into(), input.vrf_domain_id.into()]).await?.ok_or(NetworkError::NotFound)
+}
+
+pub async fn create_vrf_domain(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    mut input: CreateVrfDomain,
+) -> Result<VrfDomain, NetworkError> {
+    input.name = normalized_required(
+        input.name,
+        255,
+        "VRF Domain name is required (up to 255 characters)",
+    )?;
+    input.description = normalized_optional(input.description, 2_000)?;
+    select_one(
+        db,
+        "INSERT INTO vrf_domains (id,tenant_id,name,description) VALUES (gen_random_uuid(),$1,$2,$3) RETURNING *",
+        vec![tenant_id.into(), input.name.into(), input.description.into()],
+    )
+    .await?
+    .ok_or(NetworkError::NotFound)
+}
+
+pub async fn list_vrf_domains(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    limit: u64,
+) -> Result<Vec<VrfDomain>, NetworkError> {
+    Ok(select_all(
+        db,
+        "SELECT * FROM vrf_domains WHERE tenant_id=$1 ORDER BY name,id LIMIT $2",
+        vec![
+            tenant_id.into(),
+            (limit.clamp(1, MAX_LIST_LIMIT) as i64).into(),
+        ],
+    )
+    .await?)
+}
+
+pub async fn get_vrf_domain(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    domain_id: Uuid,
+) -> Result<Option<VrfDomain>, NetworkError> {
+    Ok(select_one(
+        db,
+        "SELECT * FROM vrf_domains WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(), domain_id.into()],
+    )
+    .await?)
+}
+
+pub async fn update_vrf_domain(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    domain_id: Uuid,
+    mut input: UpdateVrfDomain,
+) -> Result<Option<VrfDomain>, NetworkError> {
+    if input.name.is_none() && input.description.is_none() {
+        return Err(NetworkError::Invalid(
+            "at least one VRF Domain field must be supplied",
+        ));
+    }
+    if let Some(name) = input.name.take() {
+        input.name = Some(normalized_required(
+            name,
+            255,
+            "VRF Domain name is required (up to 255 characters)",
+        )?);
+    }
+    if let Some(description) = input.description.take() {
+        input.description = Some(normalized_optional(description, 2_000)?);
+    }
+    Ok(select_one(
+        db,
+        "UPDATE vrf_domains SET name=COALESCE($3,name), description=CASE WHEN $4::boolean THEN $5::text ELSE description END, updated_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING *",
+        vec![tenant_id.into(), domain_id.into(), input.name.into(), input.description.is_some().into(), input.description.flatten().into()],
+    )
+    .await?)
+}
+
+pub async fn delete_vrf_domain(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    domain_id: Uuid,
+) -> Result<bool, NetworkError> {
+    Ok(execute(
+        db,
+        "DELETE FROM vrf_domains WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(), domain_id.into()],
+    )
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 pub async fn list_vrfs(
@@ -1096,7 +1311,11 @@ pub async fn update_vlan(
     vlan_record_id: Uuid,
     mut input: UpdateVlan,
 ) -> Result<Option<Vlan>, NetworkError> {
-    if input.vlan_id.is_none() && input.name.is_none() && input.description.is_none() {
+    if input.vlan_id.is_none()
+        && input.scope_interface_id.is_none()
+        && input.name.is_none()
+        && input.description.is_none()
+    {
         return Err(NetworkError::Invalid(
             "at least one VLAN field must be supplied",
         ));
@@ -1110,7 +1329,7 @@ pub async fn update_vlan(
     if let Some(value) = input.description.take() {
         input.description = Some(normalized_optional(value, 2_000)?);
     }
-    Ok(select_one(db, "UPDATE vlans SET vlan_id = COALESCE($3, vlan_id), name = CASE WHEN $4::boolean THEN $5::text ELSE name END, description = CASE WHEN $6::boolean THEN $7::text ELSE description END, updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING *", vec![tenant_id.into(), vlan_record_id.into(), input.vlan_id.into(), input.name.is_some().into(), input.name.flatten().into(), input.description.is_some().into(), input.description.flatten().into()]).await?)
+    Ok(select_one(db, "UPDATE vlans SET vlan_id = COALESCE($3, vlan_id), scope_interface_id = CASE WHEN $4::boolean THEN $5::uuid ELSE scope_interface_id END, name = CASE WHEN $6::boolean THEN $7::text ELSE name END, description = CASE WHEN $8::boolean THEN $9::text ELSE description END, updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING *", vec![tenant_id.into(), vlan_record_id.into(), input.vlan_id.into(), input.scope_interface_id.is_some().into(), input.scope_interface_id.flatten().into(), input.name.is_some().into(), input.name.flatten().into(), input.description.is_some().into(), input.description.flatten().into()]).await?)
 }
 
 pub async fn delete_vlan(
@@ -1422,8 +1641,11 @@ pub async fn delete_connection(
 #[cfg(test)]
 mod tests {
     use super::{
-        CreateInterface, CreatePort, normalize_mac, validate_create_interface, validate_create_port,
+        CreateInterface, CreatePort, UpdateCable, UpdateConnection, UpdateInterface,
+        UpdateL2Domain, UpdatePort, UpdateVlan, UpdateVrf, normalize_mac,
+        validate_create_interface, validate_create_port,
     };
+    use serde_json::json;
     use uuid::Uuid;
 
     #[test]
@@ -1467,5 +1689,90 @@ mod tests {
             description: None,
         };
         assert!(validate_create_port(input).is_err());
+    }
+
+    #[test]
+    fn nullable_network_patch_fields_distinguish_missing_null_and_value() {
+        let absent: UpdateInterface = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(absent.mac_address, None);
+        let cleared: UpdateInterface = serde_json::from_value(
+            json!({"mac_address": null, "mtu": null, "vrf_id": null, "description": null}),
+        )
+        .unwrap();
+        assert_eq!(cleared.mac_address, Some(None));
+        assert_eq!(cleared.mtu, Some(None));
+        assert_eq!(cleared.vrf_id, Some(None));
+        assert_eq!(cleared.description, Some(None));
+        let set: UpdateInterface = serde_json::from_value(json!({"mac_address":"02:00:00:00:00:01","mtu":9000,"vrf_id":"00000000-0000-0000-0000-000000000001","description":"uplink"})).unwrap();
+        assert_eq!(set.mac_address, Some(Some("02:00:00:00:00:01".into())));
+        assert_eq!(set.mtu, Some(Some(9000)));
+        assert_eq!(set.description, Some(Some("uplink".into())));
+
+        let port_clear: UpdatePort = serde_json::from_value(json!({"position":null,"connector":null,"speed_bps":null,"standard":null,"description":null})).unwrap();
+        assert_eq!(port_clear.position, Some(None));
+        assert_eq!(port_clear.connector, Some(None));
+        assert_eq!(port_clear.speed_bps, Some(None));
+        assert_eq!(port_clear.standard, Some(None));
+        assert_eq!(port_clear.description, Some(None));
+        let port_set: UpdatePort = serde_json::from_value(json!({"position":"front","connector":"SFP28","speed_bps":25000000000_i64,"standard":"25GBASE-SR","description":"uplink"})).unwrap();
+        assert_eq!(port_set.position, Some(Some("front".into())));
+        assert_eq!(port_set.speed_bps, Some(Some(25_000_000_000)));
+
+        let vrf_clear: UpdateVrf = serde_json::from_value(
+            json!({"table_id":null,"route_distinguisher":null,"description":null}),
+        )
+        .unwrap();
+        assert_eq!(vrf_clear.table_id, Some(None));
+        assert_eq!(vrf_clear.route_distinguisher, Some(None));
+        assert_eq!(vrf_clear.description, Some(None));
+        let vlan_clear: UpdateVlan = serde_json::from_value(
+            json!({"scope_interface_id":null,"name":null,"description":null}),
+        )
+        .unwrap();
+        assert_eq!(vlan_clear.scope_interface_id, Some(None));
+        assert_eq!(vlan_clear.name, Some(None));
+        assert_eq!(vlan_clear.description, Some(None));
+        let vlan_set: UpdateVlan = serde_json::from_value(json!({
+            "scope_interface_id":"00000000-0000-0000-0000-000000000003",
+            "name":"access",
+            "description":"scoped"
+        }))
+        .unwrap();
+        assert_eq!(
+            vlan_set.scope_interface_id,
+            Some(Some(
+                Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap()
+            ))
+        );
+        let domain_clear: UpdateL2Domain =
+            serde_json::from_value(json!({"description":null})).unwrap();
+        assert_eq!(domain_clear.description, Some(None));
+
+        let cable_clear: UpdateCable = serde_json::from_value(
+            json!({"label":null,"length_mm":null,"standard":null,"description":null}),
+        )
+        .unwrap();
+        assert_eq!(cable_clear.label, Some(None));
+        assert_eq!(cable_clear.length_mm, Some(None));
+        assert_eq!(cable_clear.standard, Some(None));
+        assert_eq!(cable_clear.description, Some(None));
+        let connection_clear: UpdateConnection =
+            serde_json::from_value(json!({"cable_id":null,"description":null})).unwrap();
+        assert_eq!(connection_clear.cable_id, Some(None));
+        assert_eq!(connection_clear.description, Some(None));
+
+        let connection_absent: UpdateConnection = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(connection_absent.cable_id, None);
+        let connection_set: UpdateConnection = serde_json::from_value(
+            json!({"cable_id":"00000000-0000-0000-0000-000000000002","description":"patch"}),
+        )
+        .unwrap();
+        assert_eq!(
+            connection_set.cable_id,
+            Some(Some(
+                Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap()
+            ))
+        );
+        assert_eq!(connection_set.description, Some(Some("patch".into())));
     }
 }

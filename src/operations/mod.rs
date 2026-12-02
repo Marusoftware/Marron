@@ -552,6 +552,7 @@ pub async fn preview_plan(
             &details.plan.adapter_id,
             &details.resource_ids,
             &authorization_ids,
+            &details.plan.desired_state,
         )
         .await
         .map_err(OperationsError::Adapter)?;
@@ -577,6 +578,7 @@ pub async fn preview_plan(
                 &details.plan.adapter_id,
                 *resource_id,
                 &authorization_ids,
+                &details.plan.desired_state,
             )
             .await
             .map_err(OperationsError::Adapter)?;
@@ -973,6 +975,7 @@ pub async fn apply_plan(
                 &active.plan.adapter_id,
                 &active.resource_ids,
                 &active.request.plan.authorization_ids,
+                &active.request.plan.desired_state,
             )
             .await
             .map_err(OperationsError::Adapter)?;
@@ -1096,6 +1099,7 @@ pub async fn verify_plan(
                 &active.plan.adapter_id,
                 &active.resource_ids,
                 &active.request.plan.authorization_ids,
+                &active.request.plan.desired_state,
             )
             .await
             .map_err(OperationsError::Adapter)?;
@@ -1224,7 +1228,7 @@ pub async fn rollback_plan(
         rollback_request.backup_references = backup.backups;
         rollback_request.backup_payloads = Some(serde_json::to_value(backup_payloads)
             .map_err(|_| OperationsError::Invalid("could not load pre-change backup payloads"))?);
-        let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids)
+        let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids, &active.request.plan.desired_state)
             .await.map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.rollback")?;
         let report = registry.rollback(&rollback_request).await.map_err(OperationsError::Adapter)?;
@@ -1470,6 +1474,7 @@ async fn check_preconditions(
                 &active.plan.adapter_id,
                 *resource_id,
                 &active.request.plan.authorization_ids,
+                &active.request.plan.desired_state,
             )
             .await
             .map_err(OperationsError::Adapter)?;

@@ -11,9 +11,10 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -39,6 +40,7 @@ pub enum DeviceDiscoveryError {
     Invalid(String),
     NotFound,
     Disabled,
+    AlreadyRunning,
     NotAuthorized,
     VaultUnavailable,
     Adapter(AdapterError),
@@ -64,6 +66,8 @@ pub struct CreateDiscoveryAuthorization {
     pub resource_id: Uuid,
     pub protocols: Vec<String>,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub target: Option<Value>,
     pub credential_id: Option<Uuid>,
     pub poll_interval_seconds: Option<i32>,
     pub read_allowed: Option<bool>,
@@ -77,6 +81,7 @@ pub struct UpdateDiscoveryAuthorization {
     pub read_allowed: Option<bool>,
     pub config_change_allowed: Option<bool>,
     pub poll_interval_seconds: Option<i32>,
+    pub target: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,12 +92,16 @@ pub struct DiscoveryAuthorization {
     pub adapter_id: String,
     pub protocols: Vec<String>,
     pub capabilities: Vec<String>,
+    pub target: Value,
     pub credential_id: Option<Uuid>,
     pub poll_interval_seconds: i32,
     pub read_allowed: bool,
     pub config_change_allowed: bool,
     pub enabled: bool,
     pub next_run_at: DateTime<Utc>,
+    pub consecutive_failures: i32,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -120,12 +129,16 @@ impl From<discovery_authorization::Model> for DiscoveryAuthorization {
                 .into_iter()
                 .filter_map(|item| item.as_str().map(str::to_owned))
                 .collect(),
+            target: model.target,
             credential_id: model.credential_id,
             poll_interval_seconds: model.poll_interval_seconds,
             read_allowed: model.read_allowed,
             config_change_allowed: model.config_change_allowed,
             enabled: model.enabled,
             next_run_at: model.next_run_at,
+            consecutive_failures: model.consecutive_failures,
+            last_error_code: model.last_error_code,
+            last_error_message: model.last_error_message,
             created_at: model.created_at,
             updated_at: model.updated_at,
         }
@@ -337,7 +350,25 @@ pub async fn create_authorization(
             false,
         ))
     })?;
-    let available = adapter.get_capabilities().await;
+    let mut target = input.target.unwrap_or_else(|| json!({}));
+    if !target.is_object() || target.to_string().len() > 16 * 1024 {
+        return Err(DeviceDiscoveryError::Invalid(
+            "discovery target must be an object no larger than 16 KiB".into(),
+        ));
+    }
+    if let Some(object) = target.as_object_mut() {
+        object.insert("tenant_id".into(), json!(tenant_id));
+        object.insert("resource_id".into(), json!(input.resource_id));
+    }
+    let probe = AdapterRequest {
+        tenant_id,
+        resource_id: input.resource_id,
+        requested_capabilities: CapabilitySet::default(),
+        protocols: Vec::new(),
+        target: target.clone(),
+        credential: None,
+    };
+    let available = adapter.get_capabilities_for(&probe).await;
     let mut capabilities = input.capabilities;
     capabilities.sort();
     capabilities.dedup();
@@ -422,12 +453,17 @@ pub async fn create_authorization(
         capabilities: Set(Value::Array(
             capabilities.into_iter().map(Value::String).collect(),
         )),
+        target: Set(target),
         credential_id: Set(input.credential_id),
         poll_interval_seconds: Set(interval),
         read_allowed: Set(read_allowed),
         config_change_allowed: Set(config_change_allowed),
         enabled: Set(true),
         next_run_at: Set(now),
+        consecutive_failures: Set(0),
+        last_error_code: Set(None),
+        last_error_message: Set(None),
+        lease_until: Set(None),
         created_by_principal_id: Set(principal_id),
         created_at: Set(now),
         updated_at: Set(now),
@@ -456,6 +492,7 @@ pub async fn update_authorization(
     tenant_id: Uuid,
     authorization_id: Uuid,
     input: UpdateDiscoveryAuthorization,
+    registry: &AdapterRegistry,
 ) -> Result<DiscoveryAuthorization, DeviceDiscoveryError> {
     let model = get_authorization(db, tenant_id, authorization_id).await?;
     let read_allowed = input.read_allowed.unwrap_or(model.read_allowed);
@@ -475,23 +512,110 @@ pub async fn update_authorization(
             "poll_interval_seconds must be between 300 and 86400".into(),
         ));
     }
-    let now = Utc::now();
-    let was_enabled = model.enabled;
-    let mut active: discovery_authorization::ActiveModel = model.into();
-    if let Some(enabled) = input.enabled {
-        active.enabled = Set(enabled);
+    let mut target = input.target.unwrap_or_else(|| model.target.clone());
+    if !target.is_object() || target.to_string().len() > 16 * 1024 {
+        return Err(DeviceDiscoveryError::Invalid(
+            "discovery target must be an object no larger than 16 KiB".into(),
+        ));
     }
-    active.read_allowed = Set(read_allowed);
-    active.config_change_allowed = Set(config_change_allowed);
-    active.poll_interval_seconds = Set(interval);
-    let enabled = input.enabled.unwrap_or(was_enabled);
-    active.next_run_at = Set(if enabled {
+    if let Some(object) = target.as_object_mut() {
+        object.insert("tenant_id".into(), json!(tenant_id));
+        object.insert("resource_id".into(), json!(model.resource_id));
+    }
+    let source = discovery_source::Entity::find_by_id(model.source_id)
+        .filter(discovery_source::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+        .ok_or(DeviceDiscoveryError::NotFound)?;
+    let adapter = registry.get(&source.driver).ok_or_else(|| {
+        DeviceDiscoveryError::Adapter(AdapterError::new(
+            "adapter_not_found",
+            "source driver is not registered",
+            false,
+        ))
+    })?;
+    let capability_probe = AdapterRequest {
+        tenant_id,
+        resource_id: model.resource_id,
+        requested_capabilities: CapabilitySet::default(),
+        protocols: model
+            .protocols
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        target: target.clone(),
+        credential: None,
+    };
+    let available = adapter.get_capabilities_for(&capability_probe).await;
+    let requested = model
+        .capabilities
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if requested
+        .iter()
+        .any(|capability| !available.contains(capability))
+    {
+        return Err(DeviceDiscoveryError::Adapter(AdapterError::new(
+            "capability_unavailable",
+            "updated discovery target does not support all configured read capabilities",
+            false,
+        )));
+    }
+    let now = Utc::now();
+    let enabled = input.enabled.unwrap_or(model.enabled);
+    let next_run_at = if enabled {
         now
     } else {
         now + chrono::Duration::seconds(interval as i64)
-    });
-    active.updated_at = Set(now);
-    Ok(active.update(db).await?.into())
+    };
+    // Do not write a stale ActiveModel here: a scheduler worker may have
+    // claimed the row since it was read above. The conditional UPDATE makes
+    // authorization edits mutually exclusive with a live discovery lease
+    // and only touches the fields this API is allowed to change.
+    let updated = discovery_authorization::Entity::update_many()
+        .col_expr(
+            discovery_authorization::Column::Enabled,
+            Expr::value(enabled),
+        )
+        .col_expr(
+            discovery_authorization::Column::ReadAllowed,
+            Expr::value(read_allowed),
+        )
+        .col_expr(
+            discovery_authorization::Column::ConfigChangeAllowed,
+            Expr::value(config_change_allowed),
+        )
+        .col_expr(
+            discovery_authorization::Column::PollIntervalSeconds,
+            Expr::value(interval),
+        )
+        .col_expr(discovery_authorization::Column::Target, Expr::value(target))
+        .col_expr(
+            discovery_authorization::Column::NextRunAt,
+            Expr::value(next_run_at),
+        )
+        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
+        .filter(discovery_authorization::Column::Id.eq(authorization_id))
+        .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
+        .filter(
+            Condition::any()
+                .add(discovery_authorization::Column::LeaseUntil.is_null())
+                .add(discovery_authorization::Column::LeaseUntil.lt(now)),
+        )
+        .exec(db)
+        .await?;
+    if updated.rows_affected == 0 {
+        return Err(DeviceDiscoveryError::AlreadyRunning);
+    }
+    get_authorization(db, tenant_id, authorization_id)
+        .await
+        .map(Into::into)
 }
 
 pub async fn get_authorization(
@@ -555,15 +679,9 @@ pub async fn run_authorization(
     if !authorization.enabled || !authorization.read_allowed {
         return Err(DeviceDiscoveryError::Disabled);
     }
-    let source = discovery_source::Entity::find_by_id(authorization.source_id)
-        .filter(discovery_source::Column::TenantId.eq(tenant_id))
-        .one(db)
+    let lease_until = claim_authorization(db, &authorization)
         .await?
-        .ok_or(DeviceDiscoveryError::NotFound)?;
-    if !source.enabled {
-        update_next_run(db, &authorization).await?;
-        return Err(DeviceDiscoveryError::Disabled);
-    }
+        .ok_or(DeviceDiscoveryError::AlreadyRunning)?;
     let protocols = authorization
         .protocols
         .as_array()
@@ -577,10 +695,33 @@ pub async fn run_authorization(
     } else {
         protocols.join(",")
     };
+    let source = discovery_source::Entity::find_by_id(authorization.source_id)
+        .filter(discovery_source::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?;
+    let Some(source) = source else {
+        return record_failed_observation(
+            db,
+            &authorization,
+            lease_until,
+            &protocol,
+            AdapterError::new(
+                "discovery_source_not_found",
+                "configured discovery source no longer exists",
+                false,
+            ),
+        )
+        .await;
+    };
+    if !source.enabled {
+        update_next_run(db, &authorization, lease_until).await?;
+        return Err(DeviceDiscoveryError::Disabled);
+    }
     let Some(adapter) = registry.get(&authorization.adapter_id) else {
         return record_failed_observation(
             db,
             &authorization,
+            lease_until,
             &protocol,
             AdapterError::new(
                 "adapter_not_found",
@@ -590,8 +731,35 @@ pub async fn run_authorization(
         )
         .await;
     };
-    let requested = json_string_set(&authorization.capabilities)?;
-    let available = adapter.get_capabilities().await;
+    let requested = match json_string_set(&authorization.capabilities) {
+        Ok(requested) => requested,
+        Err(error) => {
+            return record_failed_observation(
+                db,
+                &authorization,
+                lease_until,
+                &protocol,
+                AdapterError::new("invalid_capabilities", safe_error_summary(&error), false),
+            )
+            .await;
+        }
+    };
+    let probe = AdapterRequest {
+        tenant_id,
+        resource_id: authorization.resource_id,
+        requested_capabilities: CapabilitySet::default(),
+        protocols: protocols.clone(),
+        target: {
+            let mut target = authorization.target.clone();
+            if let Some(object) = target.as_object_mut() {
+                object.insert("tenant_id".into(), json!(tenant_id));
+                object.insert("resource_id".into(), json!(authorization.resource_id));
+            }
+            target
+        },
+        credential: None,
+    };
+    let available = adapter.get_capabilities_for(&probe).await;
     let missing = requested
         .iter()
         .filter(|capability| !available.contains(capability))
@@ -606,13 +774,14 @@ pub async fn run_authorization(
             ),
             false,
         );
-        return record_failed_observation(db, &authorization, &protocol, error).await;
+        return record_failed_observation(db, &authorization, lease_until, &protocol, error).await;
     }
     let credential = if let Some(credential_id) = authorization.credential_id {
         let Some(vault) = vault else {
             return record_failed_observation(
                 db,
                 &authorization,
+                lease_until,
                 &protocol,
                 AdapterError::new(
                     "credential_vault_unavailable",
@@ -625,14 +794,28 @@ pub async fn run_authorization(
         let stored = device_credential::Entity::find_by_id(credential_id)
             .filter(device_credential::Column::TenantId.eq(tenant_id))
             .one(db)
-            .await?
-            .ok_or(DeviceDiscoveryError::NotFound)?;
+            .await?;
+        let Some(stored) = stored else {
+            return record_failed_observation(
+                db,
+                &authorization,
+                lease_until,
+                &protocol,
+                AdapterError::new(
+                    "credential_not_found",
+                    "configured credential no longer exists",
+                    false,
+                ),
+            )
+            .await;
+        };
         let secret = match vault.decrypt(tenant_id, &stored.encrypted_payload, &stored.nonce) {
             Ok(secret) => secret,
             Err(_) => {
                 return record_failed_observation(
                     db,
                     &authorization,
+                    lease_until,
                     &protocol,
                     AdapterError::new(
                         "credential_decryption_failed",
@@ -648,12 +831,9 @@ pub async fn run_authorization(
         None
     };
     let request = AdapterRequest {
-        tenant_id,
-        resource_id: authorization.resource_id,
         requested_capabilities: CapabilitySet::new(requested),
-        protocols,
-        target: json!({"resource_id": authorization.resource_id}),
         credential,
+        ..probe
     };
     let result = match adapter.discover(&request).await {
         Ok(mut result) => {
@@ -678,6 +858,7 @@ pub async fn run_authorization(
                     return record_failed_observation(
                         db,
                         &authorization,
+                        lease_until,
                         &protocol,
                         AdapterError::new("invalid_observation", message, false),
                     )
@@ -721,7 +902,7 @@ pub async fn run_authorization(
                 &normalized,
             )
             .await?;
-            update_next_run(db, &authorization).await?;
+            update_next_run(db, &authorization, lease_until).await?;
             Ok(DiscoveryRunResult {
                 observation: observation.into(),
                 snapshot: Some(snapshot.into()),
@@ -729,9 +910,7 @@ pub async fn run_authorization(
             })
         }
         Err(error) => {
-            let result = record_failed_observation(db, &authorization, &protocol, error).await?;
-            update_next_run(db, &authorization).await?;
-            Ok(result)
+            record_failed_observation(db, &authorization, lease_until, &protocol, error).await
         }
     }
 }
@@ -739,11 +918,16 @@ pub async fn run_authorization(
 async fn record_failed_observation(
     db: &DatabaseConnection,
     authorization: &discovery_authorization::Model,
+    lease_until: DateTime<Utc>,
     protocol: &str,
     error: AdapterError,
 ) -> Result<DiscoveryRunResult, DeviceDiscoveryError> {
     let now = Utc::now();
     let message = sanitize_error_message(&error.message);
+    let error_code = error.code.clone();
+    let retryable = error.retryable;
+    let failures = authorization.consecutive_failures.saturating_add(1);
+    let delay = discovery_retry_delay(authorization.poll_interval_seconds, failures, retryable);
     let observation = device_observation::ActiveModel {
         id: Set(Uuid::new_v4()),
         tenant_id: Set(authorization.tenant_id),
@@ -756,11 +940,41 @@ async fn record_failed_observation(
         success: Set(false),
         normalized_data: Set(json!({})),
         error_code: Set(Some(error.code)),
-        error_message: Set(Some(message)),
+        error_message: Set(Some(message.clone())),
     }
     .insert(db)
     .await?;
-    update_next_run(db, authorization).await?;
+    // A worker may finish after its lease expired and another Core claimed
+    // the authorization. Only the owner of this exact lease may update the
+    // scheduler counters or release it; never overwrite newer row contents
+    // from the Model snapshot loaded before discovery started.
+    discovery_authorization::Entity::update_many()
+        .col_expr(
+            discovery_authorization::Column::ConsecutiveFailures,
+            Expr::value(failures),
+        )
+        .col_expr(
+            discovery_authorization::Column::LastErrorCode,
+            Expr::value(Some(error_code)),
+        )
+        .col_expr(
+            discovery_authorization::Column::LastErrorMessage,
+            Expr::value(Some(message)),
+        )
+        .col_expr(
+            discovery_authorization::Column::LeaseUntil,
+            Expr::value(None::<DateTime<Utc>>),
+        )
+        .col_expr(
+            discovery_authorization::Column::NextRunAt,
+            Expr::value(now + chrono::Duration::seconds(delay)),
+        )
+        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
+        .filter(discovery_authorization::Column::Id.eq(authorization.id))
+        .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
+        .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
+        .exec(db)
+        .await?;
     Ok(DiscoveryRunResult {
         observation: observation.into(),
         snapshot: None,
@@ -771,13 +985,80 @@ async fn record_failed_observation(
 async fn update_next_run(
     db: &DatabaseConnection,
     authorization: &discovery_authorization::Model,
+    lease_until: DateTime<Utc>,
 ) -> Result<(), DbErr> {
-    let mut active: discovery_authorization::ActiveModel = authorization.clone().into();
-    active.next_run_at =
-        Set(Utc::now() + chrono::Duration::seconds(authorization.poll_interval_seconds as i64));
-    active.updated_at = Set(Utc::now());
-    active.update(db).await?;
+    let now = Utc::now();
+    discovery_authorization::Entity::update_many()
+        .col_expr(
+            discovery_authorization::Column::NextRunAt,
+            Expr::value(
+                now + chrono::Duration::seconds(authorization.poll_interval_seconds as i64),
+            ),
+        )
+        .col_expr(
+            discovery_authorization::Column::ConsecutiveFailures,
+            Expr::value(0),
+        )
+        .col_expr(
+            discovery_authorization::Column::LastErrorCode,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            discovery_authorization::Column::LastErrorMessage,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            discovery_authorization::Column::LeaseUntil,
+            Expr::value(None::<DateTime<Utc>>),
+        )
+        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
+        .filter(discovery_authorization::Column::Id.eq(authorization.id))
+        .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
+        .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
+        .exec(db)
+        .await?;
     Ok(())
+}
+
+fn discovery_retry_delay(poll_interval_seconds: i32, failures: i32, retryable: bool) -> i64 {
+    let base = i64::from(
+        poll_interval_seconds.clamp(MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS),
+    );
+    let max = i64::from(MAX_POLL_INTERVAL_SECONDS);
+    if !retryable {
+        return base.max(6 * 60 * 60).min(max);
+    }
+    let exponent = failures.saturating_sub(1).clamp(0, 16) as u32;
+    base.saturating_mul(1_i64 << exponent).min(max)
+}
+
+async fn claim_authorization(
+    db: &DatabaseConnection,
+    authorization: &discovery_authorization::Model,
+) -> Result<Option<DateTime<Utc>>, DbErr> {
+    let now = Utc::now();
+    let lease_until = now + chrono::Duration::minutes(5);
+    let result = discovery_authorization::Entity::update_many()
+        .col_expr(
+            discovery_authorization::Column::LeaseUntil,
+            Expr::value(lease_until),
+        )
+        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
+        .filter(discovery_authorization::Column::Id.eq(authorization.id))
+        .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
+        // Do not start work from a stale configuration read if an update was
+        // committed between get_authorization() and this atomic claim.
+        .filter(discovery_authorization::Column::UpdatedAt.eq(authorization.updated_at))
+        .filter(discovery_authorization::Column::Enabled.eq(true))
+        .filter(discovery_authorization::Column::ReadAllowed.eq(true))
+        .filter(
+            Condition::any()
+                .add(discovery_authorization::Column::LeaseUntil.is_null())
+                .add(discovery_authorization::Column::LeaseUntil.lt(now)),
+        )
+        .exec(db)
+        .await?;
+    Ok((result.rows_affected > 0).then_some(lease_until))
 }
 
 pub async fn list_observations(
@@ -1194,6 +1475,11 @@ pub async fn start_polling(
                 .filter(discovery_authorization::Column::Enabled.eq(true))
                 .filter(discovery_authorization::Column::ReadAllowed.eq(true))
                 .filter(discovery_authorization::Column::NextRunAt.lte(Utc::now()))
+                .filter(
+                    Condition::any()
+                        .add(discovery_authorization::Column::LeaseUntil.is_null())
+                        .add(discovery_authorization::Column::LeaseUntil.lt(Utc::now())),
+                )
                 .order_by_asc(discovery_authorization::Column::NextRunAt)
                 .limit(20)
                 .all(&db)
@@ -1326,6 +1612,9 @@ fn safe_error_summary(error: &DeviceDiscoveryError) -> String {
         DeviceDiscoveryError::Invalid(message) => sanitize_error_message(message),
         DeviceDiscoveryError::NotFound => "authorization or target not found".into(),
         DeviceDiscoveryError::Disabled => "discovery authorization is disabled".into(),
+        DeviceDiscoveryError::AlreadyRunning => {
+            "discovery is already running for this Resource".into()
+        }
         DeviceDiscoveryError::NotAuthorized => "authorization does not allow this operation".into(),
         DeviceDiscoveryError::VaultUnavailable => "credential vault is unavailable".into(),
         DeviceDiscoveryError::Adapter(error) => sanitize_error_message(&error.message),
@@ -1417,7 +1706,10 @@ fn set_json_pointer(mut root: Value, pointer: &str, value: Value) -> Option<Valu
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten_json, sanitize_observed_data, set_json_pointer};
+    use super::{
+        MAX_POLL_INTERVAL_SECONDS, discovery_retry_delay, flatten_json, sanitize_observed_data,
+        set_json_pointer,
+    };
     use serde_json::json;
 
     #[test]
@@ -1449,5 +1741,18 @@ mod tests {
         assert_eq!(updated.pointer("/network/mtu"), Some(&json!(9000)));
         let removed = super::remove_json_pointer(updated, "/network/mtu").unwrap();
         assert!(removed.pointer("/network/mtu").is_none());
+    }
+
+    #[test]
+    fn discovery_failures_use_persistent_bounded_backoff() {
+        assert_eq!(discovery_retry_delay(300, 1, true), 300);
+        assert_eq!(discovery_retry_delay(300, 2, true), 600);
+        assert_eq!(discovery_retry_delay(300, 3, true), 1_200);
+        assert_eq!(
+            discovery_retry_delay(300, 20, true),
+            i64::from(MAX_POLL_INTERVAL_SECONDS)
+        );
+        assert_eq!(discovery_retry_delay(300, 1, false), 21_600);
+        assert_eq!(discovery_retry_delay(86_400, i32::MAX, true), 86_400);
     }
 }

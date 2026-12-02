@@ -23,6 +23,7 @@ pub struct EncryptedCredential {
     pub nonce: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct SecretValue(Value);
 
 impl SecretValue {
@@ -33,16 +34,9 @@ impl SecretValue {
     pub fn redact_string(&self, text: &mut String) {
         let mut secrets = Vec::new();
         collect_strings(&self.0, &mut secrets);
-        for secret in secrets {
-            if secret.is_empty() {
-                continue;
-            }
-            if secret.len() >= 4 {
-                *text = text.replace(secret, "[REDACTED]");
-            } else if text == secret {
-                *text = "[REDACTED]".into();
-            }
-        }
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.dedup();
+        *text = redact_text(text, &secrets);
     }
 
     pub fn redact(&self, value: &mut Value) {
@@ -53,6 +47,30 @@ impl SecretValue {
             _ => {}
         }
     }
+}
+
+fn redact_text(text: &str, secrets: &[&str]) -> String {
+    let mut redacted = String::with_capacity(text.len());
+    let mut offset = 0;
+    while offset < text.len() {
+        let remainder = &text[offset..];
+        if let Some(secret) = secrets
+            .iter()
+            .copied()
+            .find(|secret| !secret.is_empty() && remainder.starts_with(secret))
+        {
+            redacted.push_str("[REDACTED]");
+            offset += secret.len();
+        } else {
+            let character = remainder
+                .chars()
+                .next()
+                .expect("offset is always a UTF-8 character boundary");
+            redacted.push(character);
+            offset += character.len_utf8();
+        }
+    }
+    redacted
 }
 
 fn collect_strings<'a>(value: &'a Value, output: &mut Vec<&'a str>) {
@@ -227,7 +245,7 @@ mod tests {
         let encrypted = vault
             .encrypt(
                 tenant_id,
-                &json!({"username":"operator","password":"secret-value"}),
+                &json!({"username":"operator","password":"secret-value","short":"abc"}),
             )
             .unwrap();
         assert_ne!(
@@ -244,11 +262,51 @@ mod tests {
         assert_eq!(discovered["banner"], "connected with [REDACTED]");
         let mut short_value = "abc".to_owned();
         decrypted.redact_string(&mut short_value);
-        assert_eq!(short_value, "abc");
+        assert_eq!(short_value, "[REDACTED]");
         assert!(
             vault
                 .decrypt(Uuid::new_v4(), &encrypted.ciphertext, &encrypted.nonce)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn redacts_short_embedded_overlapping_and_unicode_secrets_once() {
+        let vault = CredentialVault::new_for_test([19; 32]);
+        let tenant_id = Uuid::new_v4();
+        let encrypted = vault
+            .encrypt(
+                tenant_id,
+                &json!({
+                    "one": "x",
+                    "two": "ab",
+                    "three": "abc",
+                    "four": "abcd",
+                    "overlap": "bc",
+                    "unicode": "秘密🗝",
+                    "empty": ""
+                }),
+            )
+            .unwrap();
+        let secrets = vault
+            .decrypt(tenant_id, &encrypted.ciphertext, &encrypted.nonce)
+            .unwrap();
+
+        let mut text = "x|ab|abc|abcd|bc|秘密🗝|authentication failed: abc".to_owned();
+        secrets.redact_string(&mut text);
+        assert_eq!(
+            text,
+            "[REDACTED]|[REDACTED]|[REDACTED]|[REDACTED]|[REDACTED]|[REDACTED]|authentication failed: [REDACTED]"
+        );
+
+        let mut streams = json!({
+            "stdout": "connected x with ab",
+            "stderr": "authentication failure: 秘密🗝",
+            "empty": "nothing to redact"
+        });
+        secrets.redact(&mut streams);
+        assert_eq!(streams["stdout"], "connected [REDACTED] with [REDACTED]");
+        assert_eq!(streams["stderr"], "authentication failure: [REDACTED]");
+        assert_eq!(streams["empty"], "nothing to redact");
     }
 }

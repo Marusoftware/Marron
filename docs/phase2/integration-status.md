@@ -25,6 +25,7 @@ The Phase 2 migrations are registered in `src/migration/mod.rs` and covered by `
 3. `m20261202_000009_device_adapters_discovery` — `migrations/0009_device_adapters_discovery.sql`
 4. `m20261202_000010_create_operations` — `migrations/0010_operations.sql`
 5. `m20261202_000011_create_map_groups` — `migrations/0011_map_groups.sql`
+6. `m20261202_000012_phase2_review_fixes` — `migrations/0012_phase2_review_fixes.sql`
 
 IPAM depends on the Network Model tables and the `network_tenant_write_lock(uuid)` function. Its omission from the IPAM branch's migration registry was corrected during integration. No duplicate tables for the same Phase 2 responsibility were found.
 
@@ -80,6 +81,52 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 | `phase2_ipam_http_api_integration` | Passed on the disposable PostgreSQL 18 server, including concurrent duplicate allocation |
 | `phase2_operations_http_api_integration` | Passed on the same disposable PostgreSQL 18 server; covers Plan / Preview / separate approval / Apply / Verify / Rollback and confirms raw backup payloads are not returned |
 | `npm run build` in `frontend/` | Passed |
+| Linux Native network-namespace round trip | Passed inside a disposable Docker network namespace with `CAP_NET_ADMIN`; creates a dummy interface, applies an MTU change, verifies it, rolls it back, and confirms the original MTU and link state are restored |
 | `scripts/postgres-backup-restore-check.sh` | Passed on a disposable PostgreSQL 18 server |
 
-No live device settings were changed. Adapter tests use fake commands in temporary directories, and the Operations HTTP integration uses a fake Adapter bridge. Browser E2E, multi-Core scheduler behavior, and live-device Apply / Rollback remain unverified.
+No live device settings were changed. Adapter unit tests use fake commands in temporary directories, the Linux Native round trip uses only a disposable dummy interface in an isolated network namespace, and the Operations HTTP integration uses a fake Adapter bridge. Browser E2E, multi-Core scheduler behavior, and live-device Apply / Rollback remain unverified.
+
+## PR #2 review correction addendum — 2026-12-02
+
+This addendum supersedes the pre-review capability descriptions above where they differ. The review-fix work is on `codex/phase2-integration`; it has not been committed, pushed, or merged.
+
+| Review area | Current implementation state |
+| --- | --- |
+| Linux Native target safety | Bound to one Tenant, Resource and network-namespace identity. Unbound or mismatched requests fail before commands. Reads, Preview, Apply, Verify, Backup and Rollback recheck the binding. Remote Linux remains a Host Agent / Marron Jam responsibility. |
+| Desired State Verify | Linux Native and Ansible use fresh observed state and report target, expected, actual, match and error for MTU, link state, IP Address, bridge VLAN membership and Bridge VLAN filtering. Missing Adapter `success` is failure. |
+| Credential redaction | Embedded one-character and longer secrets, overlapping secrets, Unicode, stdout and stderr are redacted; empty secrets are ignored. |
+| VRF model | New logical `vrf_domains` shared by device-local VRF Instances. Migration 0012 retains old VRF UUIDs as initial Domain IDs and retargets IPAM foreign keys. |
+| Nullable network updates | Shared Serde helper distinguishes omitted, explicit `null`, and values; Interface, Port, VRF, L2Domain, VLAN, Cable and Connection DTOs carry the nullable patch semantics. |
+| Bridge / Bond relations | PostgreSQL partial unique index and trigger enforce single Bridge/Bond membership and same-Resource / type-valid relations; Rust validates API writes too. |
+| Special IPAM groups | VRF and L2 scope changes check normal assignments and VRRP / Anycast / Multicast members; VRRP address-family consistency is checked in PostgreSQL. |
+| Discovery scheduler | Target details are persisted. Atomic leases prevent concurrent authorization runs. Failure count, code and message persist; retry delay backs off to 24 hours and resets after success. |
+| Ansible state | Inventory selector must resolve to exactly one host. Read-only `ip` / `bridge` state supports Preview and Verify. Backup and Rollback remain unavailable and are not advertised. |
+| Target capabilities | Adapter capability resolution accepts a target. Operations and Discovery use target-scoped capabilities; a multi-Resource capability report is the intersection across selected Resources. |
+| Svelte Component Library | Not installed. DaisyUI 4.12.24 was attempted as the Tailwind-compatible CSS component option, but npm registry access failed with `ENOTFOUND registry.npmjs.org`. No dependency or lockfile change was made and existing UI has not been migrated to a library. |
+
+### Verification in this review-fix run
+
+| Command / check | Result |
+| --- | --- |
+| `cargo fmt --all` | Passed |
+| `cargo check --offline --all-targets --locked` | Passed |
+| `cargo clippy --offline --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --offline --all-targets --locked` | 48 passed, 0 failed, 4 ignored (database-backed tests are ignored without a configured PostgreSQL test URL; Namespace e2e is ignored unless run in an appropriately privileged isolated namespace) |
+| `npm run build` in `frontend/` | Passed with Vite 5.3.1 |
+| `git diff --check` | Passed |
+| Linux Native privileged Namespace e2e | Not run in this runtime: it has neither `CAP_NET_ADMIN` nor `CAP_SYS_ADMIN`. The ignored test remains available for a privileged disposable namespace. |
+| PostgreSQL migration / IPAM concurrency / Operations lifecycle HTTP integration | Not run in this runtime: `DATABASE_URL` and `TEST_DATABASE_URL` are unset, no `psql`/PostgreSQL server is available, and Docker socket access is denied. The Rust integration test targets compile but their database behavior is not verified here. |
+| Browser E2E | Not run. |
+| Component library install | Blocked by npm DNS failure as described above. |
+| GitHub PR / review API | Not reachable from this runtime (`api.github.com` connection failure); latest comments could not be re-fetched and PR #2 was not updated. |
+
+### Additional findings fixed during retry — 2026-12-02
+
+- The production Operations-to-Adapter Verify bridge previously constructed a target containing only tenant and Resource IDs. It now forwards the complete approved Desired State and retains the authorized credential, allowing Linux Native and Ansible Verify to resolve the same target and expected values as Preview / Apply. A focused unit test asserts the action, interface, MTU, tenant, and Resource values received by the Adapter.
+- Linux Bridge `vlan_filtering` verification now accepts both JSON booleans and the numeric `0` / `1` representation emitted by iproute2. The adapter unit test uses the numeric representation.
+- Bridge/Bond member type checks now also run when an existing member Interface is changed, not only when the relation row is inserted or updated. The migration rollback removes this additional trigger and function.
+- Discovery authorization edits now refuse a live lease, stale configuration reads cannot claim work after an intervening update, and completion/failure updates are fenced by the exact lease timestamp. This prevents an expired worker from clearing a newer worker's lease or writing an old authorization snapshot over newer settings.
+- The latest complete offline test run is 48 passed, 0 failed, 4 ignored. `cargo check`, Clippy with warnings denied, formatting, frontend production build, and `git diff --check` all pass.
+- The frontend package contains no browser test script or Playwright / Cypress configuration, so there is no configured Browser E2E suite to execute; only the production Vite build was verified.
+
+No device configuration or production database was changed in this run. PostgreSQL-backed integration, privileged Namespace E2E, and Browser E2E remain unverified in this runtime.

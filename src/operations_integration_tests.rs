@@ -191,6 +191,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         adapter_id: &str,
         _resource_ids: &[Uuid],
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
         Ok(CapabilityReport {
             adapter_id: adapter_id.into(),
@@ -214,6 +215,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         _adapter_id: &str,
         _resource_id: Uuid,
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
+        _target: &Value,
     ) -> Result<Value, AdapterError> {
         Ok(json!({"link": "up", "mtu": 1500}))
     }

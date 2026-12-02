@@ -179,8 +179,9 @@ struct NetworkFixture {
     interface_default_one: Uuid,
     interface_default_two: Uuid,
     interface_vrf: Uuid,
+    interface_vrf_two: Uuid,
     interface_other_l2: Uuid,
-    vrf: Uuid,
+    vrf_domain: Uuid,
 }
 
 async fn create_network_fixture(
@@ -192,10 +193,13 @@ async fn create_network_fixture(
     let resource_three = Uuid::new_v4();
     let l2_one = Uuid::new_v4();
     let l2_two = Uuid::new_v4();
-    let vrf = Uuid::new_v4();
+    let vrf_instance = Uuid::new_v4();
+    let vrf_instance_two = Uuid::new_v4();
+    let vrf_domain = Uuid::new_v4();
     let interface_default_one = Uuid::new_v4();
     let interface_default_two = Uuid::new_v4();
     let interface_vrf = Uuid::new_v4();
+    let interface_vrf_two = Uuid::new_v4();
     let interface_other_l2 = Uuid::new_v4();
 
     for (resource_id, name) in [
@@ -212,10 +216,21 @@ async fn create_network_fixture(
     }
     execute_fixture_sql(
         db,
-        "INSERT INTO vrfs (id,tenant_id,resource_id,name) VALUES ($1,$2,$3,'blue')",
-        vec![vrf.into(), tenant_id.into(), resource_three.into()],
+        "INSERT INTO vrf_domains (id,tenant_id,name) VALUES ($1,$2,'ipam-blue')",
+        vec![vrf_domain.into(), tenant_id.into()],
     )
     .await;
+    for (instance_id, resource_id, name) in [
+        (vrf_instance, resource_three, "blue"),
+        (vrf_instance_two, resource_two, "blue"),
+    ] {
+        execute_fixture_sql(
+            db,
+            "INSERT INTO vrfs (id,tenant_id,resource_id,vrf_domain_id,name) VALUES ($1,$2,$3,$4,$5)",
+            vec![instance_id.into(), tenant_id.into(), resource_id.into(), vrf_domain.into(), name.into()],
+        )
+        .await;
+    }
     for (domain_id, name) in [(l2_one, "ipam-fixture-l2-1"), (l2_two, "ipam-fixture-l2-2")] {
         execute_fixture_sql(
             db,
@@ -227,7 +242,13 @@ async fn create_network_fixture(
     for (interface_id, resource_id, name, vrf_id) in [
         (interface_default_one, resource_one, "eth0", None),
         (interface_default_two, resource_two, "eth0", None),
-        (interface_vrf, resource_three, "eth0", Some(vrf)),
+        (interface_vrf, resource_three, "eth0", Some(vrf_instance)),
+        (
+            interface_vrf_two,
+            resource_two,
+            "eth2",
+            Some(vrf_instance_two),
+        ),
         (interface_other_l2, resource_two, "eth1", None),
     ] {
         execute_fixture_sql(
@@ -241,6 +262,8 @@ async fn create_network_fixture(
         (interface_default_one, l2_one),
         (interface_default_two, l2_one),
         (interface_vrf, l2_one),
+        (interface_vrf_two, l2_one),
+        (interface_vrf_two, l2_two),
         (interface_other_l2, l2_two),
     ] {
         execute_fixture_sql(
@@ -257,8 +280,9 @@ async fn create_network_fixture(
         interface_default_one,
         interface_default_two,
         interface_vrf,
+        interface_vrf_two,
         interface_other_l2,
-        vrf,
+        vrf_domain,
     }
 }
 
@@ -273,7 +297,7 @@ fn assignment_payload(
         "interface_id": interface_id,
         "address": address,
         "l2_domain_id": l2_domain_id,
-        "vrf_id": vrf_id,
+        "vrf_domain_id": vrf_id,
         "prefix_id": prefix_id,
     })
 }
@@ -441,7 +465,42 @@ async fn phase2_ipam_http_api_integration() {
             fixture.interface_vrf,
             "198.51.100.10",
             fixture.l2_one,
-            Some(fixture.vrf),
+            Some(fixture.vrf_domain),
+            None,
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // A second device Instance in the same logical VRF Domain shares address
+    // uniqueness on the same L2Domain.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ipam/assignments",
+        Some(&owner.token),
+        Some(assignment_payload(
+            fixture.interface_vrf_two,
+            "198.51.100.10",
+            fixture.l2_one,
+            Some(fixture.vrf_domain),
+            None,
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // The same logical VRF Domain may reuse an address in a different L2Domain.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/ipam/assignments",
+        Some(&owner.token),
+        Some(assignment_payload(
+            fixture.interface_vrf_two,
+            "198.51.100.10",
+            fixture.l2_two,
+            Some(fixture.vrf_domain),
             None,
         )),
     )
@@ -458,7 +517,7 @@ async fn phase2_ipam_http_api_integration() {
             fixture.interface_default_one,
             "198.51.100.11",
             fixture.l2_one,
-            Some(fixture.vrf),
+            Some(fixture.vrf_domain),
             None,
         )),
     )
@@ -562,7 +621,7 @@ async fn phase2_ipam_http_api_integration() {
                 "name":name,
                 "address":address,
                 "l2_domain_id":fixture.l2_one,
-                "vrf_id":null,
+                "vrf_domain_id":if path == "vrrp-groups" { Some(fixture.vrf_domain) } else { None },
                 "virtual_router_id":virtual_router_id
             })),
         )
@@ -579,20 +638,61 @@ async fn phase2_ipam_http_api_integration() {
                 Some(json!({"address":"2001:db8:1::254"})),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let updated_group = json_body(response).await;
-            assert_eq!(updated_group["addresses"].as_array().unwrap().len(), 2);
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let response = request(
+                &app,
+                Method::POST,
+                &format!("/api/v1/ipam/{path}/{group_id}/members"),
+                Some(&owner.token),
+                Some(json!({"interface_id":fixture.interface_vrf})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let response = request(
+                &app,
+                Method::POST,
+                &format!("/api/v1/ipam/{path}/{group_id}/members"),
+                Some(&owner.token),
+                Some(json!({"interface_id":fixture.interface_vrf_two})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+        } else {
+            let response = request(
+                &app,
+                Method::POST,
+                &format!("/api/v1/ipam/{path}/{group_id}/members"),
+                Some(&owner.token),
+                Some(json!({"interface_id":fixture.interface_default_one})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED, "add {path} member");
         }
-        let response = request(
-            &app,
-            Method::POST,
-            &format!("/api/v1/ipam/{path}/{group_id}/members"),
-            Some(&owner.token),
-            Some(json!({"interface_id":fixture.interface_default_one})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::CREATED, "add {path} member");
     }
+
+    // Direct database updates must preserve special-group membership scope.
+    let change_vrf = db
+        .execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "UPDATE interfaces SET vrf_id=NULL WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), fixture.interface_vrf.into()],
+        ))
+        .await;
+    assert!(
+        change_vrf.is_err(),
+        "VRRP member Interface VRF changes must be rejected by PostgreSQL"
+    );
+    let remove_l2 = db
+        .execute_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "DELETE FROM interface_l2_domain_memberships WHERE tenant_id=$1 AND interface_id=$2 AND l2_domain_id=$3",
+            vec![owner.tenant_id.into(), fixture.interface_vrf.into(), fixture.l2_one.into()],
+        ))
+        .await;
+    assert!(
+        remove_l2.is_err(),
+        "special-group member L2 membership removal must be rejected by PostgreSQL"
+    );
     let response = request(
         &app,
         Method::POST,
@@ -602,7 +702,7 @@ async fn phase2_ipam_http_api_integration() {
             "name":"vrrp-duplicate-address",
             "address":"198.51.100.254",
             "l2_domain_id":fixture.l2_one,
-            "vrf_id":null,
+            "vrf_domain_id":fixture.vrf_domain,
             "virtual_router_id":43
         })),
     )

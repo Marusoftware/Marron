@@ -54,8 +54,8 @@ through `httpapi::router_with_components`:
 
 | Operations bridge method | Agent 3 adapter operation |
 | --- | --- |
-| `get_capabilities` | `AdapterRegistry::get` + `DeviceAdapter::get_capabilities` |
-| `get_state` | `DeviceAdapter::get_state` |
+| `get_capabilities` | `AdapterRegistry::get` + `DeviceAdapter::get_capabilities_for` for each selected Resource |
+| `get_state` | `DeviceAdapter::get_state` with that Resource's target and authorized credential |
 | `plan` | `DeviceAdapter::plan` |
 | `backup_config` | `DeviceAdapter::backup_config`, then persist its payload through the shared `device_config_backups` store and return IDs |
 | `apply` | `DeviceAdapter::apply` with approved `ApplyAuthorization` |
@@ -67,9 +67,10 @@ validates each optional Discovery Authorization against the current tenant,
 Resource, Adapter, enabled state and read grant. Backup, Apply and Rollback also
 require its configuration-change grant. Credentials are resolved only when an
 operation needs them, remain in memory, and are redacted from Adapter results.
-Apply resolves all Resource grants and credentials before the first device
-change. A failed Resource stops subsequent Apply / Rollback steps and records
-them as skipped. The complete pre-change Backup set is persisted in one database
+Apply resolves all Resource grants, target-specific capabilities and
+credentials before the first device change. A failed Resource stops subsequent
+Apply / Rollback steps and records them as skipped. An Adapter result without
+an explicit boolean `success: true` is a failure. The complete pre-change Backup set is persisted in one database
 transaction. Operations still owns the independent policy checks, approval,
 digest, resource lease and execution state.
 
@@ -78,12 +79,14 @@ when a management link may be disabled), so Apply requires approval from a
 second principal. `ApplyAuthorization` is passed as approved only after the
 Operations workflow has validated that approval.
 
-The built-in Ansible Runner does not advertise `state.read`, `config.backup` or
-`config.rollback`. It can run its supported Playbook validation / Apply / Verify
-operations through the Adapter service, but it cannot currently complete the
-full Operations preview and rollback lifecycle. Linux Native exposes only the
-capabilities available in its runtime; Apply / Rollback additionally require
-`CAP_NET_ADMIN` and confirmed absence of competing network managers.
+The built-in Ansible Runner resolves `inventory` and `limit` to exactly one
+host, provides read-only `state.read` for Preview and Verify, and compares the
+requested state with fresh observed state. It does not advertise
+`config.backup` or `config.rollback`, so plans using Ansible cannot promise a
+rollback. Linux Native exposes target capabilities only when the Adapter is
+bound to that Resource and its original network namespace still matches;
+Apply / Rollback additionally require `CAP_NET_ADMIN` and confirmed absence
+of competing network managers.
 
 `POST /operations/plans` accepts an optional `authorization_ids` object keyed
 by Resource UUID. Each value is that Resource's Discovery Authorization UUID.

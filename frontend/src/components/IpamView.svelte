@@ -32,7 +32,7 @@
   let assignments = [];
   let interfaces = [];
   let l2Domains = [];
-  let vrfs = [];
+  let vrfDomains = [];
   let groups = [];
   let groupMembers = [];
   let selectedPrefixId = '';
@@ -90,7 +90,7 @@
         optionalList('/interfaces?limit=500'),
         optionalList('/resources?limit=500'),
         optionalList('/l2-domains?limit=500'),
-        optionalList('/vrfs?limit=500')
+        optionalList('/vrf-domains?limit=500')
       ]);
       prefixes = prefixRows;
       addresses = addressRows;
@@ -101,7 +101,7 @@
         resource_name: resourceNames.get(item.resource_id) || item.resource_id
       }));
       l2Domains = domainRows;
-      vrfs = vrfRows;
+      vrfDomains = vrfRows;
       if (!selectedPrefixId && prefixes.length) selectedPrefixId = prefixes[0].id;
       await loadGroups();
     } catch (cause) {
@@ -147,7 +147,7 @@
         body: JSON.stringify({
           ...prefixForm,
           l2_domain_id: prefixForm.l2_domain_id || null,
-          vrf_id: prefixForm.vrf_id || null
+          vrf_domain_id: prefixForm.vrf_id || null
         })
       });
       selectedPrefixId = created.id;
@@ -173,7 +173,7 @@
         method: 'POST',
         body: JSON.stringify({
           ...assignmentForm,
-          vrf_id: assignmentForm.vrf_id || null,
+          vrf_domain_id: assignmentForm.vrf_id || null,
           prefix_id: assignmentForm.prefix_id || null
         })
       });
@@ -216,7 +216,7 @@
         name: groupForm.name,
         address: groupForm.address,
         l2_domain_id: groupForm.l2_domain_id,
-        vrf_id: groupForm.vrf_id || null,
+        vrf_domain_id: groupForm.vrf_id || null,
         description: groupForm.description || null
       };
       if (groupKind === 'vrrp') payload.virtual_router_id = Number(groupForm.virtual_router_id);
@@ -319,7 +319,7 @@
                   <tr class={`cursor-pointer hover:bg-slate-50 ${selectedPrefixId === item.id ? 'bg-indigo-50/50' : ''}`} on:click={() => selectedPrefixId = item.id}>
                     <td class="px-5 py-3.5"><p class="font-bold text-slate-800">{item.prefix}</p><p class="mt-1 text-[10px] text-slate-400">IPv{item.family} · {item.management_state}</p></td>
                     <td class="px-3 py-3.5 text-slate-600">{l2Domains.find((domain) => domain.id === item.l2_domain_id)?.name || (item.l2_domain_id ? item.l2_domain_id.slice(0, 8) : 'Any L2')}</td>
-                    <td class="px-3 py-3.5 text-slate-600">{vrfs.find((vrf) => vrf.id === item.vrf_id)?.name || 'Default'}</td>
+                    <td class="px-3 py-3.5 text-slate-600">{vrfDomains.find((vrf) => vrf.id === item.vrf_domain_id)?.name || 'Default'}</td>
                     <td class="px-3 py-3.5 font-semibold text-slate-700">{formatCount(item.allocated_addresses)} / {formatCount(item.total_addresses)}</td>
                     <td class="px-3 py-3.5 font-semibold text-emerald-700">{formatCount(item.available_addresses)}</td>
                   </tr>
@@ -336,7 +336,7 @@
           <form class="mt-4 space-y-3" on:submit={createPrefix}>
             <div><label class="field-label" for="prefix-cidr">CIDR</label><input id="prefix-cidr" class="input" bind:value={prefixForm.prefix} placeholder="192.0.2.0/24 または 2001:db8::/64" required /></div>
             <div><label class="field-label" for="prefix-l2">L2Domain（任意）</label><select id="prefix-l2" class="input" bind:value={prefixForm.l2_domain_id}><option value="">Any L2Domain</option>{#each l2Domains as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
-            <div><label class="field-label" for="prefix-vrf">VRF</label><select id="prefix-vrf" class="input" bind:value={prefixForm.vrf_id}><option value="">Default VRF</option>{#each vrfs as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
+            <div><label class="field-label" for="prefix-vrf">VRF Domain</label><select id="prefix-vrf" class="input" bind:value={prefixForm.vrf_id}><option value="">Default VRF</option>{#each vrfDomains as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
             <div><label class="field-label" for="prefix-description">説明</label><input id="prefix-description" class="input" bind:value={prefixForm.description} placeholder="任意" /></div>
             <div><label class="field-label" for="prefix-state">管理状態</label><select id="prefix-state" class="input" bind:value={prefixForm.management_state}><option value="managed">Managed</option><option value="reserved">Reserved</option><option value="excluded">Excluded</option><option value="discovered">Discovered</option></select></div>
             <button class="btn-primary w-full" type="submit" disabled={saving || !prefixForm.prefix.trim()}>Prefixを追加</button>
@@ -393,7 +393,7 @@
           <div><label class="field-label" for="assignment-interface">Interface</label><select id="assignment-interface" class="input" bind:value={assignmentForm.interface_id} required><option value="">Interfaceを選択</option>{#each interfaces as item}<option value={item.id}>{item.name} · {item.resource_name || item.resource_id}</option>{/each}</select></div>
           <div><label class="field-label" for="assignment-address">IPアドレス</label><input id="assignment-address" class="input" bind:value={assignmentForm.address} placeholder="192.0.2.10 / 2001:db8::10" required /></div>
           <div><label class="field-label" for="assignment-l2">L2Domain</label><select id="assignment-l2" class="input" bind:value={assignmentForm.l2_domain_id} required><option value="">L2Domainを選択</option>{#each l2Domains as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
-          <div><label class="field-label" for="assignment-vrf">VRF</label><select id="assignment-vrf" class="input" bind:value={assignmentForm.vrf_id}><option value="">Default VRF</option>{#each vrfs as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
+          <div><label class="field-label" for="assignment-vrf">VRF Domain</label><select id="assignment-vrf" class="input" bind:value={assignmentForm.vrf_id}><option value="">Default VRF</option>{#each vrfDomains as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
           <div><label class="field-label" for="assignment-prefix">Prefix（任意）</label><select id="assignment-prefix" class="input" bind:value={assignmentForm.prefix_id}><option value="">Prefixを指定しない</option>{#each prefixes as item}<option value={item.id}>{item.prefix}</option>{/each}</select></div>
           <div><label class="field-label" for="assignment-type">割当種別</label><select id="assignment-type" class="input" bind:value={assignmentForm.assignment_type}><option value="primary">Primary</option><option value="secondary">Secondary</option><option value="loopback">Loopback</option><option value="service">Service</option></select></div>
           <p class="rounded-xl bg-slate-50 p-3 text-[11px] leading-5 text-slate-500">L2DomainとVRFは割当時に保存します。VRFがDefaultの場合は、InterfaceのVRFもDefaultである必要があります。</p>
@@ -436,7 +436,7 @@
           <div><label class="field-label" for="group-address">{groupKind === 'multicast' ? 'Multicastアドレス' : 'Virtual IPアドレス'}</label><input id="group-address" class="input" bind:value={groupForm.address} placeholder={groupKind === 'multicast' ? '239.1.1.1 / ff02::1' : '192.0.2.254 / 2001:db8::1'} required /></div>
           {#if groupKind === 'vrrp'}<div><label class="field-label" for="group-vrid">Virtual Router ID</label><input id="group-vrid" class="input" type="number" min="1" max="255" bind:value={groupForm.virtual_router_id} required /></div>{/if}
           <div><label class="field-label" for="group-l2">L2Domain</label><select id="group-l2" class="input" bind:value={groupForm.l2_domain_id} required><option value="">L2Domainを選択</option>{#each l2Domains as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
-          <div><label class="field-label" for="group-vrf">VRF</label><select id="group-vrf" class="input" bind:value={groupForm.vrf_id}><option value="">Default VRF</option>{#each vrfs as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
+          <div><label class="field-label" for="group-vrf">VRF Domain</label><select id="group-vrf" class="input" bind:value={groupForm.vrf_id}><option value="">Default VRF</option>{#each vrfDomains as item}<option value={item.id}>{item.name}</option>{/each}</select></div>
           <div><label class="field-label" for="group-description">説明</label><input id="group-description" class="input" bind:value={groupForm.description} /></div>
           <button class="btn-primary w-full" type="submit" disabled={saving || !groupForm.name.trim() || !groupForm.address.trim() || !groupForm.l2_domain_id}>グループを作成</button>
         </form>

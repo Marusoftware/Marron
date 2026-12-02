@@ -161,6 +161,15 @@ impl AdapterRegistryOperationsBridge {
         let (protocols, credential) = scope
             .map(|scope| (scope.protocols, scope.credential))
             .unwrap_or_default();
+        let mut target = target;
+        if let Some(target) = target.as_object_mut() {
+            target
+                .entry("tenant_id")
+                .or_insert_with(|| json!(tenant_id));
+            target
+                .entry("resource_id")
+                .or_insert_with(|| json!(resource_id));
+        }
         Ok(AdapterRequest {
             tenant_id,
             resource_id,
@@ -194,6 +203,16 @@ impl AdapterRegistryOperationsBridge {
             result: json!({}),
             error: Some(message.to_owned()),
         }
+    }
+
+    fn map_adapter_error(
+        request: &AdapterRequest,
+        mut error: crate::adapters::AdapterError,
+    ) -> AdapterError {
+        if let Some(credential) = request.credential.as_ref() {
+            credential.redact_string(&mut error.message);
+        }
+        AdapterError::Failed(error.message)
     }
 
     fn skipped_step(ordinal: usize, message: &str) -> AdapterStepResult {
@@ -238,24 +257,51 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         adapter_id: &str,
         resource_ids: &[Uuid],
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
         let adapter = self.adapter(adapter_id)?;
+        let mut common: Option<BTreeSet<String>> = None;
         for resource_id in resource_ids {
             let authorization_id = authorization_ids.get(resource_id).copied();
-            self.authorization_context(
+            let scope = self
+                .authorization_context(
+                    tenant_id,
+                    *resource_id,
+                    adapter_id,
+                    authorization_id,
+                    false,
+                    true,
+                )
+                .await?;
+            let (protocols, credential) = scope
+                .map(|scope| (scope.protocols, scope.credential))
+                .unwrap_or_default();
+            let mut adapter_target = target.clone();
+            if let Some(object) = adapter_target.as_object_mut() {
+                object
+                    .entry("tenant_id")
+                    .or_insert_with(|| json!(tenant_id));
+                object
+                    .entry("resource_id")
+                    .or_insert_with(|| json!(resource_id));
+            }
+            let probe = AdapterRequest {
                 tenant_id,
-                *resource_id,
-                adapter_id,
-                authorization_id,
-                false,
-                false,
-            )
-            .await?;
+                resource_id: *resource_id,
+                requested_capabilities: CapabilitySet::default(),
+                protocols,
+                target: adapter_target,
+                credential,
+            };
+            let capabilities = adapter.get_capabilities_for(&probe).await;
+            match &mut common {
+                Some(common) => common.retain(|capability| capabilities.contains(capability)),
+                None => common = Some(capabilities.0),
+            }
         }
-        let capabilities = adapter.get_capabilities().await;
         Ok(CapabilityReport {
             adapter_id: adapter_id.to_owned(),
-            capabilities: capabilities.0.into_iter().collect(),
+            capabilities: common.unwrap_or_default().into_iter().collect(),
         })
     }
 
@@ -265,6 +311,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         adapter_id: &str,
         resource_id: Uuid,
         authorization_ids: &BTreeMap<Uuid, Uuid>,
+        target: &Value,
     ) -> Result<Value, AdapterError> {
         let adapter = self.adapter(adapter_id)?;
         let authorization_id = authorization_ids.get(&resource_id).copied();
@@ -278,42 +325,49 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                 true,
             )
             .await?;
-        let capabilities = adapter.get_capabilities().await;
+        let (protocols, credential) = scope
+            .as_ref()
+            .map(|scope| (scope.protocols.clone(), scope.credential.as_ref().cloned()))
+            .unwrap_or_default();
+        let mut adapter_target = target.clone();
+        if let Some(object) = adapter_target.as_object_mut() {
+            object
+                .entry("tenant_id")
+                .or_insert_with(|| json!(tenant_id));
+            object
+                .entry("resource_id")
+                .or_insert_with(|| json!(resource_id));
+        }
+        let probe = AdapterRequest {
+            tenant_id,
+            resource_id,
+            requested_capabilities: CapabilitySet::default(),
+            protocols,
+            target: adapter_target,
+            credential,
+        };
+        let capabilities = adapter.get_capabilities_for(&probe).await;
         let requested = Self::supported_read_capabilities(scope.as_ref(), &capabilities);
         if requested.0.is_empty() {
             return Err(Self::adapter_capability_error(adapter_id, "state.read"));
         }
-        let (protocols, credential) = scope
-            .map(|scope| (scope.protocols, scope.credential))
-            .unwrap_or_default();
         let request = AdapterRequest {
-            tenant_id,
-            resource_id,
             requested_capabilities: requested,
-            protocols,
-            target: json!({"resource_id": resource_id}),
-            credential,
+            credential: scope.and_then(|scope| scope.credential),
+            ..probe
         };
         let mut result = adapter
             .get_state(&request)
             .await
-            .map_err(|error| AdapterError::Failed(error.message))?;
+            .map_err(|error| Self::map_adapter_error(&request, error))?;
         Self::redact_result(&request, &mut result);
         Ok(result.data)
     }
 
     async fn plan(&self, request: AdapterPlanRequest) -> Result<AdapterPlan, AdapterError> {
         let adapter = self.adapter(&request.adapter_id)?;
-        let capabilities = adapter.get_capabilities().await;
-        if !capabilities.contains("config.validate") {
-            return Err(Self::adapter_capability_error(
-                &request.adapter_id,
-                "config.validate",
-            ));
-        }
-
-        let backup_supported = capabilities.contains("config.backup");
-        let rollback_supported = backup_supported && capabilities.contains("config.rollback");
+        let mut backup_supported = true;
+        let mut rollback_supported = true;
         let management_connection_risk =
             request.desired_state.get("action").and_then(Value::as_str) == Some("set_link_state")
                 && request.desired_state.get("state").and_then(Value::as_str) == Some("down");
@@ -334,16 +388,25 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     false,
                 )
                 .await?;
+            let capabilities = adapter.get_capabilities_for(&adapter_request).await;
+            if !capabilities.contains("config.validate") {
+                return Err(Self::adapter_capability_error(
+                    &request.adapter_id,
+                    "config.validate",
+                ));
+            }
+            backup_supported &= capabilities.contains("config.backup");
+            rollback_supported &= capabilities.contains("config.rollback");
             let mut adapter_result = adapter
                 .plan(&adapter_request)
                 .await
-                .map_err(|error| AdapterError::Failed(error.message))?;
+                .map_err(|error| Self::map_adapter_error(&adapter_request, error))?;
             Self::redact_result(&adapter_request, &mut adapter_result);
             let passed = adapter_result
                 .data
                 .get("success")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(false);
             let message = if passed {
                 format!("Adapter validation completed for Resource {resource_id}")
             } else {
@@ -363,9 +426,14 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                 description: format!("Validate requested operation on Resource {resource_id}"),
                 before_state: request.current_states.get(resource_id.to_string()).cloned(),
                 desired_state: request.desired_state.clone(),
-                rollback_supported,
+                rollback_supported: false,
                 management_connection_risk,
             });
+        }
+
+        rollback_supported &= backup_supported;
+        for step in &mut steps {
+            step.rollback_supported = rollback_supported;
         }
 
         Ok(AdapterPlan {
@@ -392,13 +460,6 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         request: &AdapterExecutionRequest,
     ) -> Result<BackupReport, AdapterError> {
         let adapter = self.adapter(&request.plan.adapter_id)?;
-        let capabilities = adapter.get_capabilities().await;
-        if !capabilities.contains("config.backup") {
-            return Err(Self::adapter_capability_error(
-                &request.plan.adapter_id,
-                "config.backup",
-            ));
-        }
 
         let mut backup_payloads = Vec::with_capacity(request.plan.resource_ids.len());
         for resource_id in &request.plan.resource_ids {
@@ -425,6 +486,18 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     });
                 }
             };
+            if !adapter
+                .get_capabilities_for(&adapter_request)
+                .await
+                .contains("config.backup")
+            {
+                return Ok(BackupReport {
+                    supported: false,
+                    created: false,
+                    backups: Vec::new(),
+                    summary: format!("Adapter does not support Backup for Resource {resource_id}"),
+                });
+            }
             let mut result = match adapter.backup_config(&adapter_request).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -509,12 +582,6 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterExecutionReport, AdapterError> {
         let adapter = self.adapter(&request.plan.adapter_id)?;
-        if !adapter.get_capabilities().await.contains("config.apply") {
-            return Err(Self::adapter_capability_error(
-                &request.plan.adapter_id,
-                "config.apply",
-            ));
-        }
 
         // Resolve every grant and credential before the first device change.
         let mut requests = Vec::with_capacity(request.plan.resource_ids.len());
@@ -531,6 +598,16 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     true,
                 )
                 .await?;
+            if !adapter
+                .get_capabilities_for(&adapter_request)
+                .await
+                .contains("config.apply")
+            {
+                return Err(Self::adapter_capability_error(
+                    &request.plan.adapter_id,
+                    "config.apply for selected Resource",
+                ));
+            }
             requests.push((*resource_id, adapter_request));
         }
 
@@ -554,7 +631,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                         .data
                         .get("success")
                         .and_then(Value::as_bool)
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if succeeded {
                         steps.push(Self::step_result(
                             index + 1,
@@ -598,13 +675,6 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterVerifyReport, AdapterError> {
         let adapter = self.adapter(&request.plan.adapter_id)?;
-        let capabilities = adapter.get_capabilities().await;
-        if !capabilities.contains("config.verify") {
-            return Err(Self::adapter_capability_error(
-                &request.plan.adapter_id,
-                "config.verify",
-            ));
-        }
         let mut steps = Vec::with_capacity(request.plan.resource_ids.len());
         for (index, resource_id) in request.plan.resource_ids.iter().enumerate() {
             let authorization_id = request.plan.authorization_ids.get(resource_id).copied();
@@ -618,9 +688,42 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     true,
                 )
                 .await?;
+            let (protocols, credential) = scope
+                .as_ref()
+                .map(|scope| (scope.protocols.clone(), scope.credential.as_ref().cloned()))
+                .unwrap_or_default();
+            // Verify must use the exact Desired State that was previewed and
+            // approved. A target containing only identity fields cannot be
+            // verified by Linux Native or Ansible and would silently discard
+            // the operation parameters (interface, action, expected value).
+            let mut target = request.plan.desired_state.clone();
+            if let Some(object) = target.as_object_mut() {
+                object
+                    .entry("tenant_id")
+                    .or_insert_with(|| json!(request.plan.tenant_id));
+                object
+                    .entry("resource_id")
+                    .or_insert_with(|| json!(resource_id));
+            }
+            let probe = AdapterRequest {
+                tenant_id: request.plan.tenant_id,
+                resource_id: *resource_id,
+                requested_capabilities: CapabilitySet::default(),
+                protocols,
+                target,
+                credential,
+            };
+            let capabilities = adapter.get_capabilities_for(&probe).await;
+            if !capabilities.contains("config.verify") {
+                steps.push(Self::failed_step(
+                    index + 1,
+                    &format!("Adapter does not support Verify for Resource {resource_id}"),
+                ));
+                continue;
+            }
             let mut requested = Self::supported_read_capabilities(scope.as_ref(), &capabilities);
             if requested.0.is_empty() {
-                if scope.is_some() || !capabilities.contains("config.verify") {
+                if scope.is_some() {
                     return Err(Self::adapter_capability_error(
                         &request.plan.adapter_id,
                         "authorized read capability",
@@ -628,24 +731,9 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                 }
                 requested = CapabilitySet::new(["config.verify"]);
             }
-            let (protocols, credential) = scope
-                .map(|scope| (scope.protocols, scope.credential))
-                .unwrap_or_default();
-            let adapter_request = self
-                .adapter_request(
-                    request.plan.tenant_id,
-                    &request.plan.adapter_id,
-                    *resource_id,
-                    request.plan.desired_state.clone(),
-                    requested,
-                    None,
-                    false,
-                )
-                .await?;
             let adapter_request = AdapterRequest {
-                protocols,
-                credential,
-                ..adapter_request
+                requested_capabilities: requested,
+                ..probe
             };
             match adapter.verify(&adapter_request).await {
                 Ok(mut result) => {
@@ -654,7 +742,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                         .data
                         .get("success")
                         .and_then(Value::as_bool)
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if verified {
                         steps.push(Self::step_result(
                             index + 1,
@@ -667,13 +755,18 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                         ));
                     }
                 }
-                Err(error) => steps.push(Self::failed_step(
-                    index + 1,
-                    &format!(
-                        "Verification failed for Resource {resource_id}: {}",
-                        error.message
-                    ),
-                )),
+                Err(mut error) => {
+                    if let Some(credential) = adapter_request.credential.as_ref() {
+                        credential.redact_string(&mut error.message);
+                    }
+                    steps.push(Self::failed_step(
+                        index + 1,
+                        &format!(
+                            "Verification failed for Resource {resource_id}: {}",
+                            error.message
+                        ),
+                    ));
+                }
             }
         }
         let verified = steps.len() == request.plan.resource_ids.len()
@@ -696,12 +789,6 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterExecutionReport, AdapterError> {
         let adapter = self.adapter(&request.plan.adapter_id)?;
-        if !adapter.get_capabilities().await.contains("config.rollback") {
-            return Err(Self::adapter_capability_error(
-                &request.plan.adapter_id,
-                "config.rollback",
-            ));
-        }
         let backups = request
             .backup_payloads
             .as_ref()
@@ -728,6 +815,16 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     true,
                 )
                 .await?;
+            if !adapter
+                .get_capabilities_for(&adapter_request)
+                .await
+                .contains("config.rollback")
+            {
+                return Err(Self::adapter_capability_error(
+                    &request.plan.adapter_id,
+                    "config.rollback for selected Resource",
+                ));
+            }
             requests.push((*resource_id, adapter_request, backup.clone()));
         }
 
@@ -751,7 +848,7 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                         .data
                         .get("success")
                         .and_then(Value::as_bool)
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if succeeded {
                         steps.push(Self::step_result(
                             index + 1,
@@ -789,5 +886,111 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
             ),
             steps,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use crate::adapters::{
+        AdapterError as DeviceAdapterError, AdapterRegistry, AdapterRequest, AdapterResult,
+        CapabilitySet, DeviceAdapter,
+    };
+    use crate::operations::adapter::{
+        AdapterExecutionRequest, AdapterPlan, AdapterPlanRequest, AdapterVerifyReport,
+        OperationsAdapterBridge,
+    };
+
+    use super::AdapterRegistryOperationsBridge;
+
+    struct CapturingVerifyAdapter {
+        received: Arc<Mutex<Option<Value>>>,
+    }
+
+    #[async_trait]
+    impl DeviceAdapter for CapturingVerifyAdapter {
+        fn id(&self) -> &'static str {
+            "capturing-verify"
+        }
+
+        async fn get_capabilities(&self) -> CapabilitySet {
+            CapabilitySet::new(["config.verify", "state.read", "discovery.interfaces"])
+        }
+
+        async fn get_capabilities_for(&self, request: &AdapterRequest) -> CapabilitySet {
+            *self.received.lock().expect("capture lock") = Some(request.target.clone());
+            self.get_capabilities().await
+        }
+
+        async fn verify(
+            &self,
+            request: &AdapterRequest,
+        ) -> Result<AdapterResult, DeviceAdapterError> {
+            *self.received.lock().expect("capture lock") = Some(request.target.clone());
+            Ok(AdapterResult::new(json!({"success": true})))
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_preserves_approved_target_and_resource_identity() {
+        let received = Arc::new(Mutex::new(None));
+        let registry = AdapterRegistry::default();
+        registry.register(Arc::new(CapturingVerifyAdapter {
+            received: received.clone(),
+        }));
+        let bridge = AdapterRegistryOperationsBridge::new(
+            MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+            registry,
+            None,
+        );
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        let desired_state = json!({
+            "action": "set_mtu",
+            "interface": "eth0",
+            "mtu": 9000
+        });
+        let request = AdapterExecutionRequest {
+            plan_id: Uuid::new_v4(),
+            plan_digest: "test-digest".into(),
+            actor_principal_id: Uuid::new_v4(),
+            plan: AdapterPlanRequest {
+                tenant_id,
+                adapter_id: "capturing-verify".into(),
+                operation: "set_mtu".into(),
+                resource_ids: vec![resource_id],
+                authorization_ids: Default::default(),
+                desired_state: desired_state.clone(),
+                current_states: json!({}),
+            },
+            preview: AdapterPlan {
+                required_capabilities: vec!["config.verify".into()],
+                steps: Vec::new(),
+                impact: Vec::new(),
+                validation: Vec::new(),
+                preconditions: json!({}),
+                backup_supported: false,
+                rollback_supported: false,
+                management_connection_risk: false,
+                risk_level: "high".into(),
+            },
+            backup_references: Vec::new(),
+            backup_payloads: None,
+        };
+
+        let result: AdapterVerifyReport = bridge.verify(&request).await.unwrap();
+        assert!(result.verified);
+        let target = received.lock().expect("capture lock").clone().unwrap();
+        assert_eq!(target["action"], "set_mtu");
+        assert_eq!(target["interface"], "eth0");
+        assert_eq!(target["mtu"], 9000);
+        assert_eq!(target["tenant_id"], tenant_id.to_string());
+        assert_eq!(target["resource_id"], resource_id.to_string());
     }
 }

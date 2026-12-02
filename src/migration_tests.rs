@@ -30,6 +30,7 @@ mod tests {
                 "m20261202_000009_device_adapters_discovery",
                 "m20261202_000010_create_operations",
                 "m20261202_000011_create_map_groups",
+                "m20261202_000012_phase2_review_fixes",
             ]
         );
     }

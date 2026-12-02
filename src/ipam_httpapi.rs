@@ -42,6 +42,7 @@ struct IpamListQuery {
     family: Option<i32>,
     l2_domain_id: Option<Uuid>,
     interface_id: Option<Uuid>,
+    #[serde(rename = "vrf_domain_id", alias = "vrf_id")]
     vrf_id: Option<String>,
     q: Option<String>,
 }
@@ -221,7 +222,7 @@ fn parse_vrf_filter(value: Option<String>) -> Result<Option<Option<Uuid>>, ApiEr
         .map_err(|_| {
             ApiError(
                 StatusCode::BAD_REQUEST,
-                "vrf_id must be a UUID or 'default'".into(),
+                "vrf_domain_id must be a UUID or 'default'".into(),
             )
         })
 }
@@ -531,7 +532,7 @@ async fn create_assignment(
     let item = ipam::create_ip_assignment(&transaction, context.tenant_id, input)
         .await
         .map_err(ipam_api_error)?;
-    append_audit(&transaction, &context, "ipam.assignment_created", serde_json::json!({"assignment_id":item.id,"address":item.address,"interface_id":item.interface_id,"l2_domain_id":item.l2_domain_id,"vrf_id":item.vrf_id})).await?;
+    append_audit(&transaction, &context, "ipam.assignment_created", serde_json::json!({"assignment_id":item.id,"address":item.address,"interface_id":item.interface_id,"l2_domain_id":item.l2_domain_id,"vrf_domain_id":item.vrf_id})).await?;
     transaction
         .commit()
         .await

@@ -17,7 +17,7 @@ This document is the integration contract for Phase 2 agents. Agent 2 (IPAM) may
 - Changing an Interface's type is rejected while existing typed outgoing relations would become invalid; remove or replace those relations first.
 - VLAN IDs are scoped identifiers. They are never globally unique across a tenant, Resource, device or Bridge.
 - `l2_domains` describe actual L2 reachability and can contain several scoped VLAN records. VLANs can exist without an L2Domain record. L2Domain and VRF are independent.
-- `interfaces.vrf_id` is an optional direct association with a VRF. No L2Domain foreign key points to a VRF.
+- `interfaces.vrf_id` is an optional association with a device-local VRF Instance. A VRF Instance belongs to a tenant-wide logical `vrf_domains` record. IPAM uniqueness is scoped by that logical Domain, not by the device-local Instance. No L2Domain foreign key points to a VRF.
 - Map coordinates, rack positions and rendering state do not belong in these tables. Keep layout in `map_view_layout_items` or other view-specific records.
 
 ## Tables and primary keys
@@ -30,7 +30,8 @@ All primary keys below are UUIDs unless stated otherwise. Every table has a `ten
 | `ports` | `id` | `resource_id`, `port_number`, nullable `position`, `connector`, `speed_bps`, `standard`, `admin_state`, `description`, timestamps. Port numbers are unique per Resource. |
 | `interface_port_bindings` | `id` | `interface_id`, `port_id`, timestamps. One current binding per Interface and one Interface per Port. |
 | `interface_relations` | `id` | `source_interface_id`, `target_interface_id`, `kind`, JSONB `metadata`, timestamps. Unique directed edge per tenant/source/target/kind. |
-| `vrfs` | `id` | `resource_id`, `name`, nullable `table_id`, `route_distinguisher`, `description`, timestamps. Name and non-null table ID are unique per Resource. |
+| `vrf_domains` | `id` | `name`, `description`, timestamps. A logical routing domain can be shared by VRF Instances on multiple Resources. |
+| `vrfs` | `id` | `resource_id`, `vrf_domain_id`, `name`, nullable `table_id`, `route_distinguisher`, `description`, timestamps. Name and non-null table ID are unique per Resource. |
 | `l2_domains` | `id` | `name`, `kind` (default `broadcast`), `description`, timestamps. Name is tenant-unique. |
 | `vlans` | `id` | `resource_id`, nullable `scope_interface_id`, `vlan_id`, `name`, `description`, timestamps. `vlan_id` is 1–4094. NULL interface scope means Resource scope; non-NULL scope means Bridge Interface scope. |
 | `l2_domain_vlans` | `id` | `l2_domain_id`, `vlan_record_id`, `created_at`. Many-to-many mapping from a real L2Domain to VLAN records. |
@@ -113,7 +114,7 @@ VLAN membership is represented by `l2_domain_vlans(tenant_id, l2_domain_id, vlan
 | `route_distinguisher` | text, nullable | Optional routing distinguisher. |
 | `description` | text, nullable | User-maintained details. |
 
-`interfaces.vrf_id` associates an Interface with a VRF on the same Resource. The database enforces this Resource match. Two devices may use the same numeric `table_id` and VRF name independently. VRFs are independent of L2Domains and VLAN IDs. Agent 2 can add address/prefix allocation tables referencing `interfaces(id)`, `l2_domains(id)`, and/or `vrfs(id)` as their semantics require. Do not overload `l2_domains` as a routing table or assume one VRF per L2Domain.
+`vrf_domains` represent logical routing separation across the tenant. Each `vrfs` row is a device-local Instance with its own Resource, table ID and optional RD, and references one `vrf_domain_id`. Multiple Resources can have different Instance IDs and table IDs while sharing one Domain. `interfaces.vrf_id` still references the device-local Instance on the same Resource. IPAM prefix, assignment and special-group `vrf_domain_id` fields reference the logical Domain so duplicate-address checks span devices in the same VRF. Different Domains can reuse an address; the same Domain can reuse an address in a different L2Domain. Existing VRF rows are migrated to one Domain each with the original UUID retained, so existing IPAM references keep their identity. `/api/v1/vrf-domains` manages logical Domains and `POST /api/v1/vrfs` can reference an existing Domain; omitting it creates a private Domain for that Instance.
 
 ### VLAN scoping
 
@@ -174,6 +175,6 @@ The Interface and Port binding API uses `PUT` as an upsert keyed by the Interfac
 
 ## Migration and implementation boundary
 
-Migration 0007 is additive and leaves Phase 1 migrations untouched. SQL constraints are authoritative for tenant foreign keys, allowed numeric ranges, uniqueness, Bridge VLAN membership, and topology cycles. Rust validates and normalizes API input before executing parameterized SQL.
+Migration 0007 is additive and leaves Phase 1 migrations untouched. Migration 0012 adds the logical VRF Domain layer, maps existing VRFs one-to-one without changing their IDs, retargets IPAM foreign keys, strengthens Bridge/Bond membership cardinality and Resource checks, and protects special IPAM group membership from VRF/L2 scope changes. SQL constraints and tenant-serialized triggers are authoritative for these invariants; Rust validates and normalizes API input before executing parameterized SQL. Downgrade is refused once several device Instances share one Domain because mapping that shared Domain back to independent per-device VRFs would lose logical scope.
 
 IP address, prefix, pool, allocation, and assignment models belong to Agent 2. Device discovery adapters and reconciliation belong to Agent 3. Map coordinates and operational plans belong to Agent 4. These modules should reference the stable UUIDs defined here and use the API/policy boundary.

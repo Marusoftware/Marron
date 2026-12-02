@@ -23,6 +23,7 @@ mod operations;
 mod operations_integration_tests;
 mod relations;
 mod resources;
+mod serde_helpers;
 pub mod vault;
 
 use std::{net::SocketAddr, time::Duration};
