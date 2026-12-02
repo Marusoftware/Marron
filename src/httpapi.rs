@@ -33,6 +33,7 @@ use crate::{
     maps::{self, CreateMap, CreateView, GraphLimits, MapError, UpsertLayoutItem},
     network::{self, NetworkError},
     operations::{self, adapter::OperationsAdapterBridge},
+    racks::{self, RackError},
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
     vault::CredentialVault,
@@ -276,6 +277,21 @@ pub fn router_with_components(
         .route(
             "/api/v1/ports/{port_id}",
             get(get_port).patch(update_port).delete(delete_port),
+        )
+        .route(
+            "/api/v1/port-links",
+            get(list_port_links).post(create_port_link),
+        )
+        .route("/api/v1/port-links/{link_id}", delete(delete_port_link))
+        .route("/api/v1/racks", get(list_racks).post(create_rack))
+        .route(
+            "/api/v1/racks/{rack_id}",
+            get(get_rack).patch(update_rack).delete(delete_rack),
+        )
+        .route("/api/v1/racks/{rack_id}/mounts", post(add_rack_mount))
+        .route(
+            "/api/v1/racks/{rack_id}/mounts/{mount_id}",
+            delete(remove_rack_mount),
         )
         .route(
             "/api/v1/interface-relations",
@@ -1153,6 +1169,303 @@ async fn create_port(
         .await
         .map_err(network_api_error)?;
     Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn list_port_links(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<NetworkListQuery>,
+) -> Result<Json<ItemList<network::PortLink>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = network::list_port_links(
+        &state.db,
+        context.tenant_id,
+        query.port_id,
+        parse_limit(query.limit)?,
+    )
+    .await
+    .map_err(network_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn create_port_link(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<network::CreatePortLink>,
+) -> Result<(StatusCode, Json<network::PortLink>), ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin PortLink transaction failed"))?;
+    let item = network::create_port_link(&transaction, context.tenant_id, input)
+        .await
+        .map_err(network_api_error)?;
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        None,
+        "network.port_link_created",
+        serde_json::json!({
+            "port_link_id": item.id,
+            "source_port_id": item.source_port_id,
+            "target_port_id": item.target_port_id,
+            "kind": item.kind
+        }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit PortLink creation failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit PortLink transaction failed"))?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn delete_port_link(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(link_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin PortLink transaction failed"))?;
+    if !network::delete_port_link(&transaction, context.tenant_id, link_id)
+        .await
+        .map_err(network_api_error)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "PortLink not found".into()));
+    }
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        None,
+        "network.port_link_deleted",
+        serde_json::json!({ "port_link_id": link_id }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit PortLink deletion failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit PortLink transaction failed"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_racks(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ItemList<racks::RackDetails>>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let items = racks::list_racks(&state.db, context.tenant_id, parse_limit(query.limit)?)
+        .await
+        .map_err(rack_api_error)?;
+    Ok(Json(ItemList { items }))
+}
+
+async fn get_rack(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(rack_id): Path<Uuid>,
+) -> Result<Json<racks::RackDetails>, ApiError> {
+    require_action(&state.db, &context, "network:read", None).await?;
+    let item = racks::get_rack(&state.db, context.tenant_id, rack_id)
+        .await
+        .map_err(rack_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Rack not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn create_rack(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(input): Json<racks::CreateRack>,
+) -> Result<(StatusCode, Json<racks::RackDetails>), ApiError> {
+    require_action(
+        &state.db,
+        &context,
+        "network:write",
+        Some(input.resource_id),
+    )
+    .await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin Rack transaction failed"))?;
+    let item = racks::create_rack(&transaction, context.tenant_id, input)
+        .await
+        .map_err(rack_api_error)?;
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(item.resource_id),
+        "rack.created",
+        serde_json::json!({ "rack_id": item.id, "total_units": item.total_units }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Rack creation failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit Rack transaction failed"))?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_rack(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(rack_id): Path<Uuid>,
+    Json(input): Json<racks::UpdateRack>,
+) -> Result<Json<racks::RackDetails>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin Rack transaction failed"))?;
+    let item = racks::update_rack(&transaction, context.tenant_id, rack_id, input)
+        .await
+        .map_err(rack_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Rack not found".into()))?;
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(item.resource_id),
+        "rack.updated",
+        serde_json::json!({ "rack_id": item.id, "total_units": item.total_units }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Rack update failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit Rack transaction failed"))?;
+    Ok(Json(item))
+}
+
+async fn delete_rack(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(rack_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin Rack transaction failed"))?;
+    if !racks::delete_rack(&transaction, context.tenant_id, rack_id)
+        .await
+        .map_err(rack_api_error)?
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "Rack not found".into()));
+    }
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        None,
+        "rack.deleted",
+        serde_json::json!({ "rack_id": rack_id }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Rack deletion failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit Rack transaction failed"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_rack_mount(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(rack_id): Path<Uuid>,
+    Json(input): Json<racks::CreateRackMount>,
+) -> Result<(StatusCode, Json<racks::RackMount>), ApiError> {
+    require_action(
+        &state.db,
+        &context,
+        "network:write",
+        Some(input.resource_id),
+    )
+    .await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin Rack mount transaction failed"))?;
+    let item = racks::add_mount(&transaction, context.tenant_id, rack_id, input)
+        .await
+        .map_err(rack_api_error)?;
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(item.mounted_resource_id),
+        "rack.resource_mounted",
+        serde_json::json!({
+            "rack_id": rack_id,
+            "mount_id": item.id,
+            "start_u": item.start_u,
+            "height_u": item.height_u,
+            "side": item.side
+        }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Rack mount failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit Rack mount transaction failed"))?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn remove_rack_mount(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((rack_id, mount_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    require_action(&state.db, &context, "network:delete", None).await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin Rack mount transaction failed"))?;
+    if !racks::remove_mount(&transaction, context.tenant_id, rack_id, mount_id)
+        .await
+        .map_err(rack_api_error)?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "Rack mount not found".into(),
+        ));
+    }
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        None,
+        "rack.resource_unmounted",
+        serde_json::json!({ "rack_id": rack_id, "mount_id": mount_id }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit Rack unmount failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit Rack mount transaction failed"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn update_port(
@@ -3694,6 +4007,20 @@ fn network_api_error(error: NetworkError) -> ApiError {
         NetworkError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
         NetworkError::Database(database_error) => {
             database_api_error(database_error, "network operation failed")
+        }
+    }
+}
+
+fn rack_api_error(error: RackError) -> ApiError {
+    match error {
+        RackError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        RackError::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "Rack or Resource not found in tenant".into(),
+        ),
+        RackError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        RackError::Database(database_error) => {
+            database_api_error(database_error, "Rack operation failed")
         }
     }
 }

@@ -561,6 +561,27 @@ pub struct UpdateConnection {
     pub description: Option<Option<String>>,
 }
 
+#[derive(Clone, Debug, Serialize, FromQueryResult)]
+pub struct PortLink {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub source_port_id: Uuid,
+    pub target_port_id: Uuid,
+    pub kind: String,
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePortLink {
+    pub source_port_id: Uuid,
+    pub target_port_id: Uuid,
+    pub kind: Option<String>,
+    pub description: Option<String>,
+}
+
 fn statement(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
     Statement::from_sql_and_values(db.get_database_backend(), sql, values)
 }
@@ -1683,6 +1704,79 @@ pub async fn delete_connection(
         db,
         "DELETE FROM connections WHERE tenant_id = $1 AND id = $2",
         vec![tenant_id.into(), connection_id.into()],
+    )
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+pub async fn create_port_link(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    input: CreatePortLink,
+) -> Result<PortLink, NetworkError> {
+    if input.source_port_id == input.target_port_id {
+        return Err(NetworkError::Invalid(
+            "source and target Ports must be different",
+        ));
+    }
+    let kind = normalized_required(
+        input.kind.unwrap_or_else(|| "patch_panel_through".into()),
+        80,
+        "PortLink kind is required",
+    )?;
+    if kind != "patch_panel_through" {
+        return Err(NetworkError::Invalid(
+            "PortLink kind must be patch_panel_through",
+        ));
+    }
+    let description = normalized_optional(input.description, 2_000)?;
+    select_one(
+        db,
+        "INSERT INTO port_links (tenant_id, source_port_id, target_port_id, kind, description) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING *",
+        vec![
+            tenant_id.into(),
+            input.source_port_id.into(),
+            input.target_port_id.into(),
+            kind.into(),
+            description.into(),
+        ],
+    )
+    .await?
+    .ok_or(NetworkError::NotFound)
+}
+
+pub async fn list_port_links(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    port_id: Option<Uuid>,
+    limit: u64,
+) -> Result<Vec<PortLink>, NetworkError> {
+    Ok(select_all(
+        db,
+        "SELECT link.* FROM port_links link \
+         WHERE link.tenant_id = $1 \
+           AND ($2::uuid IS NULL OR link.source_port_id = $2 OR link.target_port_id = $2) \
+         ORDER BY link.created_at, link.id LIMIT $3",
+        vec![
+            tenant_id.into(),
+            port_id.into(),
+            (limit.clamp(1, MAX_LIST_LIMIT) as i64).into(),
+        ],
+    )
+    .await?)
+}
+
+pub async fn delete_port_link(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    link_id: Uuid,
+) -> Result<bool, NetworkError> {
+    Ok(execute(
+        db,
+        "DELETE FROM port_links WHERE tenant_id = $1 AND id = $2",
+        vec![tenant_id.into(), link_id.into()],
     )
     .await?
     .rows_affected()

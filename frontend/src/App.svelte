@@ -1,6 +1,8 @@
 <script>
   import { onMount } from 'svelte';
   import MapCanvas from './components/MapCanvas.svelte';
+  import PhysicalPortView from './components/PhysicalPortView.svelte';
+  import RackView from './components/RackView.svelte';
   import StatCard from './components/StatCard.svelte';
   import StatusBadge from './components/StatusBadge.svelte';
   import { api, clearToken, getToken, optionalList, setToken } from './lib/api.js';
@@ -54,20 +56,7 @@
   let protectionExpiryHours = '';
   let busyAction = '';
 
-  $: rackIds = new Set((graph.resources || []).filter((item) => String(item.kind).toLowerCase().includes('rack')).map((item) => item.id));
-  $: rackInventoryIds = new Set([
-    ...rackIds,
-    ...(graph.relations || []).flatMap((relation) => {
-      const kind = String(relation.kind || '').toLowerCase();
-      if (!/(contain|install|mount|rack|locat|member)/.test(kind)) return [];
-      if (rackIds.has(relation.source_resource_id)) return [relation.target_resource_id];
-      if (rackIds.has(relation.target_resource_id)) return [relation.source_resource_id];
-      return [];
-    })
-  ]);
-  $: resourceInventory = mode === 'rack'
-    ? (graph.resources || []).filter((item) => rackInventoryIds.has(item.id))
-    : graph.resources || [];
+  $: resourceInventory = graph.resources || [];
   $: mapNodes = buildResourceNodes(resourceInventory).map((node, index) => ({
     ...node,
     ...(positions[node.id] || {}),
@@ -177,7 +166,7 @@
       id: connection.id,
       source_resource_id: sourcePort.resource_id,
       target_resource_id: targetPort.resource_id,
-      kind: `${sourcePort.port_number} ↔ ${targetPort.port_number}${cable?.name ? ` · ${cable.name}` : ''}`,
+      kind: `${sourcePort.port_number} ↔ ${targetPort.port_number}${cable?.label ? ` · ${cable.label}` : ''}`,
       plane: 'physical',
       state: connection.state,
       cable
@@ -496,6 +485,88 @@
     });
   }
 
+  async function createRack(event) {
+    await runAction('create-rack', async () => {
+      const resource = await api('/resources', {
+        method: 'POST',
+        body: JSON.stringify({ kind: 'rack', name: event.detail.name })
+      });
+      try {
+        await api('/racks', {
+          method: 'POST',
+          body: JSON.stringify({
+            resource_id: resource.id,
+            total_units: event.detail.total_units,
+            location: event.detail.location
+          })
+        });
+      } catch (cause) {
+        try { await api(`/resources/${resource.id}`, { method: 'DELETE' }); } catch { /* retain the Resource if another record now references it */ }
+        throw cause;
+      }
+      await Promise.all([loadGraph(), loadCollections()]);
+      notice = `Rack「${resource.name}」を登録しました。`;
+    });
+  }
+
+  async function updateRack(event) {
+    await runAction('update-rack', async () => {
+      const { rack_id, ...payload } = event.detail;
+      await api(`/racks/${rack_id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      await loadCollections();
+      notice = 'Rackの搭載容量を更新しました。';
+    });
+  }
+
+  async function deleteRack(event) {
+    await runAction('delete-rack', async () => {
+      await api(`/racks/${event.detail.rack_id}`, { method: 'DELETE' });
+      await loadCollections();
+      notice = 'Rack配置情報と搭載情報を削除しました。Resourceはインベントリに残っています。';
+    });
+  }
+
+  async function mountRackResource(event) {
+    await runAction('mount-rack-resource', async () => {
+      const { rack_id, ...payload } = event.detail;
+      await api(`/racks/${rack_id}/mounts`, { method: 'POST', body: JSON.stringify(payload) });
+      await loadCollections();
+      notice = 'Resourceをラックに搭載しました。';
+    });
+  }
+
+  async function unmountRackResource(event) {
+    await runAction('unmount-rack-resource', async () => {
+      await api(`/racks/${event.detail.rack_id}/mounts/${event.detail.mount_id}`, { method: 'DELETE' });
+      await loadCollections();
+      notice = 'Resourceをラックから取り外しました。';
+    });
+  }
+
+  async function createPhysicalConnection(event) {
+    await runAction('connect-ports', async () => {
+      await api('/connections', { method: 'POST', body: JSON.stringify(event.detail) });
+      await loadCollections();
+      notice = 'Port間の物理Connectionを登録しました。';
+    });
+  }
+
+  async function createPhysicalPortLink(event) {
+    await runAction('create-port-link', async () => {
+      await api('/port-links', { method: 'POST', body: JSON.stringify(event.detail) });
+      await loadCollections();
+      notice = 'パッチパネル内部のPortリンクを登録しました。';
+    });
+  }
+
+  async function deletePhysicalPortLink(event) {
+    await runAction('delete-port-link', async () => {
+      await api(`/port-links/${event.detail.link_id}`, { method: 'DELETE' });
+      await loadCollections();
+      notice = 'Portリンクを削除しました。';
+    });
+  }
+
   async function registerCandidate(candidate) {
     if (candidate.registered_resource_id) return;
     if (!window.confirm(`Discovery候補「${candidate.name}」をResourceとして登録しますか？`)) return;
@@ -712,7 +783,7 @@
   }
 
   function viewCollectionRows() {
-    if (mode === 'physical') return [
+    if (mode === 'physical' || mode === 'physical_ports') return [
       ['ポート', 'ports', 'port_number'], ['ケーブル', 'cables', 'label'], ['接続', 'connections', 'state']
     ];
     if (mode === 'network') return [
@@ -723,7 +794,7 @@
       ['VLAN', 'vlans', 'name'], ['L2Domain', 'l2Domains', 'name'],
       ['Prefix', 'prefixes', 'prefix'], ['IP Address', 'addresses', 'address'], ['Assignment', 'assignments', 'address_id']
     ];
-    if (mode === 'rack') return [['Rack', 'resources', 'name']];
+    if (mode === 'rack') return [['Rack', 'racks', 'resource_name']];
     return [
       ['Discovery Candidate', 'discoveryCandidates', 'display_name'], ['Adapter', 'adapters', 'id'],
       ['Prefix', 'prefixes', 'prefix'], ['IP Address', 'addresses', 'address']
@@ -926,26 +997,51 @@
                 <div class="flex items-center gap-2 text-[10px] text-slate-400"><span class="density-dot"></span>{density} density · Drag to arrange</div>
               </div>
               <div class="map-canvas-wrap" style={`--map-zoom: ${zoom}`}>
-                <div class="map-canvas-inner" style={`height: ${mapCanvasHeight}px; transform: scale(${zoom})`}>
-                  <MapCanvas
-                    nodes={mapNodes}
-                    entities={mapEntities}
-                    groups={mapGroups}
-                    relations={displayRelations}
-                    selectedResourceId={selectedResourceId}
-                    {density}
-                    {mode}
-                    {interfaceCountByResource}
-                    {portCountByResource}
-                    {protectionByResource}
-                    {discoveryByResource}
-                    {driftByResource}
-                    on:select={selectResource}
-                    on:entityselect={selectMapEntity}
-                    on:move={handleMapMove}
-                    on:layout={saveLayout}
+                {#if mode === 'rack'}
+                  <RackView
+                    racks={collections.racks || []}
+                    resources={graph.resources || []}
+                    busy={busyAction !== ''}
+                    on:createRack={createRack}
+                    on:updateRack={updateRack}
+                    on:deleteRack={deleteRack}
+                    on:mount={mountRackResource}
+                    on:unmount={unmountRackResource}
                   />
-                </div>
+                {:else if mode === 'physical_ports'}
+                  <PhysicalPortView
+                    resources={graph.resources || []}
+                    ports={collections.ports || []}
+                    connections={collections.connections || []}
+                    portLinks={collections.portLinks || []}
+                    cables={collections.cables || []}
+                    busy={busyAction !== ''}
+                    on:connectPorts={createPhysicalConnection}
+                    on:createPortLink={createPhysicalPortLink}
+                    on:removePortLink={deletePhysicalPortLink}
+                  />
+                {:else}
+                  <div class="map-canvas-inner" style={`height: ${mapCanvasHeight}px; transform: scale(${zoom})`}>
+                    <MapCanvas
+                      nodes={mapNodes}
+                      entities={mapEntities}
+                      groups={mapGroups}
+                      relations={displayRelations}
+                      selectedResourceId={selectedResourceId}
+                      {density}
+                      {mode}
+                      {interfaceCountByResource}
+                      {portCountByResource}
+                      {protectionByResource}
+                      {discoveryByResource}
+                      {driftByResource}
+                      on:select={selectResource}
+                      on:entityselect={selectMapEntity}
+                      on:move={handleMapMove}
+                      on:layout={saveLayout}
+                    />
+                  </div>
+                {/if}
               </div>
             </section>
 

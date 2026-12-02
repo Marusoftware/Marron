@@ -1,6 +1,7 @@
 export const mapModes = [
   { id: 'overview', label: 'インフラ全体', icon: '◎' },
   { id: 'physical', label: '物理配線', icon: '⌁' },
+  { id: 'physical_ports', label: 'Port配線', icon: '⛓' },
   { id: 'network', label: 'ネットワーク', icon: '⌘' },
   { id: 'rack', label: 'Rack View', icon: '▤' },
   { id: 'resource', label: 'Resource View', icon: '▦' },
@@ -10,6 +11,8 @@ export const mapModes = [
 export const networkCollections = [
   ['interfaces', '/interfaces'],
   ['ports', '/ports'],
+  ['portLinks', '/port-links'],
+  ['racks', '/racks'],
   ['interfaceRelations', '/interface-relations'],
   ['vrfs', '/vrfs'],
   ['l2Domains', '/l2-domains'],

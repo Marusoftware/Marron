@@ -1857,3 +1857,728 @@ async fn phase1_http_api_integration() {
 
     db.close().await.expect("close integration database");
 }
+
+async fn create_test_resource(app: &Router, token: &str, kind: &str, name: &str) -> Value {
+    let response = request(
+        app,
+        Method::POST,
+        "/api/v1/resources",
+        Some(token),
+        Some(json!({ "kind": kind, "name": name })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "create Resource {name}"
+    );
+    json_body(response).await
+}
+
+async fn create_test_group_member(
+    app: &Router,
+    token: &str,
+    view_id: &str,
+    member_kind: &str,
+    member_id: &str,
+    group_name: &str,
+) -> String {
+    let response = request(
+        app,
+        Method::POST,
+        &format!("/api/v1/map-views/{view_id}/groups"),
+        Some(token),
+        Some(json!({
+            "name": group_name,
+            "group_kind": member_kind,
+            "color": "#6477d8"
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "create {member_kind} MapGroup"
+    );
+    let group = json_body(response).await;
+    let group_id = group["id"].as_str().expect("MapGroup id").to_owned();
+
+    let response = request(
+        app,
+        Method::POST,
+        &format!("/api/v1/map-groups/{group_id}/members"),
+        Some(token),
+        Some(json!({ "member_kind": member_kind, "member_id": member_id })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "add {member_kind} MapGroup member"
+    );
+    assert_eq!(
+        json_body(response).await["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    group_id
+}
+
+async fn assert_map_group_has_no_members(app: &Router, token: &str, group_id: &str) {
+    let response = request(
+        app,
+        Method::GET,
+        &format!("/api/v1/map-groups/{group_id}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase2_p1_rack_ports_map_group_http_api_integration() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Phase 2 P1 integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all migrations for Phase 2 P1 integration");
+    let app = httpapi::router(db.clone());
+    let owner = create_identity(&db, "phase2-p1").await;
+    grant_all_phase1_actions(&db, &owner).await;
+
+    // Rack Resource extension, unit ranges, front/rear occupancy, and CRUD.
+    let rack_resource = create_test_resource(&app, &owner.token, "rack", "Rack-A").await;
+    let rack_resource_id = rack_resource["id"].as_str().unwrap().to_owned();
+    let rack_resource_b = create_test_resource(&app, &owner.token, "rack", "Rack-B").await;
+    let rack_resource_b_id = rack_resource_b["id"].as_str().unwrap().to_owned();
+    let server = create_test_resource(&app, &owner.token, "server", "server-rack-a").await;
+    let server_id = server["id"].as_str().unwrap().to_owned();
+    let server_b = create_test_resource(&app, &owner.token, "server", "server-rack-b").await;
+    let server_b_id = server_b["id"].as_str().unwrap().to_owned();
+    let patch_panel = create_test_resource(&app, &owner.token, "patch_panel", "panel-a").await;
+    let patch_panel_id = patch_panel["id"].as_str().unwrap().to_owned();
+    let switch_a = create_test_resource(&app, &owner.token, "switch", "switch-a").await;
+    let switch_a_id = switch_a["id"].as_str().unwrap().to_owned();
+    let switch_b = create_test_resource(&app, &owner.token, "switch", "switch-b").await;
+    let switch_b_id = switch_b["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/racks",
+        Some(&owner.token),
+        Some(json!({ "resource_id": server_id, "total_units": 42 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/racks",
+        Some(&owner.token),
+        Some(json!({ "resource_id": rack_resource_id, "total_units": 0 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/racks",
+        Some(&owner.token),
+        Some(json!({ "resource_id": rack_resource_id, "total_units": 20, "location": "Lab A" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let rack_a = json_body(response).await;
+    let rack_a_id = rack_a["id"].as_str().unwrap().to_owned();
+    assert_eq!(rack_a["total_units"], 20);
+    assert_eq!(rack_a["mounts"].as_array().unwrap().len(), 0);
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/racks/{rack_a_id}/mounts"),
+        Some(&owner.token),
+        Some(json!({ "resource_id": server_id, "start_u": 10, "height_u": 2, "side": "front" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let _server_mount = json_body(response).await;
+
+    // The 2U footprint overlaps U10-U11 on the front; the rear can use it.
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/racks/{rack_a_id}/mounts"),
+        Some(&owner.token),
+        Some(json!({ "resource_id": switch_a_id, "start_u": 11, "height_u": 2, "side": "front" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/racks/{rack_a_id}/mounts"),
+        Some(&owner.token),
+        Some(
+            json!({ "resource_id": patch_panel_id, "start_u": 11, "height_u": 2, "side": "rear" }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let panel_mount = json_body(response).await;
+    let panel_mount_id = panel_mount["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/racks/{rack_a_id}/mounts"),
+        Some(&owner.token),
+        Some(json!({ "resource_id": switch_b_id, "start_u": 12, "height_u": 1, "side": "both" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/racks/{rack_a_id}/mounts"),
+        Some(&owner.token),
+        Some(json!({ "resource_id": switch_a_id, "start_u": 15, "height_u": 2, "side": "both" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/racks/{rack_a_id}"),
+        Some(&owner.token),
+        Some(json!({ "total_units": 14 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/racks/{rack_a_id}"),
+        Some(&owner.token),
+        Some(json!({ "total_units": 24 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["total_units"], 24);
+
+    // The same U range is available in a different Rack.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/racks",
+        Some(&owner.token),
+        Some(json!({ "resource_id": rack_resource_b_id, "total_units": 24 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let rack_b = json_body(response).await;
+    let rack_b_id = rack_b["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/racks/{rack_b_id}/mounts"),
+        Some(&owner.token),
+        Some(json!({ "resource_id": server_b_id, "start_u": 10, "height_u": 2, "side": "front" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/racks/{rack_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["mounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/racks/{rack_a_id}/mounts/{panel_mount_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/racks/{rack_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/racks/{rack_a_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/resources/{rack_resource_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "deleting Rack configuration must keep its shared Resource"
+    );
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/racks/{rack_b_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // Port nodes, cable edges, and an internal patch-panel pass-through form
+    // a traceable multi-hop physical path.
+    async fn create_port(app: &Router, token: &str, resource_id: &str, number: &str) -> String {
+        let response = request(
+            app,
+            Method::POST,
+            "/api/v1/ports",
+            Some(token),
+            Some(json!({
+                "resource_id": resource_id,
+                "port_number": number,
+                "position": "front",
+                "description": format!("Port {number}")
+            })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "create Port {number}"
+        );
+        json_body(response).await["id"].as_str().unwrap().to_owned()
+    }
+
+    let server_nic = create_port(&app, &owner.token, &server_id, "NIC1").await;
+    let switch_uplink = create_port(&app, &owner.token, &switch_a_id, "Gi1/0/1").await;
+    let switch_downlink = create_port(&app, &owner.token, &switch_a_id, "Gi1/0/2").await;
+    let panel_front = create_port(&app, &owner.token, &patch_panel_id, "1-F").await;
+    let panel_rear = create_port(&app, &owner.token, &patch_panel_id, "1-R").await;
+    let switch_b_port = create_port(&app, &owner.token, &switch_b_id, "Gi0/1").await;
+
+    let mut cable_ids = Vec::new();
+    for label in ["server-to-switch", "switch-to-panel", "panel-to-switch"] {
+        let response = request(
+            &app,
+            Method::POST,
+            "/api/v1/cables",
+            Some(&owner.token),
+            Some(json!({ "label": label, "cable_type": "cat6", "length_mm": 2000 })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        cable_ids.push(json_body(response).await["id"].as_str().unwrap().to_owned());
+    }
+
+    let physical_connections = [
+        (&server_nic, &switch_uplink, &cable_ids[0]),
+        (&switch_downlink, &panel_front, &cable_ids[1]),
+        (&panel_rear, &switch_b_port, &cable_ids[2]),
+    ];
+    for (source, target, cable) in physical_connections {
+        let response = request(
+            &app,
+            Method::POST,
+            "/api/v1/connections",
+            Some(&owner.token),
+            Some(json!({
+                "source_port_id": source,
+                "target_port_id": target,
+                "cable_id": cable,
+                "state": "connected"
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/port-links",
+        Some(&owner.token),
+        Some(json!({
+            "source_port_id": panel_front,
+            "target_port_id": panel_rear,
+            "kind": "patch_panel_through"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let panel_link = json_body(response).await;
+    let panel_link_id = panel_link["id"].as_str().unwrap().to_owned();
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/port-links",
+        Some(&owner.token),
+        Some(json!({
+            "source_port_id": panel_rear,
+            "target_port_id": panel_front,
+            "kind": "patch_panel_through"
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "reverse duplicate PortLink is rejected"
+    );
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/port-links",
+        Some(&owner.token),
+        Some(json!({
+            "source_port_id": server_nic,
+            "target_port_id": switch_uplink,
+            "kind": "patch_panel_through"
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "internal PortLinks must stay within one Resource"
+    );
+
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/port-links",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["items"].as_array().unwrap().len(),
+        1
+    );
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/connections",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let connection_items = json_body(response).await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(connection_items.len(), 3);
+    assert!(connection_items[0]["cable_id"].is_string());
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/ports?resource_id={patch_panel_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let panel_ports = json_body(response).await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(panel_ports.len(), 2);
+    assert!(panel_ports.iter().any(|port| port["port_number"] == "1-F"));
+    assert!(panel_ports.iter().any(|port| port["port_number"] == "1-R"));
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/port-links/{panel_link_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // MapGroup references for all three supported kinds are cleaned on API
+    // deletion and direct SQL deletion. Invalid direct inserts are rejected.
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/maps",
+        Some(&owner.token),
+        Some(json!({ "name": "P1 integrity map" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let map_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/maps/{map_id}/views"),
+        Some(&owner.token),
+        Some(json!({ "name": "P1 view", "kind": "overview" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let view_id = json_body(response).await["id"].as_str().unwrap().to_owned();
+
+    let resource_api =
+        create_test_resource(&app, &owner.token, "server", "group-resource-api").await;
+    let resource_api_id = resource_api["id"].as_str().unwrap().to_owned();
+    let resource_api_group = create_test_group_member(
+        &app,
+        &owner.token,
+        &view_id,
+        "resource",
+        &resource_api_id,
+        "Resource API delete",
+    )
+    .await;
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/resources/{resource_api_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_map_group_has_no_members(&app, &owner.token, &resource_api_group).await;
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({ "resource_id": switch_a_id, "vlan_id": 230, "name": "group-vlan-api" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let vlan_api = json_body(response).await;
+    let vlan_api_id = vlan_api["id"].as_str().unwrap().to_owned();
+    let vlan_api_group = create_test_group_member(
+        &app,
+        &owner.token,
+        &view_id,
+        "vlan",
+        &vlan_api_id,
+        "VLAN API delete",
+    )
+    .await;
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/vlans/{vlan_api_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_map_group_has_no_members(&app, &owner.token, &vlan_api_group).await;
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/l2-domains",
+        Some(&owner.token),
+        Some(json!({ "name": "group-l2-api", "kind": "broadcast" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let l2_api = json_body(response).await;
+    let l2_api_id = l2_api["id"].as_str().unwrap().to_owned();
+    let l2_api_group = create_test_group_member(
+        &app,
+        &owner.token,
+        &view_id,
+        "l2_domain",
+        &l2_api_id,
+        "L2Domain API delete",
+    )
+    .await;
+    let response = request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/l2-domains/{l2_api_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_map_group_has_no_members(&app, &owner.token, &l2_api_group).await;
+
+    let sql_resource =
+        create_test_resource(&app, &owner.token, "server", "group-resource-sql").await;
+    let sql_resource_id = Uuid::parse_str(sql_resource["id"].as_str().unwrap()).unwrap();
+    let sql_resource_group = create_test_group_member(
+        &app,
+        &owner.token,
+        &view_id,
+        "resource",
+        &sql_resource_id.to_string(),
+        "Resource SQL delete",
+    )
+    .await;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM resources WHERE tenant_id = $1 AND id = $2",
+        vec![owner.tenant_id.into(), sql_resource_id.into()],
+    ))
+    .await
+    .expect("direct SQL Resource deletion should clean MapGroup members");
+    assert_map_group_has_no_members(&app, &owner.token, &sql_resource_group).await;
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/vlans",
+        Some(&owner.token),
+        Some(json!({ "resource_id": switch_a_id, "vlan_id": 231, "name": "group-vlan-sql" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let sql_vlan = json_body(response).await;
+    let sql_vlan_id = Uuid::parse_str(sql_vlan["id"].as_str().unwrap()).unwrap();
+    let sql_vlan_group = create_test_group_member(
+        &app,
+        &owner.token,
+        &view_id,
+        "vlan",
+        &sql_vlan_id.to_string(),
+        "VLAN SQL delete",
+    )
+    .await;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM vlans WHERE tenant_id = $1 AND id = $2",
+        vec![owner.tenant_id.into(), sql_vlan_id.into()],
+    ))
+    .await
+    .expect("direct SQL VLAN deletion should clean MapGroup members");
+    assert_map_group_has_no_members(&app, &owner.token, &sql_vlan_group).await;
+
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/l2-domains",
+        Some(&owner.token),
+        Some(json!({ "name": "group-l2-sql", "kind": "broadcast" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let sql_l2 = json_body(response).await;
+    let sql_l2_id = Uuid::parse_str(sql_l2["id"].as_str().unwrap()).unwrap();
+    let sql_l2_group = create_test_group_member(
+        &app,
+        &owner.token,
+        &view_id,
+        "l2_domain",
+        &sql_l2_id.to_string(),
+        "L2Domain SQL delete",
+    )
+    .await;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM l2_domains WHERE tenant_id = $1 AND id = $2",
+        vec![owner.tenant_id.into(), sql_l2_id.into()],
+    ))
+    .await
+    .expect("direct SQL L2Domain deletion should clean MapGroup members");
+    assert_map_group_has_no_members(&app, &owner.token, &sql_l2_group).await;
+
+    // The trigger rejects an invalid polymorphic target even when the API is bypassed.
+    let missing_target = Uuid::new_v4();
+    let response = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO map_group_members (tenant_id, group_id, member_kind, member_id) VALUES ($1, $2, 'resource', $3)",
+            vec![owner.tenant_id.into(), Uuid::parse_str(&resource_api_group).unwrap().into(), missing_target.into()],
+        ))
+        .await;
+    assert!(
+        response.is_err(),
+        "direct SQL cannot insert a missing MapGroup target"
+    );
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/map-groups/{resource_api_group}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        json_body(response).await["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // The existing Resource-level physical map remains available after the
+    // Port-level records are populated.
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/maps/{map_id}/views"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    db.close()
+        .await
+        .expect("close Phase 2 P1 integration database");
+}

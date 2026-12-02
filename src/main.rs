@@ -21,6 +21,7 @@ mod network;
 mod operations;
 #[cfg(test)]
 mod operations_integration_tests;
+mod racks;
 mod relations;
 mod resources;
 mod serde_helpers;

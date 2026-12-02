@@ -11,6 +11,7 @@ pub mod m20261202_000010_create_operations;
 pub mod m20261202_000011_create_map_groups;
 pub mod m20261202_000012_phase2_review_fixes;
 pub mod m20261202_000013_phase2_hardening;
+pub mod m20261203_000014_phase2_p1;
 
 use sea_orm_migration::prelude::*;
 
@@ -33,6 +34,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000011_create_map_groups::Migration),
             Box::new(m20261202_000012_phase2_review_fixes::Migration),
             Box::new(m20261202_000013_phase2_hardening::Migration),
+            Box::new(m20261203_000014_phase2_p1::Migration),
         ]
     }
 }
