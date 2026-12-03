@@ -246,7 +246,7 @@ The current built-in IPAM module is the only implemented Provider. The interchan
 - **Native / Authoritative:** one Provider is authoritative for an address space. Built-in IPAM is the initial implementation; an external Provider may also be authoritative.
 - **Synchronized:** Marron and an external IPAM exchange changes bidirectionally according to a reconciliation policy.
 
-Exact authority and ownership rules for every data type / address space require a dedicated contract.
+Exact authority, ownership, conflict, scope mapping, and reconciliation rules are specified separately in [IPAM Provider and External Synchronization Design](./design/ipam-provider.md); that document is the detailed IPAM contract, while this document defines the Plugin / Extension boundary.
 
 ### 12.3 Accepted synchronization behavior
 
