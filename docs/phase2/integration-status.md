@@ -131,3 +131,29 @@ This is future architecture, not a Phase 2 implementation claim. The current bra
 ## Plugin System status
 
 The general Plugin System is **not implemented** on this branch. The process-local Device `AdapterRegistry` and `DeviceAdapter` trait are implemented and can inform a future Discovery Adapter Extension Point, but they do not provide Plugin installation, lifecycle, OCI execution, Tenant activation, or Plugin-specific Permission isolation. Built-in IPAM is implemented; a replaceable IPAM Provider interface and external bidirectional synchronization are not. See [Plugin System Design](../plugin-system.md) and [IPAM Provider Design](../design/ipam-provider.md) for accepted decisions, implementation status, proposals, and open questions.
+
+## Phase 3.1 Job / Worker / Event Foundation
+
+**Branch:** `codex/phase3-job-worker-foundation`
+
+**Status:** Initial implementation under review; this section does not change the Phase 2 completion claim above.
+
+The follow-on Phase 3.1 branch adds PostgreSQL-backed tenant-scoped `jobs`, `job_attempts`, and `event_outbox` (migration 0016), a typed in-process Job handler registry, `SKIP LOCKED` claim primitives, per-Job owner UUID + monotonic generation fencing, capped retry/backoff, cooperative cancellation, and fenced outbox acknowledgement/retry. Job enqueue can append its `job.queued` event in the same transaction; completed Attempts and event payload identity are protected by database triggers.
+
+The existing Phase 2 Discovery Authorization lease remains deliberately unchanged: its UUID owner check and transaction boundary covering Observation / Snapshot / Drift / scheduler writes are preserved. Operations Resource locks and target pinning also remain unchanged. The common cross-subsystem lease migration is a later step and must retain the current stale-owner race guarantees.
+
+This is an execution substrate, not public Job API or general automation support. Production domain handlers are not yet registered at Core startup. WorkPlan / Task / Maintenance / Protection, Reconciliation Engine, IPAM Provider, general Plugin Runtime, Core HA, Jam P2P, and external broker integration are not implemented by this branch. Cancellation is cooperative and cannot undo an external action already accepted by a device; external side effects are not exactly-once.
+
+See [Phase 3.1 Job / Worker / Event Foundation](../design/phase3-execution-foundation.md) for Accepted / Proposed / Open decisions and implementation contracts. The Phase 3.1 verification results are recorded below; earlier Phase 2 results above are not evidence for Phase 3.1.
+
+### Phase 3.1 verification — 2026-12-04
+
+| Command / test | Result |
+| --- | --- |
+| `cargo fmt --all` | Passed. |
+| `cargo check --all-targets --locked` | Passed. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed with no warnings. |
+| `cargo test --locked` | 58 passed, 0 failed, 11 ignored (PostgreSQL integration tests and the privileged Linux network-namespace test are ignored by default). |
+| `bash scripts/test-integration.sh` | All 10 PostgreSQL 18 integration suites passed against one fresh disposable container, including Job enqueue/outbox atomicity, idempotency, retry / Attempt history, stale Worker fencing after lease takeover, cooperative cancellation, stale outbox acknowledgement fencing, and migration 0016 Up / Down / re-Up. Existing Phase 1 / Phase 2 API, Discovery lease race, and migrations 0013–0015 rollback suites also passed. |
+
+The PostgreSQL integration script used only its disposable local PostgreSQL 18 container and did not use the project's Compose volume or an existing Marron database. These tests validate database-level Job lease takeover and stale completion rejection; they do not constitute a sustained multi-Core deployment test or a live-device execution test. No production domain Job handlers or public Job HTTP routes are enabled by this foundation.
