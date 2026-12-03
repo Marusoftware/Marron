@@ -2,7 +2,7 @@
 
 **Document status:** Accepted (provider-selection and synchronization policies); Provider API, persistence mapping, and reconciliation mechanics remain Proposed or Draft as identified below.  
 **Last reviewed:** 2026-12-03  
-**Target implementation baseline:** \`codex/phase2-integration\`, currently under review in [PR #2](https://github.com/Marusoftware/Marron/pull/2).  
+**Target implementation baseline:** `codex/phase2-integration`, currently under review in [PR #2](https://github.com/Marusoftware/Marron/pull/2).  
 **Scope:** Internal engineering design. This document does not claim that Provider abstraction, external IPAM integration, or external synchronization has been implemented.
 
 ## 1. Status vocabulary
@@ -35,7 +35,7 @@ The selected Provider, sync, matching, outage, and address-space policies were e
 
 ## 3. Existing implementation baseline
 
-**Status: Implemented on \`codex/phase2-integration\` / PR #2; not merged into \`main\`.**
+**Status: Implemented on `codex/phase2-integration` / PR #2; not merged into `main`.**
 
 The inspected branch already includes built-in IPAM and the shared Network Model. It does **not** include the Provider abstraction described later in this document.
 
@@ -48,11 +48,24 @@ The current implementation includes:
 - Prefix usage and IPAM search.
 - VRRP, Anycast, and Multicast groups and their members.
 - Tenant-scoped records and constraints, with Prefix/Assignment scope linked to L2Domain and logical VRF Domain.
-- Authenticated HTTP routes under \`/api/v1/ipam\`.
+- Authenticated HTTP routes under `/api/v1/ipam`.
 
-The principal implementation is \`src/ipam.rs\`. It currently accepts SeaORM \`ConnectionTrait\` values and performs persistence through parameterized raw SQL. This is a database-access abstraction, not an IPAM Provider contract: callers still select the built-in SQL implementation directly.
+The principal implementation is `src/ipam.rs`. It currently accepts SeaORM `ConnectionTrait` values and performs persistence through parameterized raw SQL. This is a database-access abstraction, not an IPAM Provider contract: callers still select the built-in SQL implementation directly.
 
-\`src/ipam_httpapi.rs\` stores a \`DatabaseConnection\` in its router state and invokes the IPAM functions directly. There is no Provider registry, Tenant-to-Provider binding, external Provider configuration, capability negotiation, or external object identity mapping.
+`src/ipam_httpapi.rs` stores a `DatabaseConnection` in its router state and invokes the IPAM functions directly. There is no Provider registry, Tenant-to-Provider binding, external Provider configuration, capability negotiation, or external object identity mapping.
+
+### 3.1.1 Existing uniqueness and scope constraints
+
+**Status: Implemented in migrations 0008 and 0012.**
+
+The current schema is already Tenant-scoped, but it does not treat every repeated address as a duplicate:
+
+- A Prefix's exact identity is unique by `(tenant_id, prefix, l2_domain_id, vrf_id)`; NULL scope values are treated as concrete values, not wildcards.
+- An Address host value is unique by `(tenant_id, address)`. Within one Tenant, the same host address is represented by one Address row.
+- Unicast Assignment uniqueness is enforced by `(tenant_id, l2_domain_id, vrf_id, ip_address_id)`, with NULL VRF treated as one concrete default/global scope. Thus the same Address row may be assigned in distinct L2Domain or logical VRF Domain scopes, but not twice in the same scope.
+- Migration 0012 changes IPAM's VRF foreign keys to the logical `vrf_domains` identity. The Interface's device-local VRF Instance must resolve to the same logical Domain as the Assignment.
+
+The accepted cross-Tenant reuse policy is compatible with this model: each Tenant may have its own Address and Prefix rows for the same values because uniqueness includes `tenant_id`. This design does not relax the existing intra-Tenant constraints or authorize overlapping assignments within one L2Domain/VRF scope.
 
 ### 3.2 Existing Network Model and consumers
 
@@ -60,18 +73,18 @@ The Network Model is the authoritative source for Resource, Interface, L2Domain,
 
 The existing network contract defines:
 
-- \`resources\` as the shared Resource identity registry.
+- `resources` as the shared Resource identity registry.
 - Stable Interface UUIDs independent of physical Port replacement.
 - L2Domain as an L2 reachability concept.
-- A logical \`vrf_domains\` record that may be shared by device-local VRF Instances.
+- A logical `vrf_domains` record that may be shared by device-local VRF Instances.
 - IPAM Prefix, Assignment, and special-group VRF references to the logical VRF Domain.
 - Tenant-scoped foreign keys and authorization boundaries.
 
-The existing Discovery path also consumes IPAM state. \`src/device_discovery.rs\` validates Ansible management addresses by querying IPAM assignments, Interfaces, Resources, and network scope directly. \`src/operations/adapter_bridge.rs\` relies on those Discovery authorization checks before Adapter execution. Provider extraction must preserve these safety checks and their tenant/resource/network-scope semantics; it must not bypass them by trusting an external IPAM response.
+The existing Discovery path also consumes IPAM state. `src/device_discovery.rs` validates Ansible management addresses by querying IPAM assignments, Interfaces, Resources, and network scope directly. `src/operations/adapter_bridge.rs` relies on those Discovery authorization checks before Adapter execution. Provider extraction must preserve these safety checks and their tenant/resource/network-scope semantics; it must not bypass them by trusting an external IPAM response.
 
 ### 3.3 Current Tenant limitations
 
-The current application seeds a \`default\` Tenant. General Tenant provisioning and a complete public multi-organization lifecycle are not implemented in this branch.
+The current application seeds a `default` Tenant. General Tenant provisioning and a complete public multi-organization lifecycle are not implemented in this branch.
 
 This design uses Tenant as the security, data-ownership, and IP address-space isolation boundary. A Tenant may represent an independent customer/organization in a hosted deployment. A separate Organization entity, Organization-to-Tenant cardinality, delegated billing, and cross-organization administration are **not decided** here and must not be introduced as an assumed requirement.
 
@@ -89,7 +102,7 @@ Each Tenant has one active IPAM Provider binding. The binding selects the author
 
 A Tenant is an independent security and data boundary. All Provider operations, caches, external object mappings, sync jobs, and conflicts must be scoped by Tenant. A caller must never select or override a Provider binding by supplying an arbitrary Provider ID in an ordinary IPAM request.
 
-The current seeded \`default\` Tenant remains the only implemented Tenant provisioning path. This decision does not imply that hosted multi-Tenant provisioning already exists.
+The current seeded `default` Tenant remains the only implemented Tenant provisioning path. This decision does not imply that hosted multi-Tenant provisioning already exists.
 
 ### 4.2 Provider Instance sharing
 
@@ -101,9 +114,9 @@ Example:
 
 | Tenant | Provider Instance | External scope |
 | --- | --- | --- |
-| Tenant A | \`netbox-shared\` | Organization A's designated VRF/tenant/prefix scope |
-| Tenant B | \`netbox-shared\` | Organization B's designated VRF/tenant/prefix scope |
-| Tenant C | \`builtin-default\` | Built-in IPAM |
+| Tenant A | `netbox-shared` | Organization A's designated VRF/tenant/prefix scope |
+| Tenant B | `netbox-shared` | Organization B's designated VRF/tenant/prefix scope |
+| Tenant C | `builtin-default` | Built-in IPAM |
 
 Sharing a connection does not mean sharing data. The adapter must enforce the configured external scope on every read and write. If the external system cannot prove that the configured scope prevents cross-Tenant access, sharing that Provider Instance must be rejected or use separate credentials/instances.
 
@@ -113,7 +126,7 @@ The exact external scope-mapping model is **Proposed**, not yet an accepted sche
 
 **Status: Accepted.**
 
-Marron permits the same CIDR or IP address to exist in different Tenants. For example, Tenant A and Tenant B may each independently use \`192.168.1.0/24\`.
+Marron permits the same CIDR or IP address to exist in different Tenants. For example, Tenant A and Tenant B may each independently use `192.168.1.0/24`.
 
 This does not remove the current intra-Tenant IPAM uniqueness and network-scope rules. Within a Tenant, duplicate-use decisions continue to follow the applicable L2Domain and logical VRF Domain semantics defined by the Network Model/IPAM contract.
 
@@ -129,7 +142,7 @@ The detailed cross-Tenant connectivity model, including whether selected shared 
 
 Introduce an application/domain-facing IPAM service between HTTP handlers and Provider implementations:
 
-\`\`\`text
+```text
 HTTP API / Discovery / Operations / Map
                  |
               IpamService
@@ -139,7 +152,7 @@ HTTP API / Discovery / Operations / Map
           Provider Registry
              /         \\
    Built-in Provider   External Provider
-\`\`\`
+```
 
 Responsibilities:
 
@@ -157,7 +170,7 @@ The Provider interface returns Marron-owned DTOs and stable Marron semantics. Pr
 
 Both directions are supported:
 
-- **Marron → Provider:** a user or authorized Marron workflow changes IPAM state through \`IpamService\`; the service sends the operation to the bound Provider and records the resulting synchronization state.
+- **Marron → Provider:** a user or authorized Marron workflow changes IPAM state through `IpamService`; the service sends the operation to the bound Provider and records the resulting synchronization state.
 - **Provider → Marron:** external changes are detected through a future webhook and/or polling mechanism, fetched from the Provider, normalized, validated against Marron identity and scope, and then reconciled.
 
 Bidirectional does not mean unconditional last-write-wins. A change is automatically accepted only when the system can establish that it is unambiguous and does not conflict with a concurrent/local change or a Marron invariant.
@@ -227,7 +240,7 @@ The interface should cover the domain operations actually required by Marron, su
 
 An illustrative trait shape:
 
-\`\`\`rust
+```rust
 #[async_trait]
 pub trait IpamProvider: Send + Sync {
     async fn capabilities(&self) -> IpamCapabilities;
@@ -256,7 +269,7 @@ pub trait IpamProvider: Send + Sync {
         request: IpamSyncRequest,
     ) -> Result<IpamSyncReport, IpamError>;
 }
-\`\`\`
+```
 
 The method names, request/response types, error variants, transaction boundaries, and complete operation set remain **Proposed** and require review before implementation. In particular, address allocation must be atomic at the authoritative Provider: a separate “find free address” followed by “claim address” is race-prone. Idempotency keys are required for retryable writes so a timeout/retry cannot create duplicate allocations.
 
@@ -280,12 +293,12 @@ Normalize errors into stable categories such as invalid request, not found, conf
 
 Separate Provider connection configuration from Tenant selection:
 
-- \`ipam_provider_instances\`: Provider type, endpoint/configuration, secret reference, status, and timestamps.
-- \`tenant_ipam_bindings\`: Tenant, Provider Instance, active status, and Tenant-specific scope/configuration.
-- \`ipam_provider_objects\`: mapping from Marron object type/UUID to Provider external object ID and external revision.
-- \`ipam_cache\`: Tenant-scoped read model and source revision/freshness.
-- \`ipam_sync_operations\`: durable operation state and idempotency key.
-- \`ipam_sync_conflicts\`: local/remote versions, conflict reason, and resolution state.
+- `ipam_provider_instances`: Provider type, endpoint/configuration, secret reference, status, and timestamps.
+- `tenant_ipam_bindings`: Tenant, Provider Instance, active status, and Tenant-specific scope/configuration.
+- `ipam_provider_objects`: mapping from Marron object type/UUID to Provider external object ID and external revision.
+- `ipam_cache`: Tenant-scoped read model and source revision/freshness.
+- `ipam_sync_operations`: durable operation state and idempotency key.
+- `ipam_sync_conflicts`: local/remote versions, conflict reason, and resolution state.
 
 These are design candidates, not approved table definitions. They must be checked against the existing schema and actual transaction needs before migrations are authored.
 
@@ -320,9 +333,9 @@ A remote write with an indeterminate result must enter a pending/reconciliation-
 | One global Provider for the whole Marron deployment | Not selected. Independent Tenants may have different IPAM ownership and isolation requirements. |
 | Provider binding per Resource or Interface | Not selected. It complicates a coherent IPAM address-space authority and can create inconsistent Prefix/Assignment behavior inside one Tenant. |
 | Require a separate Provider Instance for every Tenant | Not required. Instance reuse is accepted when external scope isolation is demonstrable. |
-| Approval for every external change | Not selected. The accepted \`auto\` policy applies safe, unambiguous changes automatically and reserves review for conflicts. |
+| Approval for every external change | Not selected. The accepted `auto` policy applies safe, unambiguous changes automatically and reserves review for conflicts. |
 | Observe-only external sync | Not selected. The accepted direction is bidirectional synchronization. |
-| Automatically bind Interface candidates without confirmation | Not selected. The accepted \`assist\` policy requires confirmation for initial mapping because names and MAC addresses can be ambiguous. |
+| Automatically bind Interface candidates without confirmation | Not selected. The accepted `assist` policy requires confirmation for initial mapping because names and MAC addresses can be ambiguous. |
 | Automatically fail over to Built-in IPAM when an external Provider is down | Rejected. It would create two authorities and risks divergent allocations. |
 | Accept offline writes and reconcile later | Not accepted. A durable queued-write contract, conflict semantics, and user-visible pending state would need separate design. |
 | Depend on a general Plugin System before introducing Providers | Deferred. Use an internal Rust trait/registry first; preserve a future plugin seam without making Provider operation depend on plugin lifecycle/security. |
@@ -331,7 +344,7 @@ A remote write with an indeterminate result must enter a pending/reconciliation-
 
 All phases below are **Proposed future work**, not a committed release schedule.
 
-1. **Provider boundary extraction:** define Marron DTOs/errors/capabilities; introduce \`IpamService\`; move current PostgreSQL behavior behind the Built-in Provider; keep current HTTP routes and semantics stable.
+1. **Provider boundary extraction:** define Marron DTOs/errors/capabilities; introduce `IpamService`; move current PostgreSQL behavior behind the Built-in Provider; keep current HTTP routes and semantics stable.
 2. **Consumer migration:** route HTTP, Discovery IPAM validation, and any Operations/Map IPAM reads through the service boundary. Preserve tenant/resource/network-scope authorization and existing safety checks.
 3. **Provider configuration:** add Provider Instance and Tenant binding lifecycle, validation, secret references, health reporting, and safe reconfiguration rules.
 4. **External read integration:** implement one external Provider's read/list/search and explicit external-object mapping; add assist-based Interface candidate review.
