@@ -37,6 +37,7 @@ The Phase 2 migrations are registered in `src/migration/mod.rs` and covered by `
 6. `m20261202_000012_phase2_review_fixes` — `migrations/0012_phase2_review_fixes.sql`
 7. `m20261202_000013_phase2_hardening` — `migrations/0013_phase2_hardening.sql`
 8. `m20261203_000014_phase2_p1` — `migrations/0014_phase2_p1.sql`
+9. `m20261203_000015_physical_port_faces` — `migrations/0015_physical_port_faces.sql`
 
 IPAM depends on the Network Model tables and the `network_tenant_write_lock(uuid)` function. Its omission from the IPAM branch's migration registry was corrected during integration. No duplicate tables for the same Phase 2 responsibility were found.
 
@@ -56,7 +57,7 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 
 ## Integration corrections
 
-- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 → 0012 → 0013 → 0014 ordering.
+- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 → 0012 → 0013 → 0014 → 0015 ordering.
 - Combined network, Adapter, credential-vault, and Operations state in `AppState` and preserved both router modules.
 - Removed a duplicate `async-trait` dependency key introduced by merging the Adapter branch.
 - Added `src/operations/adapter_bridge.rs` as the production `OperationsAdapterBridge`. It validates optional Discovery grants, resolves credentials at point of use, redacts results, persists the full Backup set atomically, and stops later Apply / Rollback steps after a failure.
@@ -72,6 +73,14 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 - Operations plans are conservatively marked high risk (critical for a management-link shutdown) and require a separate approver. The bridge passes approval to an Adapter only after the Operations layer has validated the current digest and approval.
 - Discovery uses per-Resource authorization and bounded polling. PostgreSQL Lease / Claim supports multi-Core scheduling, with unique lease-owner UUIDs and transactional row-lock ownership checks fencing both successful and failed results before any observation, snapshot, drift, or scheduler state is persisted. Push subscriptions are not implemented.
 - Map modes are overview, physical wiring, network, rack, Resource, and VLAN / L2Domain. Frontend has responsive breakpoints but no automated browser E2E suite.
+
+## Physical Port View and front / rear topology — 2026-12-03
+
+- The Port View now builds an explicit graph of Port nodes grouped by Resource, with external Cable-backed Connection edges and visually distinct internal PortLink edges. It supports tracing multi-hop paths through patch-panel front / rear pairs in either direction.
+- Migration 0015 adds the dedicated `ports.face` field, preserving `position` for free-form physical placement. Existing `front` / `rear` / `back` values in `position` are migrated to `face`.
+- PortLinks must connect a `front` Port to a `rear` Port on the same Resource. PostgreSQL triggers enforce this on writes and prevent changing a linked Port's Resource or face in a way that invalidates the link. The API performs the same validation; the database remains the integrity boundary.
+- Migration 0015 intentionally fails if existing PortLinks do not satisfy the new same-Resource and front-to-rear rules. Operators must correct such data before upgrading; the migration does not silently rewrite ambiguous topology.
+- The migration has a Down migration. Frontend graph construction and route tracing have focused unit tests; browser-level visual / interaction verification remains unrun as noted below.
 
 ## Runtime and security requirements
 
@@ -102,13 +111,14 @@ The following descriptions supersede earlier integration notes wherever they dif
 | `cargo fmt --all -- --check` | Passed on the current review worktree. |
 | `cargo check --offline --all-targets --locked` | Passed on the current review worktree. |
 | `cargo clippy --offline --all-targets --locked -- -D warnings` | Passed on the current review worktree. |
-| `cargo test --offline --all-targets --locked` | 51 passed, 0 failed, 6 ignored. The ignored tests are five PostgreSQL integration tests and one privileged Linux network-namespace test; the five PostgreSQL tests were run separately below. |
-| `bash scripts/test-integration.sh` | All five PostgreSQL 18 integration tests passed against one disposable container: Phase 1 HTTP API, Phase 2 IPAM HTTP API (including Ansible Resource/IPAM binding), Phase 2 Operations HTTP API (including target-retarget rejection at Apply / Verify / Rollback), Discovery lease-owner race, and migration 0013 Up / Down / re-Up. |
-| Ansible focused unit tests | Passed in the Rust test suite: unique host binding, inventory/address mismatch and ambiguity rejection, and Preview unavailable without running a state probe or Playbook task. |
-| `git diff --check` | Passed. |
+| `cargo test --offline --locked` | 53 passed, 0 failed, 8 ignored (PostgreSQL integration tests and one privileged Linux network-namespace test are ignored by default). |
+| `bash scripts/test-integration.sh` | All eight PostgreSQL 18 integration test suites passed against one disposable container: Phase 1 HTTP API, Phase 2 IPAM HTTP API, Phase 2 Operations HTTP API, Phase 2 P1 Rack / Port / MapGroup HTTP API, Discovery lease-owner race, and migration 0013, 0014, and 0015 Up / Down / re-Up. |
+| Ansible focused unit tests | Passed as part of the Rust suite: unique host binding, inventory/address mismatch and ambiguity rejection, and Preview unavailable without running a state probe or Playbook task. |
+| `pnpm build` (from `frontend/`) | Passed; Vite produced the production bundle. |
+| `git diff --check` | Passed before commit. |
 | Linux Native network-namespace E2E | Not run. The required `unshare --net` invocation returned `Operation not permitted`; no namespace or live device configuration was changed. |
-| Browser E2E | Not run. No browser E2E script or configured Playwright / Cypress suite is present. `frontend/node_modules` is absent in this worktree, so the frontend production build was not rerun during this verification. The earlier recorded frontend build result remains historical and was not revalidated here. |
-| CI | No checks are configured / reported for the current PR HEAD. Local results do not imply CI success. |
+| Browser E2E | Not run. No browser E2E script or configured Playwright / Cypress suite is available in this runtime. The frontend production build passed, but interactive rendering was not inspected in a browser. |
+| CI | Checks for the current PR HEAD have not been independently verified. Local results do not imply CI success. |
 
 The PostgreSQL tests used only a disposable local PostgreSQL 18 container. Adapter unit tests use fake commands and temporary directories. Operations integration uses a fake Adapter bridge and does not change a live device. No production database or live network device was modified. The stale-owner lease race is covered at the database layer, but a sustained multi-Core deployment and live-device Apply / Rollback remain unverified. Linux Namespace E2E and Browser E2E remain unverified for the reasons above.
 
