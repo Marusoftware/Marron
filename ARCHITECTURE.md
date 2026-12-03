@@ -84,6 +84,10 @@ Basic maps are persisted views over shared Resources and Relations, with per-vie
 
 Backup and restore use PostgreSQL logical dumps including schema and migration history. A restore must target a new, empty database and be verified by comparing application-visible data and performing a post-restore write. The recovery-check script has been executed successfully against an isolated PostgreSQL 18 container; repeat the check against the actual deployment database and storage before treating production recovery as validated. HA and multi-instance migration coordination are not part of Phase 1.
 
+## WorkPlan / Maintenance design
+
+WorkPlan and Maintenance have an accepted future domain direction, but are **not implemented** in this branch. The accepted policies and implementation boundaries are recorded in [the internal WorkPlan / Maintenance design](docs/design/workplan-maintenance.md). In particular, the existing Operations Resource Protection is implemented, but its current one-active-protection-per-Resource model is narrower than the future source-owned Protection requests needed for overlapping WorkPlans. Do not treat the design document as a claim of implementation.
+
 ## Unresolved design questions
 
 - Exact Resource kind registry, lifecycle transitions, and tenant bootstrap model.
