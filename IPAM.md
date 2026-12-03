@@ -91,3 +91,7 @@ AdapterRegistry is not a general Plugin System. Plugin installation / lifecycle 
 ## Frontend integration
 
 The IPAM view is a Svelte view integrated into the Phase 2 application navigation and uses the shared API and Network Model APIs.
+
+## Provider extensibility direction
+
+The accepted direction is Tenant-scoped, replaceable IPAM Provider selection with bidirectional synchronization for synchronized external IPAM. Provider outage behavior is read-only; Marron must not silently fall back to Built-in IPAM. Unambiguous external changes may be applied automatically, while ambiguous Interface mapping requires assisted selection. These are accepted design decisions, not implemented Provider functionality. The Provider interface, Tenant binding, reconciliation engine, and external synchronization remain future work. See [Plugin System Design](docs/plugin-system.md#12-ipam-provider-architecture).
