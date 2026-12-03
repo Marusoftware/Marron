@@ -9,6 +9,10 @@ This document records the integrated implementation and the verification complet
 
 [The internal WorkPlan / Maintenance design](../design/workplan-maintenance.md) records an accepted future direction; it is not implemented by this Phase 2 integration. The Operations module currently implements Resource Protection and Plan / Preview / Approval / Apply / Verify / Rollback. WorkPlan, Maintenance scheduling and assignee confirmation, Task tracking, source-owned Protection requests, and chat/calendar integration remain future work. The current Protection schema permits only one active protection per Resource, which must be reconciled before overlapping WorkPlans can independently own protection.
 
+## Related future design: IPAM Provider / external synchronization
+
+[The internal IPAM Provider and External Synchronization Design](../design/ipam-provider.md) records the accepted Tenant-level Provider selection, bidirectional synchronization, safe automatic external-change handling, assisted Interface matching, Provider-outage read-only behavior, and cross-Tenant address-space isolation. Provider abstraction, external integrations, synchronization workers, caches, and conflict handling are **not implemented** by this Phase 2 branch.
+
 
 ## Merged workstreams
 

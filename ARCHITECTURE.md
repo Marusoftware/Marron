@@ -88,11 +88,16 @@ Backup and restore use PostgreSQL logical dumps including schema and migration h
 
 WorkPlan and Maintenance have an accepted future domain direction, but are **not implemented** in this branch. The accepted policies and implementation boundaries are recorded in [the internal WorkPlan / Maintenance design](docs/design/workplan-maintenance.md). In particular, the existing Operations Resource Protection is implemented, but its current one-active-protection-per-Resource model is narrower than the future source-owned Protection requests needed for overlapping WorkPlans. Do not treat the design document as a claim of implementation.
 
+## IPAM Provider and external synchronization design
+
+The [internal IPAM Provider and External Synchronization Design](docs/design/ipam-provider.md) records the accepted future direction for Tenant-level Provider selection, shared Provider Instances with Tenant-scoped external data boundaries, bidirectional synchronization, safe automatic reconciliation, assisted Interface matching, read-only behavior during Provider outages, and duplicate address space across independent Tenants. The Provider trait, registry, external adapters, synchronization engine, cache, conflict records, and related migrations are **not implemented** in this branch. The document distinguishes Accepted policies from Proposed contracts and Draft questions.
+
 ## Unresolved design questions
 
 - Exact Resource kind registry, lifecycle transitions, and tenant bootstrap model.
 - Additional Relation cardinality and endpoint rules beyond the initial network edge constraints.
-- IPAM address-space model, prefix overlap policy, and allocation transaction strategy.
+- Intra-Tenant prefix-overlap rules and atomic allocation transaction strategy; cross-Tenant address-space reuse is accepted in `docs/design/ipam-provider.md`.
+- Exact IPAM Provider contract, external scope mapping, synchronization/conflict semantics, and Tenant provisioning lifecycle (see `docs/design/ipam-provider.md`).
 - Tenant creation/provisioning lifecycle; the current bootstrap and API operate on the seeded `default` tenant.
 - Durable/distributed login rate limiting; the current Core throttle is process-local and should be combined with ingress protection.
 - Tenant isolation guarantees and backup encryption/key custody.
