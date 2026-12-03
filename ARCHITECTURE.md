@@ -84,11 +84,20 @@ Basic maps are persisted views over shared Resources and Relations, with per-vie
 
 Backup and restore use PostgreSQL logical dumps including schema and migration history. A restore must target a new, empty database and be verified by comparing application-visible data and performing a post-restore write. The recovery-check script has been executed successfully against an isolated PostgreSQL 18 container; repeat the check against the actual deployment database and storage before treating production recovery as validated. HA and multi-instance migration coordination are not part of Phase 1.
 
+## WorkPlan / Maintenance design
+
+WorkPlan and Maintenance have an accepted future domain direction, but are **not implemented** in this branch. The accepted policies and implementation boundaries are recorded in [the internal WorkPlan / Maintenance design](docs/design/workplan-maintenance.md). In particular, the existing Operations Resource Protection is implemented, but its current one-active-protection-per-Resource model is narrower than the future source-owned Protection requests needed for overlapping WorkPlans. Do not treat the design document as a claim of implementation.
+
+## IPAM Provider and external synchronization design
+
+The [internal IPAM Provider and External Synchronization Design](docs/design/ipam-provider.md) records the accepted future direction for Tenant-level Provider selection, shared Provider Instances with Tenant-scoped external data boundaries, bidirectional synchronization, safe automatic reconciliation, assisted Interface matching, read-only behavior during Provider outages, and duplicate address space across independent Tenants. The Provider trait, registry, external adapters, synchronization engine, cache, conflict records, and related migrations are **not implemented** in this branch. The document distinguishes Accepted policies from Proposed contracts and Draft questions.
+
 ## Unresolved design questions
 
 - Exact Resource kind registry, lifecycle transitions, and tenant bootstrap model.
 - Additional Relation cardinality and endpoint rules beyond the initial network edge constraints.
-- IPAM address-space model, prefix overlap policy, and allocation transaction strategy.
+- Intra-Tenant prefix-overlap rules and atomic allocation transaction strategy; cross-Tenant address-space reuse is accepted in `docs/design/ipam-provider.md`.
+- Exact IPAM Provider contract, external scope mapping, synchronization/conflict semantics, and Tenant provisioning lifecycle (see `docs/design/ipam-provider.md`).
 - Tenant creation/provisioning lifecycle; the current bootstrap and API operate on the seeded `default` tenant.
 - Durable/distributed login rate limiting; the current Core throttle is process-local and should be combined with ingress protection.
 - Tenant isolation guarantees and backup encryption/key custody.
@@ -109,3 +118,13 @@ The implementation repository's previous README described Marron as an IDE with 
 ## Luna second opinion
 
 Luna supported a typed shared Resource identity with dedicated detail tables, typed Relations, built-in IPAM, optional Jam, Compose, and keeping discovery separate from management. Additional useful cautions were to capture provenance for discovered values, explicitly model cable endpoints, recheck Plan preconditions at execution, and distinguish desired, observed, and applied state. These are design inputs, not claims that those features exist in this milestone. Rust was selected after the initial Go foundation based on the user's preference.
+
+## Future architecture: Core HA and Jam P2P
+
+The accepted-but-not-yet-implemented direction for multi-Core operation, PostgreSQL-backed distributed coordination, database HA, and hybrid Jam deployment/P2P is documented in [Core High Availability, Database Coordination, and Marron Jam P2P](docs/design/core-ha-and-jam-p2p.md).
+
+That document explicitly separates accepted design decisions from proposals, open questions, and the current Phase 2 implementation. In particular, current Discovery lease ownership and Operations resource locks are not yet a shared fencing system; current Jam remains optional and observer-only. Do not interpret the future architecture as implemented functionality.
+
+## Plugin System design
+
+Plugin architecture decisions and implementation boundaries are recorded in [docs/plugin-system.md](docs/plugin-system.md). That document distinguishes accepted direction from proposed runtime details and records branch-scoped implementation status. The current Device Adapter Registry is not itself a general Plugin Manager.

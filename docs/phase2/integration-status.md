@@ -5,6 +5,15 @@
 
 This document records the integrated implementation and the verification completed on this branch. It is not a claim that every capability in the broader Phase 2 design is production-ready.
 
+## Related future design: WorkPlan / Maintenance
+
+[The internal WorkPlan / Maintenance design](../design/workplan-maintenance.md) records an accepted future direction; it is not implemented by this Phase 2 integration. The Operations module currently implements Resource Protection and Plan / Preview / Approval / Apply / Verify / Rollback. WorkPlan, Maintenance scheduling and assignee confirmation, Task tracking, source-owned Protection requests, and chat/calendar integration remain future work. The current Protection schema permits only one active protection per Resource, which must be reconciled before overlapping WorkPlans can independently own protection.
+
+## Related future design: IPAM Provider / external synchronization
+
+[The internal IPAM Provider and External Synchronization Design](../design/ipam-provider.md) records the accepted Tenant-level Provider selection, bidirectional synchronization, safe automatic external-change handling, assisted Interface matching, Provider-outage read-only behavior, and cross-Tenant address-space isolation. Provider abstraction, external integrations, synchronization workers, caches, and conflict handling are **not implemented** by this Phase 2 branch.
+
+
 ## Merged workstreams
 
 | Branch | Integrated changes |
@@ -27,6 +36,7 @@ The Phase 2 migrations are registered in `src/migration/mod.rs` and covered by `
 5. `m20261202_000011_create_map_groups` — `migrations/0011_map_groups.sql`
 6. `m20261202_000012_phase2_review_fixes` — `migrations/0012_phase2_review_fixes.sql`
 7. `m20261202_000013_phase2_hardening` — `migrations/0013_phase2_hardening.sql`
+8. `m20261203_000014_phase2_p1` — `migrations/0014_phase2_p1.sql`
 
 IPAM depends on the Network Model tables and the `network_tenant_write_lock(uuid)` function. Its omission from the IPAM branch's migration registry was corrected during integration. No duplicate tables for the same Phase 2 responsibility were found.
 
@@ -46,7 +56,7 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 
 ## Integration corrections
 
-- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 → 0012 → 0013 ordering.
+- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 → 0012 → 0013 → 0014 ordering.
 - Combined network, Adapter, credential-vault, and Operations state in `AppState` and preserved both router modules.
 - Removed a duplicate `async-trait` dependency key introduced by merging the Adapter branch.
 - Added `src/operations/adapter_bridge.rs` as the production `OperationsAdapterBridge`. It validates optional Discovery grants, resolves credentials at point of use, redacts results, persists the full Backup set atomically, and stops later Apply / Rollback steps after a failure.
@@ -101,3 +111,13 @@ The following descriptions supersede earlier integration notes wherever they dif
 | CI | No checks are configured / reported for the current PR HEAD. Local results do not imply CI success. |
 
 The PostgreSQL tests used only a disposable local PostgreSQL 18 container. Adapter unit tests use fake commands and temporary directories. Operations integration uses a fake Adapter bridge and does not change a live device. No production database or live network device was modified. The stale-owner lease race is covered at the database layer, but a sustained multi-Core deployment and live-device Apply / Rollback remain unverified. Linux Namespace E2E and Browser E2E remain unverified for the reasons above.
+
+## Future Core HA and Jam P2P design
+
+The accepted architectural direction and unresolved design questions for Core HA, PostgreSQL placement/replication, DB-backed coordination, and mixed Host/Dedicated Jam P2P are recorded in [Core High Availability, Database Coordination, and Marron Jam P2P](../design/core-ha-and-jam-p2p.md).
+
+This is future architecture, not a Phase 2 implementation claim. The current branch has Discovery Authorization lease-owner fencing and Operations Resource execution locks, but not a shared generation/fencing service or a sustained multi-Core runtime. Jam remains optional and observer-only; Jam P2P, relay, local offline journal, and Limited Autonomous operations are not implemented.
+
+## Plugin System status
+
+The general Plugin System is **not implemented** on this branch. The process-local Device `AdapterRegistry` and `DeviceAdapter` trait are implemented and can inform a future Discovery Adapter Extension Point, but they do not provide Plugin installation, lifecycle, OCI execution, Tenant activation, or Plugin-specific Permission isolation. Built-in IPAM is implemented; a replaceable IPAM Provider interface and external bidirectional synchronization are not. See [Plugin System Design](../plugin-system.md) and [IPAM Provider Design](../design/ipam-provider.md) for accepted decisions, implementation status, proposals, and open questions.

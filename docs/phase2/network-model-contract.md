@@ -7,6 +7,8 @@
 
 This document is the integration contract for Phase 2 agents. Agent 2 (IPAM) may build against the tables and fields below. Adapter / Discovery and Operations / Map agents should use the API and identifiers without adding a second network inventory.
 
+The current built-in IPAM implementation and its future Provider abstraction are described separately in [the internal IPAM Provider and External Synchronization Design](../design/ipam-provider.md). That design preserves this document's Resource, Interface, L2Domain, VRF Domain, and Tenant contracts; it does not introduce a second network identity model. Provider abstraction and external synchronization are future work, not implemented by this network-model contract.
+
 ## Design invariants
 
 - `resources` remains the shared identity registry. Every Interface, Port and VLAN points to an existing Resource in the same tenant.

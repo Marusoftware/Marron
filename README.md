@@ -2,7 +2,7 @@
 
 Marron is an infrastructure management platform for physical and logical infrastructure, networks, virtualization, storage, and services. Its architecture starts with a modular monolith called Marron Core. Marron Jam agents are optional.
 
-The design source of truth is the [Marron architecture documentation](https://github.com/Marusoftware/Marron-docs/tree/docs/marron-architecture-2026-11/src/content/docs).
+The implementation design source of truth is [ARCHITECTURE.md](ARCHITECTURE.md) and the internal engineering documents under [docs/](docs/). User-facing guides and feature explanations are maintained separately in Marron-docs. The accepted future [WorkPlan / Maintenance design](docs/design/workplan-maintenance.md) is not implemented yet. The accepted future [IPAM Provider and External Synchronization design](docs/design/ipam-provider.md) is also not implemented yet.
 
 ## Current milestone
 
