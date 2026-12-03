@@ -107,3 +107,9 @@ The following descriptions supersede earlier integration notes wherever they dif
 | CI | No checks are configured / reported for the current PR HEAD. Local results do not imply CI success. |
 
 The PostgreSQL tests used only a disposable local PostgreSQL 18 container. Adapter unit tests use fake commands and temporary directories. Operations integration uses a fake Adapter bridge and does not change a live device. No production database or live network device was modified. The stale-owner lease race is covered at the database layer, but a sustained multi-Core deployment and live-device Apply / Rollback remain unverified. Linux Namespace E2E and Browser E2E remain unverified for the reasons above.
+
+## Future Core HA and Jam P2P design
+
+The accepted architectural direction and unresolved design questions for Core HA, PostgreSQL placement/replication, DB-backed coordination, and mixed Host/Dedicated Jam P2P are recorded in [Core High Availability, Database Coordination, and Marron Jam P2P](../design/core-ha-and-jam-p2p.md).
+
+This is future architecture, not a Phase 2 implementation claim. The current branch has Discovery Authorization lease-owner fencing and Operations Resource execution locks, but not a shared generation/fencing service or a sustained multi-Core runtime. Jam remains optional and observer-only; Jam P2P, relay, local offline journal, and Limited Autonomous operations are not implemented.

@@ -113,3 +113,9 @@ The implementation repository's previous README described Marron as an IDE with 
 ## Luna second opinion
 
 Luna supported a typed shared Resource identity with dedicated detail tables, typed Relations, built-in IPAM, optional Jam, Compose, and keeping discovery separate from management. Additional useful cautions were to capture provenance for discovered values, explicitly model cable endpoints, recheck Plan preconditions at execution, and distinguish desired, observed, and applied state. These are design inputs, not claims that those features exist in this milestone. Rust was selected after the initial Go foundation based on the user's preference.
+
+## Future architecture: Core HA and Jam P2P
+
+The accepted-but-not-yet-implemented direction for multi-Core operation, PostgreSQL-backed distributed coordination, database HA, and hybrid Jam deployment/P2P is documented in [Core High Availability, Database Coordination, and Marron Jam P2P](docs/design/core-ha-and-jam-p2p.md).
+
+That document explicitly separates accepted design decisions from proposals, open questions, and the current Phase 2 implementation. In particular, current Discovery lease ownership and Operations resource locks are not yet a shared fencing system; current Jam remains optional and observer-only. Do not interpret the future architecture as implemented functionality.
