@@ -124,3 +124,7 @@ Luna supported a typed shared Resource identity with dedicated detail tables, ty
 The accepted-but-not-yet-implemented direction for multi-Core operation, PostgreSQL-backed distributed coordination, database HA, and hybrid Jam deployment/P2P is documented in [Core High Availability, Database Coordination, and Marron Jam P2P](docs/design/core-ha-and-jam-p2p.md).
 
 That document explicitly separates accepted design decisions from proposals, open questions, and the current Phase 2 implementation. In particular, current Discovery lease ownership and Operations resource locks are not yet a shared fencing system; current Jam remains optional and observer-only. Do not interpret the future architecture as implemented functionality.
+
+## Plugin System design
+
+Plugin architecture decisions and implementation boundaries are recorded in [docs/plugin-system.md](docs/plugin-system.md). That document distinguishes accepted direction from proposed runtime details and records branch-scoped implementation status. The current Device Adapter Registry is not itself a general Plugin Manager.

@@ -378,3 +378,6 @@ The following remain **Draft** or **Proposed**, not Accepted:
 - [Phase 2 Integration Status](../phase2/integration-status.md) — inspected Phase 2 implementation and verification boundary.
 - [Architecture decisions](../../ARCHITECTURE.md) — accepted Core foundation decisions and unresolved architecture questions.
 
+## Plugin architecture relationship
+
+The IPAM Provider is one Domain Extension Point within Marron's broader Plugin System. Plugin packaging, OCI distribution, Tenant activation, and Extension lifecycle are described in [Plugin System Design](../plugin-system.md). This document remains authoritative for detailed IPAM synchronization and Provider-specific policy.

@@ -117,3 +117,7 @@ The PostgreSQL tests used only a disposable local PostgreSQL 18 container. Adapt
 The accepted architectural direction and unresolved design questions for Core HA, PostgreSQL placement/replication, DB-backed coordination, and mixed Host/Dedicated Jam P2P are recorded in [Core High Availability, Database Coordination, and Marron Jam P2P](../design/core-ha-and-jam-p2p.md).
 
 This is future architecture, not a Phase 2 implementation claim. The current branch has Discovery Authorization lease-owner fencing and Operations Resource execution locks, but not a shared generation/fencing service or a sustained multi-Core runtime. Jam remains optional and observer-only; Jam P2P, relay, local offline journal, and Limited Autonomous operations are not implemented.
+
+## Plugin System status
+
+The general Plugin System is **not implemented** on this branch. The process-local Device `AdapterRegistry` and `DeviceAdapter` trait are implemented and can inform a future Discovery Adapter Extension Point, but they do not provide Plugin installation, lifecycle, OCI execution, Tenant activation, or Plugin-specific Permission isolation. Built-in IPAM is implemented; a replaceable IPAM Provider interface and external bidirectional synchronization are not. See [Plugin System Design](../plugin-system.md) and [IPAM Provider Design](../design/ipam-provider.md) for accepted decisions, implementation status, proposals, and open questions.
