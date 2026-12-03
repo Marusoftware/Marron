@@ -32,6 +32,7 @@ The Phase 2 migrations are registered in `src/migration/mod.rs` and covered by `
 5. `m20261202_000011_create_map_groups` — `migrations/0011_map_groups.sql`
 6. `m20261202_000012_phase2_review_fixes` — `migrations/0012_phase2_review_fixes.sql`
 7. `m20261202_000013_phase2_hardening` — `migrations/0013_phase2_hardening.sql`
+8. `m20261203_000014_phase2_p1` — `migrations/0014_phase2_p1.sql`
 
 IPAM depends on the Network Model tables and the `network_tenant_write_lock(uuid)` function. Its omission from the IPAM branch's migration registry was corrected during integration. No duplicate tables for the same Phase 2 responsibility were found.
 
@@ -51,7 +52,7 @@ The Core endpoints use bearer authentication and tenant / Resource-scoped Policy
 
 ## Integration corrections
 
-- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 → 0012 → 0013 ordering.
+- Combined the conflicting migration registries and kept 0007 → 0008 → 0009 → 0010 → 0011 → 0012 → 0013 → 0014 ordering.
 - Combined network, Adapter, credential-vault, and Operations state in `AppState` and preserved both router modules.
 - Removed a duplicate `async-trait` dependency key introduced by merging the Adapter branch.
 - Added `src/operations/adapter_bridge.rs` as the production `OperationsAdapterBridge`. It validates optional Discovery grants, resolves credentials at point of use, redacts results, persists the full Backup set atomically, and stops later Apply / Rollback steps after a failure.
