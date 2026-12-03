@@ -54,6 +54,19 @@ The principal implementation is \`src/ipam.rs\`. It currently accepts SeaORM \`C
 
 \`src/ipam_httpapi.rs\` stores a \`DatabaseConnection\` in its router state and invokes the IPAM functions directly. There is no Provider registry, Tenant-to-Provider binding, external Provider configuration, capability negotiation, or external object identity mapping.
 
+### 3.1.1 Existing uniqueness and scope constraints
+
+**Status: Implemented in migrations 0008 and 0012.**
+
+The current schema is already Tenant-scoped, but it does not treat every repeated address as a duplicate:
+
+- A Prefix's exact identity is unique by `(tenant_id, prefix, l2_domain_id, vrf_id)`; NULL scope values are treated as concrete values, not wildcards.
+- An Address host value is unique by `(tenant_id, address)`. Within one Tenant, the same host address is represented by one Address row.
+- Unicast Assignment uniqueness is enforced by `(tenant_id, l2_domain_id, vrf_id, ip_address_id)`, with NULL VRF treated as one concrete default/global scope. Thus the same Address row may be assigned in distinct L2Domain or logical VRF Domain scopes, but not twice in the same scope.
+- Migration 0012 changes IPAM's VRF foreign keys to the logical `vrf_domains` identity. The Interface's device-local VRF Instance must resolve to the same logical Domain as the Assignment.
+
+The accepted cross-Tenant reuse policy is compatible with this model: each Tenant may have its own Address and Prefix rows for the same values because uniqueness includes `tenant_id`. This design does not relax the existing intra-Tenant constraints or authorize overlapping assignments within one L2Domain/VRF scope.
+
 ### 3.2 Existing Network Model and consumers
 
 The Network Model is the authoritative source for Resource, Interface, L2Domain, and VRF identity. IPAM refers to those stable identifiers; an external IPAM must not create a second competing Resource or Interface registry.
