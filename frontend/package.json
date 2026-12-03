@@ -1,0 +1,21 @@
+{
+  "name": "marron-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "test": "node --test src/lib/physical-port-graph.test.js",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "svelte": "4.2.18"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "3.1.1",
+    "postcss": "8.4.38",
+    "tailwindcss": "3.4.4",
+    "vite": "5.3.1"
+  }
+}

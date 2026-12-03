@@ -4,6 +4,15 @@ pub mod m20261201_000003_create_maps;
 pub mod m20261201_000004_create_security;
 pub mod m20261201_000005_create_discovery_jam;
 pub mod m20261201_000006_phase1_user_audit_hardening;
+pub mod m20261202_000007_create_network_model;
+pub mod m20261202_000008_create_ipam;
+pub mod m20261202_000009_device_adapters_discovery;
+pub mod m20261202_000010_create_operations;
+pub mod m20261202_000011_create_map_groups;
+pub mod m20261202_000012_phase2_review_fixes;
+pub mod m20261202_000013_phase2_hardening;
+pub mod m20261203_000014_phase2_p1;
+pub mod m20261203_000015_physical_port_faces;
 
 use sea_orm_migration::prelude::*;
 
@@ -19,6 +28,15 @@ impl MigratorTrait for Migrator {
             Box::new(m20261201_000004_create_security::Migration),
             Box::new(m20261201_000005_create_discovery_jam::Migration),
             Box::new(m20261201_000006_phase1_user_audit_hardening::Migration),
+            Box::new(m20261202_000007_create_network_model::Migration),
+            Box::new(m20261202_000008_create_ipam::Migration),
+            Box::new(m20261202_000009_device_adapters_discovery::Migration),
+            Box::new(m20261202_000010_create_operations::Migration),
+            Box::new(m20261202_000011_create_map_groups::Migration),
+            Box::new(m20261202_000012_phase2_review_fixes::Migration),
+            Box::new(m20261202_000013_phase2_hardening::Migration),
+            Box::new(m20261203_000014_phase2_p1::Migration),
+            Box::new(m20261203_000015_physical_port_faces::Migration),
         ]
     }
 }

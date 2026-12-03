@@ -1413,9 +1413,11 @@ name = "marron-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "axum",
  "chrono",
  "rand_core 0.6.4",
+ "ring",
  "sea-orm",
  "sea-orm-migration",
  "serde",
@@ -1427,6 +1429,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

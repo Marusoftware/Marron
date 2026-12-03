@@ -1,0 +1,18 @@
+# Engineering design documents
+
+This directory contains internal architecture, contract, and implementation-status documents for Marron. It is not the end-user guide; user-facing documentation belongs in the separate Marron-docs repository.
+
+## Architecture and cross-domain design
+- [Plugin System Design](./plugin-system.md) — Plugin / Extension boundaries, Tenant activation, OCI distribution, runtime direction, implementation status, and open questions.
+- [IPAM Provider and External Synchronization](./design/ipam-provider.md) — Tenant-scoped Provider selection, external synchronization, conflict handling, and migration questions.
+- [Core HA and Jam P2P](./design/core-ha-and-jam-p2p.md) — future HA and Jam architecture.
+
+## Phase 2 contracts and implementation records
+- [Network Model Contract](./phase2/network-model-contract.md)
+- [IPAM Contract](../IPAM.md)
+- [Device Adapter and Discovery Contract](./phase2/adapter-contract.md)
+- [Operations and Map Contract](./phase2/operations-map-contract.md)
+- [Phase 2 Integration Status](./phase2/integration-status.md)
+
+## Status convention
+Design documents distinguish Draft, Proposed, Accepted, Implemented, and Superseded. Implemented status is scoped to a branch or release when it has not reached \`main\`.
