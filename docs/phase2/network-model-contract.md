@@ -27,7 +27,7 @@ All primary keys below are UUIDs unless stated otherwise. Every table has a `ten
 | Table | Primary key | Important columns and links |
 | --- | --- | --- |
 | `interfaces` | `id` | `resource_id`, `name`, `interface_type`, `mac_address`, `mtu`, `admin_state`, `oper_state`, `vlan_filtering`, nullable `vrf_id`, `description`, timestamps. Resource and optional VRF are same-tenant references. |
-| `ports` | `id` | `resource_id`, `port_number`, nullable `position`, `connector`, `speed_bps`, `standard`, `admin_state`, `description`, timestamps. Port numbers are unique per Resource. |
+| `ports` | `id` | `resource_id`, `port_number`, nullable extensible `face`, nullable descriptive `position`, `connector`, `speed_bps`, `standard`, `admin_state`, `description`, timestamps. Port numbers are unique per Resource. |
 | `interface_port_bindings` | `id` | `interface_id`, `port_id`, timestamps. One current binding per Interface and one Interface per Port. |
 | `interface_relations` | `id` | `source_interface_id`, `target_interface_id`, `kind`, JSONB `metadata`, timestamps. Unique directed edge per tenant/source/target/kind. |
 | `vrf_domains` | `id` | `name`, `description`, timestamps. A logical routing domain can be shared by VRF Instances on multiple Resources. |
@@ -39,6 +39,7 @@ All primary keys below are UUIDs unless stated otherwise. Every table has a `ten
 | `bridge_vlan_memberships` | `id` | `bridge_interface_id`, `port_interface_id`, `vlan_record_id`, `tagged`, `pvid`, timestamps. |
 | `cables` | `id` | optional `label`, `cable_type`, optional `length_mm`, `standard`, `status`, `description`, timestamps. Cable identity is independent of either endpoint Port. |
 | `connections` | `id` | `source_port_id`, `target_port_id`, optional `cable_id`, `state` (`planned`, `connected`, `disconnected`), `description`, timestamps. |
+| `port_links` | `id` | `source_port_id`, `target_port_id`, `kind` (`patch_panel_through`), `description`, timestamps. Represents an internal front-to-rear pass-through within one Resource, independently of external Cable Connections. |
 
 ### Resource and Interface / Port fields
 
@@ -46,7 +47,7 @@ All primary keys below are UUIDs unless stated otherwise. Every table has a `ten
 
 `interfaces.interface_type` is extensible text. `mac_address` is nullable and stored as lowercase colon-separated six-octet text. `mtu` is nullable and positive when set. `admin_state` and `oper_state` are extensible non-empty strings; initial defaults are `up` and `unknown`. `vlan_filtering` is a boolean that can be enabled only on an Interface whose `interface_type` is `bridge`.
 
-`ports.port_number` is a human-readable identity within its Resource (for example `Gi1/0/1`, `SFP28-1`, or `PP-01-F`). `position` is the physical panel/chassis position text, `connector` describes the connector, `speed_bps` is a positive bit/s integer, and `standard` records the applicable physical/electrical/optical standard.
+`ports.port_number` is a human-readable identity within its Resource (for example `Gi1/0/1`, `SFP28-1`, or `PP-01-F`). `face` records the oriented side of a Port (`front`, `rear`, or a future/vendor-specific value); it is extensible text rather than a closed enum. `position` remains free-form physical placement detail such as a slot, rack-unit position, or chassis location. Legacy `position: "front"` / `"rear"` / `"back"` input is accepted and normalized into `face`; new clients should send `face` explicitly. `connector` describes the connector, `speed_bps` is a positive bit/s integer, and `standard` records the applicable physical/electrical/optical standard.
 
 ### InterfacePortBinding
 
@@ -148,6 +149,10 @@ A patch panel path is a sequence of Connections through patch panel Ports, for e
 
 Each leg may have its own Cable record. A single Connection does not attempt to encode an entire multi-hop route.
 
+The internal front-to-rear relationship is a separate `port_links` row. Its source must be a `face='front'` Port and its target must be a `face='rear'` Port on the same Resource. A Port can participate in at most one internal pass-through. The API validates these rules before writing; PostgreSQL triggers remain authoritative for direct SQL writes and also prevent changing a linked Port's Resource or face in a way that invalidates the link. The Physical Port view renders Ports as graph nodes, external Cable Connections as solid edges, and internal PortLinks as dashed edges.
+
+Migration 0015 backfills legacy `position` values `front`, `rear`, and `back` into `face`. It refuses to upgrade while existing PortLinks are ambiguous or do not already satisfy the front-to-rear, same-Resource contract; correct the affected Port placement data before retrying the migration. Downgrade refuses to collapse a Port that has both a face and a descriptive position into the legacy single `position` field.
+
 ## API read and update contract
 
 All routes below are authenticated. Responses for list routes use `{ "items": [...] }`. Single GET/create/update routes return the record directly. Create returns `201 Created`; successful GET/PATCH/PUT returns `200 OK`; successful DELETE returns `204 No Content`. Invalid request bodies/values return `400`; records outside the caller tenant return `404`; uniqueness or topology conflicts return `409`.
@@ -168,6 +173,7 @@ All network routes require the policy actions `network:read`, `network:write`, o
 | Bridge VLAN membership | `GET /bridge-vlan-memberships?bridge_interface_id={id}` | `POST /bridge-vlan-memberships` | `PATCH /bridge-vlan-memberships/{id}` | `DELETE /bridge-vlan-memberships/{id}` |
 | Cables | `GET /cables`, `GET /cables/{id}` | `POST /cables` | `PATCH /cables/{id}` | `DELETE /cables/{id}` |
 | Connections | `GET /connections`, `GET /connections/{id}` | `POST /connections` | `PATCH /connections/{id}` | `DELETE /connections/{id}` |
+| PortLinks | `GET /port-links` | `POST /port-links` | `PATCH /port-links/{id}` | `DELETE /port-links/{id}` |
 
 List endpoints accept `limit` (clamped by the Core to at most 500). Relevant optional filters are `resource_id` for Interfaces, Ports and VLANs; `interface_id` for InterfaceRelations and Interface L2 memberships; `scope_interface_id` for VLANs; `port_id` for Connections; and `bridge_interface_id` for Bridge VLAN memberships.
 

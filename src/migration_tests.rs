@@ -34,6 +34,7 @@ mod tests {
                 "m20261202_000012_phase2_review_fixes",
                 "m20261202_000013_phase2_hardening",
                 "m20261203_000014_phase2_p1",
+                "m20261203_000015_physical_port_faces",
             ]
         );
     }
@@ -75,9 +76,9 @@ mod tests {
             .is_some();
         assert!(source_guard, "Up must install source Interface validation");
 
-        Migrator::down(&db, Some(2))
+        Migrator::down(&db, Some(3))
             .await
-            .expect("revert the P1 and Phase 2 hardening migrations");
+            .expect("revert physical Port faces, P1, and Phase 2 hardening migrations");
         let has_lease_owner = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -154,9 +155,9 @@ mod tests {
             .is_some();
         assert!(group_guard, "Up must enforce MapGroup target existence");
 
-        Migrator::down(&db, Some(1))
+        Migrator::down(&db, Some(2))
             .await
-            .expect("revert the Phase 2 P1 migration");
+            .expect("revert physical Port faces and the Phase 2 P1 migration");
         for table in ["racks", "rack_mounts", "port_links"] {
             let exists = db
                 .query_one_raw(Statement::from_string(
@@ -181,5 +182,101 @@ mod tests {
         Migrator::up(&db, None)
             .await
             .expect("re-apply the P1 migration after rollback test");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn physical_port_faces_migration_up_down_is_reversible() {
+        let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+            .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let mut options = ConnectOptions::new(database_url);
+        options
+            .max_connections(2)
+            .min_connections(1)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .sqlx_logging(false);
+        let db = Database::connect(options)
+            .await
+            .expect("connect physical Port face migration PostgreSQL database");
+
+        Migrator::up(&db, None)
+            .await
+            .expect("apply all migrations including physical Port faces");
+        let has_face = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ports' AND column_name='face'".to_owned(),
+            ))
+            .await
+            .expect("inspect Port face after Up")
+            .is_some();
+        assert!(has_face, "Up must add the explicit Port face");
+        let endpoint_guard = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM pg_trigger WHERE tgname='ports_protect_port_link_endpoints' AND NOT tgisinternal".to_owned(),
+            ))
+            .await
+            .expect("inspect Port endpoint guard after Up")
+            .is_some();
+        assert!(
+            endpoint_guard,
+            "Up must protect existing PortLink endpoints"
+        );
+
+        // Downgrade projects an oriented face back into the legacy position
+        // field; the next Up must recover it as face rather than free-form
+        // position. The disposable integration suite has prior Port fixtures.
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("revert the physical Port face migration");
+        let has_face = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ports' AND column_name='face'".to_owned(),
+            ))
+            .await
+            .expect("inspect Port face after Down")
+            .is_some();
+        assert!(!has_face, "Down must remove the explicit Port face");
+        let endpoint_guard = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM pg_trigger WHERE tgname='ports_protect_port_link_endpoints' AND NOT tgisinternal".to_owned(),
+            ))
+            .await
+            .expect("inspect Port endpoint guard after Down")
+            .is_some();
+        assert!(
+            !endpoint_guard,
+            "Down must remove the PortLink endpoint guard"
+        );
+
+        let has_legacy_face = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM ports WHERE lower(btrim(position)) IN ('front', 'rear', 'back') LIMIT 1".to_owned(),
+            ))
+            .await
+            .expect("inspect legacy Port position after Down")
+            .is_some();
+
+        Migrator::up(&db, None)
+            .await
+            .expect("re-apply the physical Port face migration after rollback test");
+        if has_legacy_face {
+            let has_backfilled_face = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT 1 FROM ports WHERE face IN ('front', 'rear') AND position IS NULL LIMIT 1".to_owned(),
+                ))
+                .await
+                .expect("inspect Port face backfill after re-Up")
+                .is_some();
+            assert!(
+                has_backfilled_face,
+                "re-Up must move legacy front/rear position values to face"
+            );
+        }
     }
 }

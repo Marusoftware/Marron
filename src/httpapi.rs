@@ -282,7 +282,10 @@ pub fn router_with_components(
             "/api/v1/port-links",
             get(list_port_links).post(create_port_link),
         )
-        .route("/api/v1/port-links/{link_id}", delete(delete_port_link))
+        .route(
+            "/api/v1/port-links/{link_id}",
+            patch(update_port_link).delete(delete_port_link),
+        )
         .route("/api/v1/racks", get(list_racks).post(create_rack))
         .route(
             "/api/v1/racks/{rack_id}",
@@ -1256,6 +1259,44 @@ async fn delete_port_link(
         .await
         .map_err(|error| database_api_error(error, "commit PortLink transaction failed"))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_port_link(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(link_id): Path<Uuid>,
+    Json(input): Json<network::UpdatePortLink>,
+) -> Result<Json<network::PortLink>, ApiError> {
+    require_action(&state.db, &context, "network:write", None).await?;
+    let transaction = state
+        .db
+        .begin()
+        .await
+        .map_err(|error| database_api_error(error, "begin PortLink transaction failed"))?;
+    let item = network::update_port_link(&transaction, context.tenant_id, link_id, input)
+        .await
+        .map_err(network_api_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "PortLink not found".into()))?;
+    auth::append_audit(
+        &transaction,
+        context.tenant_id,
+        Some(context.principal_id),
+        None,
+        "network.port_link_updated",
+        serde_json::json!({
+            "port_link_id": item.id,
+            "source_port_id": item.source_port_id,
+            "target_port_id": item.target_port_id,
+            "kind": item.kind
+        }),
+    )
+    .await
+    .map_err(|error| database_api_error(error, "audit PortLink update failed"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| database_api_error(error, "commit PortLink transaction failed"))?;
+    Ok(Json(item))
 }
 
 async fn list_racks(

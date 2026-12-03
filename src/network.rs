@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::serde_helpers::deserialize_nullable_field;
 
 const MAX_LIST_LIMIT: u64 = 500;
+type NullablePatch<T> = Option<Option<T>>;
 
 #[derive(Debug)]
 pub enum NetworkError {
@@ -109,6 +110,7 @@ pub struct Port {
     pub tenant_id: Uuid,
     pub resource_id: Uuid,
     pub port_number: String,
+    pub face: Option<String>,
     pub position: Option<String>,
     pub connector: Option<String>,
     pub speed_bps: Option<i64>,
@@ -124,6 +126,7 @@ pub struct Port {
 pub struct CreatePort {
     pub resource_id: Uuid,
     pub port_number: String,
+    pub face: Option<String>,
     pub position: Option<String>,
     pub connector: Option<String>,
     pub speed_bps: Option<i64>,
@@ -137,7 +140,9 @@ pub struct CreatePort {
 pub struct UpdatePort {
     pub port_number: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
-    pub position: Option<Option<String>>,
+    pub face: NullablePatch<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub position: NullablePatch<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub connector: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
@@ -582,6 +587,23 @@ pub struct CreatePortLink {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePortLink {
+    pub source_port_id: Option<Uuid>,
+    pub target_port_id: Option<Uuid>,
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub description: Option<Option<String>>,
+}
+
+#[derive(FromQueryResult)]
+struct PortLinkEndpoint {
+    id: Uuid,
+    resource_id: Uuid,
+    face: Option<String>,
+}
+
 fn statement(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
     Statement::from_sql_and_values(db.get_database_backend(), sql, values)
 }
@@ -814,13 +836,78 @@ pub async fn delete_interface(
         > 0)
 }
 
+fn normalize_port_face(value: Option<String>) -> Result<Option<String>, NetworkError> {
+    Ok(normalized_optional(value, 80)?.map(|face| face.to_ascii_lowercase()))
+}
+
+fn legacy_port_face(position: &str) -> Option<&'static str> {
+    match position.trim().to_ascii_lowercase().as_str() {
+        "front" => Some("front"),
+        "rear" | "back" => Some("rear"),
+        _ => None,
+    }
+}
+
+fn normalize_create_port_placement(
+    face: Option<String>,
+    position: Option<String>,
+) -> Result<(Option<String>, Option<String>), NetworkError> {
+    let mut face = normalize_port_face(face)?;
+    let mut position = normalized_optional(position, 120)?;
+    if let Some(value) = position.as_deref()
+        && let Some(legacy_face) = legacy_port_face(value)
+    {
+        if face
+            .as_deref()
+            .is_some_and(|current| current != legacy_face)
+        {
+            return Err(NetworkError::Invalid(
+                "legacy position and face must describe the same Port face",
+            ));
+        }
+        face = Some(legacy_face.to_owned());
+        position = None;
+    }
+    Ok((face, position))
+}
+
+fn normalize_update_port_placement(
+    face: NullablePatch<String>,
+    position: NullablePatch<String>,
+) -> Result<(NullablePatch<String>, NullablePatch<String>), NetworkError> {
+    let mut face = match face {
+        Some(value) => Some(normalize_port_face(value)?),
+        None => None,
+    };
+    let mut position = position;
+    if let Some(Some(value)) = position.as_ref()
+        && let Some(legacy_face) = legacy_port_face(value)
+    {
+        if face
+            .as_ref()
+            .is_some_and(|current| current.as_deref() != Some(legacy_face))
+        {
+            return Err(NetworkError::Invalid(
+                "legacy position and face must describe the same Port face",
+            ));
+        }
+        if face.is_none() {
+            face = Some(Some(legacy_face.to_owned()));
+        }
+        position = Some(None);
+    } else if let Some(value) = position.take() {
+        position = Some(normalized_optional(value, 120)?);
+    }
+    Ok((face, position))
+}
+
 pub fn validate_create_port(mut input: CreatePort) -> Result<CreatePort, NetworkError> {
     input.port_number = normalized_required(
         input.port_number,
         80,
         "port_number is required (up to 80 characters)",
     )?;
-    input.position = normalized_optional(input.position, 120)?;
+    (input.face, input.position) = normalize_create_port_placement(input.face, input.position)?;
     input.connector = normalized_optional(input.connector, 80)?;
     input.standard = normalized_optional(input.standard, 120)?;
     input.admin_state = Some(validate_state(input.admin_state, "up")?);
@@ -837,7 +924,7 @@ pub async fn create_port(
     input: CreatePort,
 ) -> Result<Port, NetworkError> {
     let input = validate_create_port(input)?;
-    select_one(db, "INSERT INTO ports (tenant_id, resource_id, port_number, position, connector, speed_bps, standard, admin_state, description) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *", vec![tenant_id.into(), input.resource_id.into(), input.port_number.into(), input.position.into(), input.connector.into(), input.speed_bps.into(), input.standard.into(), input.admin_state.unwrap().into(), input.description.into()]).await?.ok_or(NetworkError::NotFound)
+    select_one(db, "INSERT INTO ports (tenant_id, resource_id, port_number, face, position, connector, speed_bps, standard, admin_state, description) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *", vec![tenant_id.into(), input.resource_id.into(), input.port_number.into(), input.face.into(), input.position.into(), input.connector.into(), input.speed_bps.into(), input.standard.into(), input.admin_state.unwrap().into(), input.description.into()]).await?.ok_or(NetworkError::NotFound)
 }
 
 pub async fn list_ports(
@@ -869,6 +956,7 @@ pub async fn update_port(
     mut input: UpdatePort,
 ) -> Result<Option<Port>, NetworkError> {
     if input.port_number.is_none()
+        && input.face.is_none()
         && input.position.is_none()
         && input.connector.is_none()
         && input.speed_bps.is_none()
@@ -887,9 +975,8 @@ pub async fn update_port(
             "port_number is required (up to 80 characters)",
         )?);
     }
-    if let Some(value) = input.position.take() {
-        input.position = Some(normalized_optional(value, 120)?);
-    }
+    (input.face, input.position) =
+        normalize_update_port_placement(input.face.take(), input.position.take())?;
     if let Some(value) = input.connector.take() {
         input.connector = Some(normalized_optional(value, 80)?);
     }
@@ -905,7 +992,7 @@ pub async fn update_port(
     if let Some(value) = input.admin_state.take() {
         input.admin_state = Some(validate_state(Some(value), "up")?);
     }
-    Ok(select_one(db, "UPDATE ports SET port_number = COALESCE($3, port_number), position = CASE WHEN $4::boolean THEN $5::text ELSE position END, connector = CASE WHEN $6::boolean THEN $7::text ELSE connector END, speed_bps = CASE WHEN $8::boolean THEN $9::bigint ELSE speed_bps END, standard = CASE WHEN $10::boolean THEN $11::text ELSE standard END, admin_state = COALESCE($12, admin_state), description = CASE WHEN $13::boolean THEN $14::text ELSE description END, updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING *", vec![tenant_id.into(), port_id.into(), input.port_number.into(), input.position.is_some().into(), input.position.flatten().into(), input.connector.is_some().into(), input.connector.flatten().into(), input.speed_bps.is_some().into(), input.speed_bps.flatten().into(), input.standard.is_some().into(), input.standard.flatten().into(), input.admin_state.into(), input.description.is_some().into(), input.description.flatten().into()]).await?)
+    Ok(select_one(db, "UPDATE ports SET port_number = COALESCE($3, port_number), face = CASE WHEN $4::boolean THEN $5::text ELSE face END, position = CASE WHEN $6::boolean THEN $7::text ELSE position END, connector = CASE WHEN $8::boolean THEN $9::text ELSE connector END, speed_bps = CASE WHEN $10::boolean THEN $11::bigint ELSE speed_bps END, standard = CASE WHEN $12::boolean THEN $13::text ELSE standard END, admin_state = COALESCE($14, admin_state), description = CASE WHEN $15::boolean THEN $16::text ELSE description END, updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING *", vec![tenant_id.into(), port_id.into(), input.port_number.into(), input.face.is_some().into(), input.face.flatten().into(), input.position.is_some().into(), input.position.flatten().into(), input.connector.is_some().into(), input.connector.flatten().into(), input.speed_bps.is_some().into(), input.speed_bps.flatten().into(), input.standard.is_some().into(), input.standard.flatten().into(), input.admin_state.into(), input.description.is_some().into(), input.description.flatten().into()]).await?)
 }
 
 pub async fn delete_port(
@@ -1730,6 +1817,7 @@ pub async fn create_port_link(
             "PortLink kind must be patch_panel_through",
         ));
     }
+    validate_port_link_endpoints(db, tenant_id, input.source_port_id, input.target_port_id).await?;
     let description = normalized_optional(input.description, 2_000)?;
     select_one(
         db,
@@ -1745,6 +1833,107 @@ pub async fn create_port_link(
     )
     .await?
     .ok_or(NetworkError::NotFound)
+}
+
+async fn validate_port_link_endpoints(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    source_port_id: Uuid,
+    target_port_id: Uuid,
+) -> Result<(), NetworkError> {
+    if source_port_id == target_port_id {
+        return Err(NetworkError::Invalid(
+            "source and target Ports must be different",
+        ));
+    }
+    let endpoints: Vec<PortLinkEndpoint> = select_all(
+        db,
+        "SELECT id, resource_id, face FROM ports \
+         WHERE tenant_id = $1 AND id IN ($2, $3)",
+        vec![
+            tenant_id.into(),
+            source_port_id.into(),
+            target_port_id.into(),
+        ],
+    )
+    .await?;
+    let source = endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == source_port_id)
+        .ok_or(NetworkError::NotFound)?;
+    let target = endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == target_port_id)
+        .ok_or(NetworkError::NotFound)?;
+    if source.resource_id != target.resource_id {
+        return Err(NetworkError::Conflict(
+            "PortLink endpoints must belong to the same Resource",
+        ));
+    }
+    if source.face.as_deref() != Some("front") || target.face.as_deref() != Some("rear") {
+        return Err(NetworkError::Conflict(
+            "patch-panel PortLinks must connect a front Port to a rear Port",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn update_port_link(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    link_id: Uuid,
+    mut input: UpdatePortLink,
+) -> Result<Option<PortLink>, NetworkError> {
+    if input.source_port_id.is_none()
+        && input.target_port_id.is_none()
+        && input.kind.is_none()
+        && input.description.is_none()
+    {
+        return Err(NetworkError::Invalid(
+            "at least one PortLink field must be supplied",
+        ));
+    }
+    let Some(current) = select_one::<PortLink>(
+        db,
+        "SELECT * FROM port_links WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        vec![tenant_id.into(), link_id.into()],
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let source_port_id = input.source_port_id.unwrap_or(current.source_port_id);
+    let target_port_id = input.target_port_id.unwrap_or(current.target_port_id);
+    let kind = normalized_required(
+        input.kind.take().unwrap_or(current.kind),
+        80,
+        "PortLink kind is required",
+    )?;
+    if kind != "patch_panel_through" {
+        return Err(NetworkError::Invalid(
+            "PortLink kind must be patch_panel_through",
+        ));
+    }
+    validate_port_link_endpoints(db, tenant_id, source_port_id, target_port_id).await?;
+    if let Some(description) = input.description.take() {
+        input.description = Some(normalized_optional(description, 2_000)?);
+    }
+    Ok(select_one(
+        db,
+        "UPDATE port_links SET source_port_id = $3, target_port_id = $4, kind = $5, \
+         description = CASE WHEN $6::boolean THEN $7::text ELSE description END, \
+         updated_at = now() WHERE tenant_id = $1 AND id = $2 RETURNING *",
+        vec![
+            tenant_id.into(),
+            link_id.into(),
+            source_port_id.into(),
+            target_port_id.into(),
+            kind.into(),
+            input.description.is_some().into(),
+            input.description.flatten().into(),
+        ],
+    )
+    .await?)
 }
 
 pub async fn list_port_links(
@@ -1787,8 +1976,9 @@ pub async fn delete_port_link(
 mod tests {
     use super::{
         CreateInterface, CreatePort, UpdateCable, UpdateConnection, UpdateInterface,
-        UpdateL2Domain, UpdatePort, UpdateVlan, UpdateVrf, normalize_mac,
-        validate_create_interface, validate_create_port,
+        UpdateL2Domain, UpdatePort, UpdateVlan, UpdateVrf, normalize_create_port_placement,
+        normalize_mac, normalize_update_port_placement, validate_create_interface,
+        validate_create_port,
     };
     use serde_json::json;
     use uuid::Uuid;
@@ -1826,6 +2016,7 @@ mod tests {
         let input = CreatePort {
             resource_id: Uuid::new_v4(),
             port_number: "1".into(),
+            face: None,
             position: None,
             connector: None,
             speed_bps: Some(0),
@@ -1834,6 +2025,24 @@ mod tests {
             description: None,
         };
         assert!(validate_create_port(input).is_err());
+    }
+
+    #[test]
+    fn keeps_port_face_distinct_from_descriptive_position() {
+        let (face, position) =
+            normalize_create_port_placement(Some(" FRONT ".into()), Some("rack 2 / slot 4".into()))
+                .unwrap();
+        assert_eq!(face.as_deref(), Some("front"));
+        assert_eq!(position.as_deref(), Some("rack 2 / slot 4"));
+
+        let (legacy_face, legacy_position) =
+            normalize_create_port_placement(None, Some("Back".into())).unwrap();
+        assert_eq!(legacy_face.as_deref(), Some("rear"));
+        assert_eq!(legacy_position, None);
+
+        assert!(
+            normalize_create_port_placement(Some("front".into()), Some("rear".into())).is_err()
+        );
     }
 
     #[test]
@@ -1853,14 +2062,18 @@ mod tests {
         assert_eq!(set.mtu, Some(Some(9000)));
         assert_eq!(set.description, Some(Some("uplink".into())));
 
-        let port_clear: UpdatePort = serde_json::from_value(json!({"position":null,"connector":null,"speed_bps":null,"standard":null,"description":null})).unwrap();
+        let port_clear: UpdatePort = serde_json::from_value(json!({"face":null,"position":null,"connector":null,"speed_bps":null,"standard":null,"description":null})).unwrap();
+        assert_eq!(port_clear.face, Some(None));
         assert_eq!(port_clear.position, Some(None));
         assert_eq!(port_clear.connector, Some(None));
         assert_eq!(port_clear.speed_bps, Some(None));
         assert_eq!(port_clear.standard, Some(None));
         assert_eq!(port_clear.description, Some(None));
         let port_set: UpdatePort = serde_json::from_value(json!({"position":"front","connector":"SFP28","speed_bps":25000000000_i64,"standard":"25GBASE-SR","description":"uplink"})).unwrap();
-        assert_eq!(port_set.position, Some(Some("front".into())));
+        let (port_face, port_position) =
+            normalize_update_port_placement(port_set.face, port_set.position).unwrap();
+        assert_eq!(port_face, Some(Some("front".into())));
+        assert_eq!(port_position, Some(None));
         assert_eq!(port_set.speed_bps, Some(Some(25_000_000_000)));
 
         let vrf_clear: UpdateVrf = serde_json::from_value(

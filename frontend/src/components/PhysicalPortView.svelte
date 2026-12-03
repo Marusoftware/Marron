@@ -1,5 +1,6 @@
 <script>
   import { createEventDispatcher } from 'svelte';
+  import { buildPhysicalPortGraph, findPortRoute } from '../lib/physical-port-graph.js';
 
   export let resources = [];
   export let ports = [];
@@ -26,7 +27,8 @@
     ports: ports.filter((port) => port.resource_id === resource.id).sort((a, b) => a.port_number.localeCompare(b.port_number, undefined, { numeric: true }))
   })).filter((group) => group.ports.length);
   $: linkSourceResourceId = portById[linkSourcePortId]?.resource_id || '';
-  $: linkTargetOptions = ports.filter((port) => port.resource_id === linkSourceResourceId && port.id !== linkSourcePortId);
+  $: linkSourceOptions = ports.filter((port) => port.face === 'front');
+  $: linkTargetOptions = ports.filter((port) => port.resource_id === linkSourceResourceId && port.face === 'rear' && port.id !== linkSourcePortId);
   $: topologyEdges = [
     ...connections.filter((connection) => connection.state === 'connected').map((connection) => ({
       id: connection.id,
@@ -45,7 +47,10 @@
       label: 'Patch panel pass-through'
     }))
   ].filter((edge) => portById[edge.source_port_id] && portById[edge.target_port_id]);
-  $: route = findRoute(startPortId, endPortId, topologyEdges, portById);
+  $: graphLayout = buildPhysicalPortGraph(groupedPorts, topologyEdges);
+  $: connectedPortIds = new Set(topologyEdges.flatMap((edge) => [edge.source_port_id, edge.target_port_id]));
+  $: route = findPortRoute(startPortId, endPortId, topologyEdges, portById);
+  $: routeEdgeIds = new Set(route?.edges.map((edge) => edge.id) || []);
 
   function portName(portId) {
     const port = portById[portId];
@@ -58,37 +63,26 @@
     return resourceById[resourceId]?.name || 'Unknown Resource';
   }
 
-  function findRoute(fromId, toId, edges, knownPorts) {
-    if (!fromId || !toId || !knownPorts[fromId] || !knownPorts[toId]) return null;
-    if (fromId === toId) return { ports: [fromId], edges: [] };
-    const adjacency = new Map();
-    for (const edge of edges) {
-      adjacency.set(edge.source_port_id, [...(adjacency.get(edge.source_port_id) || []), edge]);
-      adjacency.set(edge.target_port_id, [...(adjacency.get(edge.target_port_id) || []), edge]);
+  function faceLabel(face) {
+    if (face === 'front') return '前面';
+    if (face === 'rear') return '背面';
+    return face || '面未指定';
+  }
+
+  function chooseGraphPort(portId) {
+    if (!startPortId || endPortId) {
+      startPortId = portId;
+      endPortId = '';
+    } else if (startPortId !== portId) {
+      endPortId = portId;
     }
-    const queue = [fromId];
-    const previous = new Map([[fromId, null]]);
-    while (queue.length) {
-      const current = queue.shift();
-      if (current === toId) break;
-      for (const edge of adjacency.get(current) || []) {
-        const next = edge.source_port_id === current ? edge.target_port_id : edge.source_port_id;
-        if (previous.has(next)) continue;
-        previous.set(next, { portId: current, edge });
-        queue.push(next);
-      }
+  }
+
+  function handleGraphKeydown(event, portId) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      chooseGraphPort(portId);
     }
-    if (!previous.has(toId)) return { ports: [], edges: [] };
-    const pathPorts = [toId];
-    const pathEdges = [];
-    let cursor = toId;
-    while (cursor !== fromId) {
-      const step = previous.get(cursor);
-      pathEdges.push(step.edge);
-      cursor = step.portId;
-      pathPorts.push(cursor);
-    }
-    return { ports: pathPorts.reverse(), edges: pathEdges.reverse() };
   }
 
   function submitConnection(event) {
@@ -144,6 +138,72 @@
   </section>
 
   <section class="rounded-xl border border-line bg-white p-4">
+    <div class="flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <p class="eyebrow">Physical topology graph</p>
+        <h3 class="mt-1 text-sm font-bold">Port接続グラフ</h3>
+        <p class="mt-1 text-xs text-muted">ResourceごとにPortを配置し、ケーブルとパネル内部リンクを線で結びます。ノードを2つ選ぶと経路を追跡できます。</p>
+      </div>
+      <div class="flex gap-2 text-xs">
+        <span class="rounded-lg bg-slate-100 px-2.5 py-1.5 font-semibold text-slate-700">{graphLayout.nodes.length} Nodes</span>
+        <span class="rounded-lg bg-indigo-50 px-2.5 py-1.5 font-semibold text-indigo-700">{graphLayout.edges.length} Edges</span>
+      </div>
+    </div>
+    {#if graphLayout.nodes.length}
+      <div class="port-graph-scroll mt-4">
+        <svg
+          class="port-topology-graph"
+          viewBox={`0 0 ${graphLayout.width} ${graphLayout.height}`}
+          width={graphLayout.width}
+          height={graphLayout.height}
+          role="group"
+          aria-label="Resourceごとに配置したPortと物理接続のグラフ"
+        >
+          {#each graphLayout.groups as group (group.id)}
+            <text class="graph-resource-title" x={group.x} y={group.y} text-anchor="middle">{group.label}</text>
+            <text class="graph-resource-subtitle" x={group.x} y={group.y + 15} text-anchor="middle">{group.kind} · {group.count} Ports</text>
+          {/each}
+
+          {#each graphLayout.edges as edge (edge.key)}
+            <path class="port-graph-edge" class:internal={edge.type === 'internal'} class:route-edge={routeEdgeIds.has(edge.id)} d={edge.path}>
+              <title>{edge.label}</title>
+            </path>
+            <text class="port-graph-edge-label" x={edge.labelX} y={edge.labelY} text-anchor="middle">{edge.label}</text>
+          {/each}
+
+          {#each graphLayout.nodes as node (node.port.id)}
+            <g
+              class="port-graph-node"
+              class:connected={connectedPortIds.has(node.port.id)}
+              class:route-start={startPortId === node.port.id}
+              class:route-end={endPortId === node.port.id}
+              role="button"
+              tabindex="0"
+              aria-label={`${node.resourceName} ${node.port.port_number} ${faceLabel(node.port.face)}を経路選択`}
+              on:click={() => chooseGraphPort(node.port.id)}
+              on:keydown={(event) => handleGraphKeydown(event, node.port.id)}
+            >
+              <title>{node.resourceName} · {node.port.port_number} · {faceLabel(node.port.face)}</title>
+              <rect x={node.x} y={node.y} width={node.width} height={node.height} rx="8" />
+              <text class="graph-node-port" x={node.x + 12} y={node.y + 19}>{node.port.port_number}</text>
+              <text class="graph-node-face" x={node.x + 12} y={node.y + 35}>
+                {faceLabel(node.port.face)}{node.port.position ? ` · ${node.port.position}` : ''}
+              </text>
+            </g>
+          {/each}
+        </svg>
+      </div>
+      <div class="mt-3 flex flex-wrap items-center gap-4 text-[10px] text-muted">
+        <span class="inline-flex items-center gap-1.5"><i class="graph-legend-line"></i>外部Cable</span>
+        <span class="inline-flex items-center gap-1.5"><i class="graph-legend-line internal"></i>パネル内部リンク</span>
+        <span>Portをクリック: 始点 → 終点 → 次の始点</span>
+      </div>
+    {:else}
+      <p class="mt-4 rounded-lg bg-slate-50 py-8 text-center text-xs text-muted">グラフに表示できるPortはありません。</p>
+    {/if}
+  </section>
+
+  <section class="rounded-xl border border-line bg-white p-4">
     <div><p class="eyebrow">Physical edges</p><h3 class="mt-1 text-sm font-bold">Port間の接続</h3><p class="mt-1 text-xs text-muted">外部ケーブル接続と、パッチパネル内の前面・背面リンクを別々に表示します。</p></div>
     <div class="mt-3 space-y-2">
       {#each connections as connection (connection.id)}
@@ -181,8 +241,9 @@
     <div class="rounded-xl border border-line bg-white p-4">
       <p class="eyebrow">Patch panel</p><h3 class="mt-1 text-sm font-bold">パネル内のPortを接続</h3><p class="mt-1 text-xs text-muted">同一Resource上の前面Portと背面Portを内部リンクとして登録します。</p>
       <form class="mt-3 space-y-2" on:submit={submitPortLink}>
-        <label class="block"><span class="field-label">前面 / 接続元Port</span><select class="input" bind:value={linkSourcePortId} required><option value="">選択</option>{#each ports as port}<option value={port.id}>{portName(port.id)}</option>{/each}</select></label>
+        <label class="block"><span class="field-label">前面 / 接続元Port</span><select class="input" bind:value={linkSourcePortId} required><option value="">選択</option>{#each linkSourceOptions as port}<option value={port.id}>{portName(port.id)}</option>{/each}</select></label>
         <label class="block"><span class="field-label">背面 / 接続先Port（同一機器）</span><select class="input" bind:value={linkTargetPortId} required><option value="">選択</option>{#each linkTargetOptions as port}<option value={port.id}>{portName(port.id)}</option>{/each}</select></label>
+        <p class="text-[10px] leading-4 text-muted">Port作成時に面（front / rear）を指定してください。APIとDBでも前面から背面への接続を検証します。</p>
         <button class="btn-primary w-full" disabled={busy || !linkSourcePortId || !linkTargetPortId}>内部リンクを登録</button>
       </form>
     </div>
@@ -211,6 +272,24 @@
 
 <style>
   .port-node-card { min-width: 0; border: 1px solid #cfd7eb; border-left: 4px solid #6879d7; border-radius: 8px; background: white; padding: 9px; }
+  .port-graph-scroll { max-width: 100%; overflow: auto; border: 1px solid #e7eaf1; border-radius: 10px; background: #fbfcff; }
+  .port-topology-graph { display: block; max-width: none; }
+  .graph-resource-title { fill: #34415d; font-size: 12px; font-weight: 700; }
+  .graph-resource-subtitle { fill: #8792a7; font-size: 9px; }
+  .port-graph-edge { fill: none; stroke: #8190dc; stroke-width: 2.4; }
+  .port-graph-edge.internal { stroke: #d5a15e; stroke-dasharray: 6 4; }
+  .port-graph-edge.route-edge { stroke: #2c9b6b; stroke-width: 4; }
+  .port-graph-edge-label { fill: #66718d; stroke: #fbfcff; stroke-width: 4px; paint-order: stroke; font-size: 9px; font-weight: 600; }
+  .port-graph-node { cursor: pointer; outline: none; }
+  .port-graph-node rect { fill: #fff; stroke: #cbd4e8; stroke-width: 1.4; }
+  .port-graph-node.connected rect { stroke: #7182d5; }
+  .port-graph-node.route-start rect { fill: #e7eaff; stroke: #596ac7; stroke-width: 2.4; }
+  .port-graph-node.route-end rect { fill: #e1f4eb; stroke: #39966b; stroke-width: 2.4; }
+  .port-graph-node:focus rect { stroke: #273b9a; stroke-width: 2.8; }
+  .graph-node-port { fill: #34415d; font-size: 11px; font-weight: 700; }
+  .graph-node-face { fill: #8792a7; font-size: 9px; }
+  .graph-legend-line { display: inline-block; width: 22px; border-top: 2px solid #8190dc; }
+  .graph-legend-line.internal { border-top-style: dashed; border-color: #d5a15e; }
   .port-edge-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, .7fr) minmax(0, 1fr); align-items: center; gap: 8px; border: 1px solid #e7eaf1; border-radius: 9px; padding: 9px; }
   .port-edge-node { min-width: 0; border: 1px solid #d9dfed; border-radius: 7px; background: #f8f9ff; padding: 8px; }
   .port-edge-node b, .port-edge-node small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

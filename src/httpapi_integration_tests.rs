@@ -689,7 +689,8 @@ async fn phase1_http_api_integration() {
     assert_eq!(response.status(), StatusCode::OK);
     let patched_port = json_body(response).await;
     assert_eq!(patched_port["connector"], Value::Null);
-    assert_eq!(patched_port["position"], "front");
+    assert_eq!(patched_port["face"], "front");
+    assert_eq!(patched_port["position"], Value::Null);
     assert_eq!(patched_port["description"], "primary port");
 
     let response = request(
@@ -2183,7 +2184,13 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
 
     // Port nodes, cable edges, and an internal patch-panel pass-through form
     // a traceable multi-hop physical path.
-    async fn create_port(app: &Router, token: &str, resource_id: &str, number: &str) -> String {
+    async fn create_port(
+        app: &Router,
+        token: &str,
+        resource_id: &str,
+        number: &str,
+        face: &str,
+    ) -> String {
         let response = request(
             app,
             Method::POST,
@@ -2192,7 +2199,7 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
             Some(json!({
                 "resource_id": resource_id,
                 "port_number": number,
-                "position": "front",
+                "face": face,
                 "description": format!("Port {number}")
             })),
         )
@@ -2205,12 +2212,14 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
         json_body(response).await["id"].as_str().unwrap().to_owned()
     }
 
-    let server_nic = create_port(&app, &owner.token, &server_id, "NIC1").await;
-    let switch_uplink = create_port(&app, &owner.token, &switch_a_id, "Gi1/0/1").await;
-    let switch_downlink = create_port(&app, &owner.token, &switch_a_id, "Gi1/0/2").await;
-    let panel_front = create_port(&app, &owner.token, &patch_panel_id, "1-F").await;
-    let panel_rear = create_port(&app, &owner.token, &patch_panel_id, "1-R").await;
-    let switch_b_port = create_port(&app, &owner.token, &switch_b_id, "Gi0/1").await;
+    let server_nic = create_port(&app, &owner.token, &server_id, "NIC1", "front").await;
+    let switch_uplink = create_port(&app, &owner.token, &switch_a_id, "Gi1/0/1", "front").await;
+    let switch_downlink = create_port(&app, &owner.token, &switch_a_id, "Gi1/0/2", "front").await;
+    let panel_front = create_port(&app, &owner.token, &patch_panel_id, "1-F", "front").await;
+    let panel_rear = create_port(&app, &owner.token, &patch_panel_id, "1-R", "rear").await;
+    let panel_rear_alt = create_port(&app, &owner.token, &patch_panel_id, "2-R", "rear").await;
+    let panel_front_alt = create_port(&app, &owner.token, &patch_panel_id, "2-F", "front").await;
+    let switch_b_port = create_port(&app, &owner.token, &switch_b_id, "Gi0/1", "front").await;
 
     let mut cable_ids = Vec::new();
     for label in ["server-to-switch", "switch-to-panel", "panel-to-switch"] {
@@ -2229,7 +2238,7 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
     let physical_connections = [
         (&server_nic, &switch_uplink, &cable_ids[0]),
         (&switch_downlink, &panel_front, &cable_ids[1]),
-        (&panel_rear, &switch_b_port, &cable_ids[2]),
+        (&panel_rear_alt, &switch_b_port, &cable_ids[2]),
     ];
     for (source, target, cable) in physical_connections {
         let response = request(
@@ -2266,6 +2275,44 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
 
     let response = request(
         &app,
+        Method::PATCH,
+        &format!("/api/v1/port-links/{panel_link_id}"),
+        Some(&owner.token),
+        Some(json!({ "description": "front-to-rear pass-through" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["description"],
+        "front-to-rear pass-through"
+    );
+
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/port-links/{panel_link_id}"),
+        Some(&owner.token),
+        Some(json!({ "target_port_id": panel_rear_alt })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/port-links/{panel_link_id}"),
+        Some(&owner.token),
+        Some(json!({ "target_port_id": panel_front_alt })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "a PortLink target must be a rear-facing Port"
+    );
+
+    let response = request(
+        &app,
         Method::POST,
         "/api/v1/port-links",
         Some(&owner.token),
@@ -2279,8 +2326,21 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
     assert_eq!(
         response.status(),
         StatusCode::CONFLICT,
-        "reverse duplicate PortLink is rejected"
+        "a patch-panel PortLink must retain front-to-rear orientation"
     );
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/port-links",
+        Some(&owner.token),
+        Some(json!({
+            "source_port_id": panel_front,
+            "target_port_id": panel_rear_alt,
+            "kind": "patch_panel_through"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let response = request(
         &app,
         Method::POST,
@@ -2297,6 +2357,49 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
         response.status(),
         StatusCode::CONFLICT,
         "internal PortLinks must stay within one Resource"
+    );
+
+    let direct_invalid_link = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO port_links (tenant_id, source_port_id, target_port_id, kind) VALUES ($1, $2, $3, 'patch_panel_through')",
+            vec![
+                owner.tenant_id.into(),
+                Uuid::parse_str(&panel_front).unwrap().into(),
+                Uuid::parse_str(&panel_front_alt).unwrap().into(),
+            ],
+        ))
+        .await;
+    assert!(
+        direct_invalid_link.is_err(),
+        "PostgreSQL must reject a PortLink whose target face is not rear"
+    );
+    let response = request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/ports/{panel_rear_alt}"),
+        Some(&owner.token),
+        Some(json!({ "face": "front" })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "the API must not allow a linked rear Port to change to front"
+    );
+    let direct_invalid_face_update = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE ports SET face='front' WHERE tenant_id=$1 AND id=$2",
+            vec![
+                owner.tenant_id.into(),
+                Uuid::parse_str(&panel_rear_alt).unwrap().into(),
+            ],
+        ))
+        .await;
+    assert!(
+        direct_invalid_face_update.is_err(),
+        "PostgreSQL must protect a Port face referenced by an existing PortLink"
     );
 
     let response = request(
@@ -2337,9 +2440,17 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(panel_ports.len(), 2);
-    assert!(panel_ports.iter().any(|port| port["port_number"] == "1-F"));
-    assert!(panel_ports.iter().any(|port| port["port_number"] == "1-R"));
+    assert_eq!(panel_ports.len(), 4);
+    assert!(
+        panel_ports
+            .iter()
+            .any(|port| port["port_number"] == "1-F" && port["face"] == "front")
+    );
+    assert!(
+        panel_ports
+            .iter()
+            .any(|port| port["port_number"] == "1-R" && port["face"] == "rear")
+    );
     let response = request(
         &app,
         Method::DELETE,
