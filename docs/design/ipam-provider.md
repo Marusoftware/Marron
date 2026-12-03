@@ -250,7 +250,7 @@ pub trait IpamProvider: Send + Sync {
     async fn list_assignments(
         &self,
         request: AssignmentQuery,
-    ) -> Result<Vec<IpamAssignment>, IpamError>;
+    ) -> Result<Vec<IpAssignment>, IpamError>;
     async fn synchronize(
         &self,
         request: IpamSyncRequest,
