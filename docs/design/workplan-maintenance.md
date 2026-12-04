@@ -84,7 +84,7 @@ Task is the checklist / coordination record for a Manual, Automated, or Verifica
 
 Operations remains the authority for target pinning, Adapter capability checks, Plan digest, Preview preconditions, Approval, Resource locks, Apply, Verify, and Rollback. Task records the work-level purpose and result and must not reproduce those execution responsibilities.
 
-Task dependencies belong to one WorkPlan. Reject self-edges and any edge that creates a cycle; serialize graph edits by locking the WorkPlan and verify acyclicity transactionally.
+Task dependencies belong to one WorkPlan. Reject self-edges and any edge that creates a cycle; serialize graph edits by locking the WorkPlan and verify acyclicity transactionally. `succeeded` is the only default satisfying outcome. Optional `skipped` Tasks satisfy a successor only when that edge explicitly opts in; `failed`, `cancelled`, and `indeterminate` block successors. Required skips need a reason, a distinct Policy-authorized approver, and a separate completion exception; Verification Tasks cannot be skipped. Keep immutable per-execution Task attempts rather than overwriting evidence on retry.
 
 ### 4.4 Progress
 
@@ -101,7 +101,8 @@ Proposed states: `draft`, `planned`, `in_progress`, `verification`, `completed`,
 - Verification is used only when required Verification Tasks exist.
 - Completion requires required Tasks and verification to finish, Maintenance to be ended/cancelled, no linked Job to remain running/retry-waiting/indeterminate, and a result to be recorded.
 - Exceptions for incomplete required Tasks need an explicit reason, Audit record, and the appropriate existing Policy authorization.
-- Suspended and Failed retain Protection until an explicit resume or close-out action. Failed may be explicitly re-planned. Cancelled and Completed are terminal; create a new WorkPlan for renewed work.
+- Suspended and Failed retain Protection. Cancelled does not release any Request or implicitly cancel Maintenance; Active / Interrupted Maintenance continues to own and retain its separate Protection. Draft / Planned WorkPlan Requests default to pending activation, while Scheduled / Confirmation Pending Maintenance Requests remain pending until explicit start.
+- A separate audited close-out lists each owner Request and explicitly releases or retains it. WorkPlan completion releases only its own Requests as part of an explicit completion close-out; a status change alone never releases Protection. Cancelled and Completed remain terminal; create a new WorkPlan for renewed work.
 
 WorkPlan status never implies Maintenance status or Effective Protection.
 
@@ -113,7 +114,7 @@ Proposed states include `scheduled`, `confirmation_pending`, `active`, `interrup
 
 At the planned time, a due transition moves the record to confirmation-pending and creates a notification event. It does not start Maintenance or activate its Protection. The notification being delivered/read is not confirmation.
 
-**Proposed:** one designated responsible assignee confirms. If that person changes before activation, invalidate the pending confirmation and require the newly responsible assignee to confirm. An overdue reservation remains pending until explicitly confirmed, rescheduled, or closed; no automatic expiry window is selected initially. An authorized emergency immediate-start path records a reason and actor and still checks Operation locks. Maintenance may end before its parent WorkPlan completes.
+**Proposed:** one designated responsible assignee confirms. If that person changes before activation, invalidate the pending confirmation and require the newly responsible assignee to confirm. An overdue reservation remains pending until explicitly confirmed, rescheduled, or closed; no automatic expiry window is selected initially. An authorized emergency immediate-start path records a reason and actor and still checks Operation locks. During Active Maintenance, a Policy-authorized assignment change becomes effective only after the new responsible assignee explicitly accepts. A pending handover leaves the former responsible person accountable; if disabled, another Resource-scoped `maintenance:end`-authorized Principal may close Maintenance with reason and Audit, or initiate an emergency handover that the new person must accept. WorkPlan completion / close-out is blocked while an Active / Interrupted Maintenance handover remains pending. Maintenance may end before its parent WorkPlan completes.
 
 ## 7. Proposed Protection Request and Effective Protection
 
@@ -121,7 +122,7 @@ At the planned time, a due transition moves the record to confirmation-pending a
 
 A Protection Request is an independently owned request for one Resource, with Tenant, Resource, owner, kind/policy snapshot, reason/details, creator, effective/expiry times, release attribution, state, and timestamps.
 
-**Recommended owner design:** a typed owner registry with explicit nullable FK columns for WorkPlan, Maintenance, and an independent manual-protection source, plus an XOR CHECK that requires exactly one owner and matches the owner kind. Every FK is composite and same-Tenant. Adding Incident / Automation / Plugin owners later requires an explicit migration. This is preferred over repeated owner-specific request tables because it retains one Request model; it is safer than an unconstrained polymorphic FK because PostgreSQL can enforce ownership.
+**Proposed owner design:** exactly one typed Owner Registry row per Protection Request (1:1), not one registry row per WorkPlan. A WorkPlan protecting several Resources gets one Owner Registry row / Request per Resource. The Request has a non-null same-Tenant composite FK to the Owner Registry and `UNIQUE (tenant_id, protection_owner_id)`; a deferred constraint trigger rejects a registry row without its Request. A CHECK couples `owner_kind` to exactly one populated typed FK (WorkPlan, Maintenance, or manual source), with composite same-Tenant FKs and ON DELETE RESTRICT. A single manual source may group multiple Requests, but still has one registry row per Request. Never use free `owner_type + owner_id`. Additional owner kinds require a Core migration.
 
 ### 7.2 Effective Protection
 
@@ -148,9 +149,11 @@ The `None / Soft / Strict / Custom` vocabulary is not Accepted. Policy snapshots
 
 ### 7.4 Concurrency and Operations safety
 
-All Protection mutations and Operation Apply acquisition must serialize through the same Resource row lock. Lock multiple Resource rows in stable UUID order. While holding the Resource locks, the transaction validates Tenant scope, checks current Operation locks, evaluates the latest active Requests, and then performs the corresponding request or Operation Run/lease mutation.
+Use one PostgreSQL Resource row lock as the serialization gate for Protection create / activate / release, Maintenance start / end, WorkPlan close-out, and Operations. Lock multi-Resource sets in ascending UUID order. The proposed global order is WorkPlan -> Maintenance -> Task / dependency -> Operations Plan -> Job / Attempt lease -> Resource -> Protection Owner Registry -> Protection Request -> Operation Run / persisted Operations Resource lock. Use READ COMMITTED, read Effective Protection in a fresh statement after the Resource lock, and use PostgreSQL `clock_timestamp()` for expiry.
 
-This preserves the current race protection: Protection creation fails while an Operation Run holds an unexpired Resource lock; Apply fails when Protection exists. A separate preflight read is not an authorization decision. Effective Protection must be checked in the same transaction as acquiring the Operation Run lock.
+Operations Plan creation locks its targets before checking Protection; Preview locks Plan then Resources; Apply / Verify / Rollback lock Plan then Resources and use the same authoritative Effective Protection evaluator before acquiring Operation Run / persisted Resource-lock records. If Protection wins the Resource lock, Apply waits and then denies; if Apply wins, it commits the Resource lock and subsequent Protection creation conflicts. No Adapter / external API runs inside the transaction. Retry deadlock / serialization failures at most three times with the same idempotency key, only before any external start.
+
+Job Lease and Operations Resource lock are separate: Job Lease fences Worker ownership; Operations Resource lock serializes infrastructure mutation. A mutating Job must check the lease, Resource set, Effective Protection, Operation lock, and external-start marker in one transaction. PR #6 does not yet supply this atomic boundary.
 
 ## 8. WorkPlan conflict detection
 
@@ -194,20 +197,36 @@ Down migration must refuse to proceed if requests are not representable in the o
 
 ## 12. Open questions
 
-These remain Proposed or Draft and are not Accepted:
+Unresolved items are classified by when they must be decided. Proposals in this document are not silently promoted to Accepted.
 
-1. Does a later release need a shared Managed Object Identity after multiple non-Resource target kinds exist?
-2. Which additional owner types (Incident / Automation / Plugin) should be supported in the initial Protection owner registry?
-3. What is the final Protection action vocabulary and who may author custom policy snapshots?
-4. Should a proven read-only Operations Verify path be allowed during Protection? Current behavior denies it.
-5. Should Rollback ever have an emergency override, and what approval/evidence is required?
-6. Does every completion exception require a second approver, or should existing Resource Policy decide?
-7. Should the durable WorkPlan timeline be a dedicated event table or a projection over domain events and Audit?
-8. What warning retention/acknowledgement lifetime is required?
-9. What is the exact Outbox event envelope, retention, ordering, and external provider credential model?
-10. What evidence attachment storage and retention/privacy policy is required?
-11. What scheduler ownership/HA model is needed beyond idempotent PostgreSQL transitions?
-12. Does a future WorkPlan approval add value beyond the existing Operation Plan approval?
+### A. Must be settled before Phase 3.2 implementation
+
+- Final SQL and deferred-trigger implementation for the Owner Registry / Request 1:1 invariant and typed owner CHECK / same-Tenant FK constraints.
+- Initial owner-kind set and manual source grouping / close-out semantics.
+- Exact Protection action vocabulary and immutable policy snapshot.
+- Task-attempt / evidence persistence and required-skip / completion-exception approval contract.
+- Maintenance handover history schema and Policy action mapping.
+- Resource / Operation Run lock integration, isolation level, and race tests.
+- Legacy Protection backfill attribution, compatibility barrier, and safe Down-migration refusal conditions.
+
+### B. Can be decided during Phase 3.2 implementation
+
+- API envelope, pagination, field names, OpenAPI details, and unresolved-Protection search presentation.
+- UI labels / grouping / filters and conflict-warning display.
+- Outbox envelope and notification provider details, warning retention, and acknowledgement expiry.
+- Timeline storage choice between dedicated WorkPlan events and an Audit-backed projection, provided immutable business history is preserved.
+- Evidence attachment storage / retention details within the security boundary.
+- Late-confirmation stale-window warning and bounded Task type validation helper.
+
+### C. Defer until a future extension
+
+- Additional Incident / Automation / Plugin Protection owner types.
+- Non-Resource target kinds and any decision to introduce a shared Managed Object Identity.
+- Chat / Calendar integrations, Plugin workflow actions, and Plugin Runtime.
+- Core HA, multi-region coordination, Jam P2P, and external fencing.
+- Read-only Verify exception, emergency Rollback override, or separate WorkPlan approval workflow.
+
+The first release continues to omit a combined Hybrid progress number and automatic Maintenance stale timeout.
 
 ## 13. Related documents and code
 
