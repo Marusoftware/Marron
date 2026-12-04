@@ -275,7 +275,7 @@ WorkPlan status is never used as a proxy for Maintenance status or Effective Pro
 | in_progress | suspended | Explicit pause, safety issue, dependency failure, or uncertain external effect. Preserve Protection. |
 | in_progress | failed | Known terminal failure recorded with result and reason. Preserve Protection pending close-out. |
 | in_progress | cancelled | Explicit cancellation after Task / Job cancellation handling and close-out review. |
-| verification | completed | Required verification Tasks pass, Maintenance records are ended, no Task Job is running or Indeterminate, completion result is recorded. |
+| verification | completed | Required verification Tasks pass, every linked Maintenance is terminal (`completed`, `cancelled`, or `missed`), no Task Job is running or Indeterminate, completion result is recorded. |
 | verification | suspended / failed / cancelled | Same explicit reason and safety handling as in_progress. |
 | suspended | in_progress | Blockers resolved; every Indeterminate Job resolved; actor has resume permission; record resume event and actual continuation. |
 | suspended | failed / cancelled | Explicit close-out with reason. Do not implicitly release protection. |
@@ -309,7 +309,7 @@ Normal completion requires:
 - all required Manual and Automated Tasks succeeded;
 - all required Verification Tasks succeeded;
 - all dependency edges satisfied;
-- every linked Maintenance ended or cancelled;
+- every linked Maintenance is terminal (`completed`, `cancelled`, or `missed`);
 - no linked Job is running, retry_waiting, or Indeterminate;
 - a result summary is recorded;
 - an explicit close-out decision exists for every WorkPlan-owned Protection Request. The normal completed path may release those Requests in the same transaction as the explicit close-out command, but a status assignment by itself never releases Protection. Any unresolved work or retained Request prevents ordinary completion.
@@ -513,7 +513,7 @@ During a pending handover, the current responsible person may end Maintenance. A
 
 If the previous responsible Principal is disabled or removed, do not silently assign a replacement. An already Policy-authorized Principal may initiate an emergency handover with a mandatory reason; the new responsible person must still accept. If no one can accept, any Principal with Resource-scoped `maintenance:end` may explicitly end / cancel the Maintenance with a reason and Audit event. This provides a safe escape path without adding a global administrator role. No handover event releases Protection.
 
-Maintenance may end before its WorkPlan completes. This is expected when the maintenance window closes but follow-up Tasks or verification continue. WorkPlan completion requires all linked Maintenance records to be explicitly ended or cancelled and all handover requests resolved.
+Maintenance may end before its WorkPlan completes. This is expected when the maintenance window closes but follow-up Tasks or verification continue. WorkPlan completion requires all linked Maintenance records to be terminal (`completed`, `cancelled`, or `missed`) and all handover requests resolved.
 
 ### 6.4.1 Active Maintenance handover
 
@@ -559,7 +559,7 @@ Proposed protection_requests fields:
 
 Use a composite (tenant_id, resource_id) FK to resources and composite Tenant FKs for Principal references. Requests are retained after release for accountability. Expiry makes a request ineffective as soon as expires_at <= PostgreSQL `clock_timestamp()`; a background sweeper may append the expiry event and update status, but Apply must not depend on the sweeper running.
 
-WorkPlan-owned Requests created while a WorkPlan is Draft / Planned default to `pending_activation` and are not effective until an explicit, authorized activation command. WorkPlan state changes do not activate them. Maintenance-owned Requests for Scheduled / Confirmation Pending Maintenance also remain pending and become active only in the confirmed Maintenance-start transaction. Active Maintenance Requests remain active while Interrupted; only explicit Maintenance completion / cancellation close-out releases them. Manual Requests retain their independent API lifecycle.
+WorkPlan-owned Requests created while a WorkPlan is Draft / Planned default to `pending_activation` and are not effective until an explicit, authorized activation command. WorkPlan state changes do not activate them. A WorkPlan-level API may create the pending Request and a separate owner-scoped activation command makes it effective; the activation command is serialized through the Resource row lock. Maintenance-owned Requests for Scheduled / Confirmation Pending Maintenance also remain pending and become active only in the confirmed Maintenance-start transaction. Active Maintenance Requests remain active while Interrupted; only explicit Maintenance completion / cancellation close-out releases them. Manual Requests retain their independent API lifecycle.
 
 ### 7.2 Owner identity, cardinality, and relational constraints
 
@@ -567,16 +567,18 @@ Use one `protection_request_owners` row for each `protection_requests` row. The 
 
 - `protection_requests.protection_owner_id` is NOT NULL and has a same-Tenant composite FK to `protection_request_owners(tenant_id,id)`.
 - Add `UNIQUE (tenant_id, protection_owner_id)` on `protection_requests`. Together with the Owner Registry primary/unique key, this enforces at most one Request per Owner Registry row (1:1).
-- Every Owner Registry row must have exactly one Request. Use a DEFERRABLE INITIALLY DEFERRED constraint trigger on Owner Registry insertion/update to verify that the matching Request exists at commit. Keep the Request FK non-null so a Request without an Owner Registry row is impossible. A periodic invariant query can additionally report any orphan Owner row during migration / health checks.
+- Every Owner Registry row must have exactly one Request. Use DEFERRABLE INITIALLY DEFERRED constraint triggers on both Owner Registry and Request INSERT / UPDATE / DELETE to verify the pair exists at commit. Keep the Request FK non-null so a Request without an Owner Registry row is impossible; the reverse trigger prevents a Request DELETE / re-parent from leaving an orphan Owner Registry row. A periodic invariant query can additionally report any orphan Owner row during migration / health checks.
 - Do not physically delete either row. Release, expiry, revocation, and archive are status / timestamp changes. The Request FK uses ON DELETE RESTRICT. If retention policy ever permits physical deletion, remove the pair in a dedicated reviewed transaction with a deferred reverse constraint; never cascade.
 - A single WorkPlan or Maintenance that protects several Resources has several Owner Registry rows—one per Resource Request—and each row points to the same WorkPlan / Maintenance ID. Do not create one Registry row per WorkPlan and attach multiple Resource Requests to it.
 - A manual source may be shared as the logical source for several manual Requests, but it still has one distinct Owner Registry row per Request. The manual source is not itself the 1:1 Request registry.
 
 Proposed `protection_request_owners` fields:
 
-- `tenant_id, id, owner_kind`;
+- `tenant_id NOT NULL, id, owner_kind TEXT NOT NULL`;
 - nullable `work_plan_id, maintenance_id, manual_protection_source_id`;
 - `created_at`.
+
+The Owner Registry primary key is `(tenant_id,id)`; `owner_kind` and `tenant_id` are NOT NULL so a SQL CHECK cannot pass through UNKNOWN when the discriminator is absent. All parent tables expose a unique `(tenant_id,id)` key for the composite references.
 
 Use a DB CHECK that couples the discriminator and the one populated FK, for example:
 
@@ -797,9 +799,10 @@ All commands that may be retried by a client should accept an idempotency key or
 Reuse the existing default-deny Policy engine. Candidate action names include:
 
 - workplans:read, workplans:write, workplans:assign, workplans:start, workplans:suspend, workplans:resume, workplans:complete, workplans:complete_override;
-- workplans:task_start, workplans:task_update, workplans:task_verify;
-- maintenance:read, maintenance:schedule, maintenance:start, maintenance:start_immediately, maintenance:end;
-- operations:protect and a separately reviewed operations:protection_override.
+- workplans:task_start, workplans:task_update, workplans:task_verify, workplans:task_skip, workplans:task_skip_required;
+- workplans:protection_activate, workplans:protection_close_out;
+- maintenance:read, maintenance:schedule, maintenance:start, maintenance:start_immediately, maintenance:handover, maintenance:end;
+- operations:protect, operations:protection_release, and a separately reviewed operations:protection_override.
 
 These are Proposed action identifiers, not fixed roles. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
 
@@ -845,6 +848,8 @@ The paths below are a Proposed outline. Exact response envelopes, pagination, an
 | POST /api/v1/work-plans/{id}/complete | Complete with guard checks and optional authorized exception records. |
 | POST /api/v1/work-plans/{id}/assignments | Add or change assignment. |
 | POST /api/v1/work-plans/{id}/targets | Add typed Resource target. |
+| POST /api/v1/work-plans/{id}/protection-requests | Create a WorkPlan-owned pending Protection Request for one Resource. |
+| POST /api/v1/work-plans/{id}/protection-requests/{request_id}/activate | Explicitly activate a pending WorkPlan-owned Request under Resource serialization. |
 | POST /api/v1/work-plans/{id}/tasks | Add Task and dependency edges. |
 | POST /api/v1/work-plans/{id}/tasks/{task_id}/skip | Skip an optional Task or submit the separately authorized / approved required-Task waiver. Verification Tasks cannot be skipped. |
 | PATCH /api/v1/work-plans/{id}/tasks/{task_id} | Edit Task details allowed by Task state. |
@@ -1031,7 +1036,7 @@ The following are intentionally not all resolved. Classifications distinguish it
 
 ### A. Must be settled before Phase 3.2 implementation starts
 
-1. Final SQL shape for the Owner Registry / Request 1:1 constraint trigger, including its behavior under migration rollback and any future retention / legal-erasure exception.
+1. Final SQL shape for bidirectional Owner Registry / Request 1:1 constraint triggers, including their behavior under migration rollback and any future retention / legal-erasure exception.
 2. Exact closed owner-kind set for the first migration (`work_plan`, `maintenance`, `manual`) and the lifecycle contract for grouping multiple manual Requests under one `manual_protection_source`.
 3. Final initial Protection action vocabulary and immutable policy-snapshot format. The deny-monotonic aggregate and shared evaluator are Proposed, not a user-accepted policy vocabulary.
 4. Exact Task attempt / evidence table shape and retention rules, including whether a manual Task can be re-opened after a confirmed success.
