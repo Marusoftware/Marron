@@ -86,11 +86,15 @@ Operations remains the authority for target pinning, Adapter capability checks, 
 
 Task dependencies belong to one WorkPlan. Reject self-edges and any edge that creates a cycle; serialize graph edits by locking the WorkPlan and verify acyclicity transactionally. `succeeded` is the only default satisfying outcome. Optional `skipped` Tasks satisfy a successor only when that edge explicitly opts in; `failed`, `cancelled`, and `indeterminate` block successors. Required skips need a reason, a distinct Policy-authorized approver, and a separate completion exception; Verification Tasks cannot be skipped. Keep immutable per-execution Task attempts rather than overwriting evidence on retry.
 
+**Proposed Phase 3.2-A implementation contract:** Manual and Verification Tasks create append-only Attempts. Closed Attempts and their Evidence references cannot be edited or deleted; re-opening a succeeded Manual Task requires an explicit authorized command and creates a new Attempt. A real-world result that cannot be confirmed remains `indeterminate` until a separate resolution record records `succeeded`, `failed`, or `not_applied`. Optional Task skip is a single authorized decision; Required Task skip requires a second distinct Policy-authorized Principal. A Required skipped Task remains unsatisfied and needs a separate audited Completion Exception; Verification Tasks cannot be skipped or waived. Evidence is reference-only in this slice (same-Tenant Operation Run reference or validated HTTPS URI); local paths and uploads are not accepted. Automated Tasks may be stored as plans but cannot execute while PR #6 remains unmerged. These are Proposed technical contracts, not additional Accepted product policies.
+
 ### 4.4 Progress
 
 Keep Task-derived progress and manual progress as separate values. Manual changes record actor, timestamp, old/new value, and reason. In Hybrid mode show both.
 
 **Proposed:** do not persist or display a single combined Hybrid number in the first release. A 50/50 mean, weighted mean, and maximum were compared in the detailed specification; each implies a policy about evidence quality. If a summary is later required, a 50/50 mean may be considered as display-only and must never drive lifecycle transitions.
+
+For Phase 3.2-A, Task-derived progress counts only succeeded Required Tasks using their configured weights; Optional Tasks do not change the figure, and the value is null when no Required Tasks exist. Manual progress is stored independently with actor, time, old/new values, and reason. Hybrid exposes both values without an aggregate.
 
 ## 5. Proposed WorkPlan lifecycle
 
@@ -199,17 +203,17 @@ Down migration must refuse to proceed if requests are not representable in the o
 
 Unresolved items are classified by when they must be decided. Proposals in this document are not silently promoted to Accepted.
 
-### A. Must be settled before Phase 3.2 implementation
+### A. Settled before Phase 3.2-A implementation
 
-- Final SQL and deferred-trigger implementation for the Owner Registry / Request 1:1 invariant and typed owner CHECK / same-Tenant FK constraints.
-- Initial owner-kind set and manual source grouping / close-out semantics.
-- Exact Protection action vocabulary and immutable policy snapshot.
-- Task-attempt / evidence persistence and required-skip / completion-exception approval contract.
-- Maintenance handover history schema and Policy action mapping.
-- Resource / Operation Run lock integration, isolation level, and race tests.
-- Legacy Protection backfill attribution, compatibility barrier, and safe Down-migration refusal conditions.
+The Phase 3.2-A technical contract is described in Sections 4–5 and the detailed specification. It includes Resource-only typed targets, same-Tenant composite FKs, WorkPlan / Task lifecycle and version rules, serialized DAG edits, append-only Attempts / Evidence / skip decisions / Completion Exceptions / progress / Domain History, separate Task and Manual progress, default-deny Policy, transactional Audit, and no Job or Outbox dependency in this slice. These remain Proposed design details and do not change the Accepted policy table.
 
-### B. Can be decided during Phase 3.2 implementation
+### B. Must be implemented / tested in a follow-on slice
+
+- Phase 3.2-B: reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, immutable action snapshots, Effective Protection aggregation, owner-scoped release, legacy backfill, compatibility barrier, and non-lossy Down refusal.
+- Phase 3.2-C: Maintenance lifecycle, explicit start confirmation, emergency start, schedule and handover history, new-assignee acceptance, and Policy action mapping.
+- Phase 3.2-D: Task-to-Job linkage only after PR #6 merges, with an atomic Job Lease / Resource lock / Effective Protection / external-start boundary before mutation-capable Automated Tasks are enabled.
+
+### C. May be decided during implementation or deferred to a future extension
 
 - API envelope, pagination, field names, OpenAPI details, and unresolved-Protection search presentation.
 - UI labels / grouping / filters and conflict-warning display.
@@ -218,7 +222,7 @@ Unresolved items are classified by when they must be decided. Proposals in this 
 - Evidence attachment storage / retention details within the security boundary.
 - Late-confirmation stale-window warning and bounded Task type validation helper.
 
-### C. Defer until a future extension
+Future extensions include:
 
 - Additional Incident / Automation / Plugin Protection owner types.
 - Non-Resource target kinds and any decision to introduce a shared Managed Object Identity.

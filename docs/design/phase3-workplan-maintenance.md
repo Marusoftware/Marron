@@ -1,6 +1,6 @@
 # Phase 3.2 — WorkPlan, Maintenance, and Protection Design
 
-**Document status:** Proposed implementation specification built on Accepted product policies. No Phase 3.2 code or migration is included in this design PR.
+**Document status:** Proposed implementation specification built on Accepted product policies. The Phase 3.2-A WorkPlan / Manual Task contract is resolved for implementation; follow-on Protection and Maintenance contracts remain Proposed. No Phase 3.2 code or migration is included in this design PR.
 **Reviewed:** 2026-12-04
 **Main baseline:** `a1a62e4976e43a61443d49176ae58d8253744c45` (2026-12-03 Phase 2 integration).
 **Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6), head `78a70181ca58959042147b474fb3f8ffe70e333e`, is Open / Draft and not merged.
@@ -379,6 +379,25 @@ The Task row represents its current business state, not an execution log. Persis
 
 Manual Tasks are completed by an authorized action that records result/evidence and actor/time. Verification Tasks require their configured verification confirmation and cannot be silently waived. Task lifecycle and dependency mutations lock the parent WorkPlan and serialize graph edits for that WorkPlan.
 
+For Phase 3.2-A, an Automated Task is persisted as `pending` with `execution_available=false` in the API representation. Its `start` command returns a conflict explaining that no approved executor is installed. It must not create an Attempt, become `running`, or invoke a local queue. A required Automated Task therefore prevents ordinary WorkPlan completion until a later Job adapter can execute it.
+
+Manual and Verification Tasks use one Attempt table. Starting either creates the next monotonically numbered Attempt and moves the Task to `running`. An Attempt is inserted once as `running` and may be closed exactly once with a terminal outcome; its identity, actor, start time, and terminal result are immutable after closure. A database trigger rejects deletion or mutation of a terminal Attempt. Re-execution creates a new Attempt and never edits earlier results.
+
+Manual Task re-opening is explicit. An authorized `workplans:task_reopen` command with a reason may move a previously `succeeded` Task back to `pending` only while its WorkPlan is not `completed` or `cancelled`. The previous successful Attempt and Evidence remain intact. Dependents whose predecessor is reopened become derived-blocked until that predecessor succeeds again. Failed or cancelled Tasks may be started again through a new Attempt after an explicit restart decision. An Indeterminate Attempt must first be resolved to a known outcome; a confirmed non-application may return the Task to `pending` for a deliberate new Attempt. A WorkPlan that is already completed or cancelled is immutable; follow-up work uses a new WorkPlan.
+
+An authorized manual completion may explicitly record `indeterminate` when the actor cannot establish whether the real-world action took effect. That Attempt remains Indeterminate and blocks dependents and WorkPlan close-out. A separate `workplans:task_resolve` command records the resolver, reason, and confirmed outcome (`succeeded`, `failed`, or `not_applied`) as a new immutable resolution record. It never rewrites the Attempt. `not_applied` returns the Task to `pending` only after the resolution is committed; it does not silently start another Attempt. Automated Indeterminate outcomes remain owned by the future Job integration.
+
+Evidence in Phase 3.2-A is reference-only. Each Evidence record belongs to one Attempt and is append-only. Supported references are a same-Tenant `operation_runs` record or a validated external HTTPS URI with a bounded label. The API never fetches an external URI and never accepts local filesystem paths or uploaded bytes. Reading Evidence requires `workplans:read`; an Operation Run's result remains subject to the existing Operations read authorization. Attachment storage, richer external evidence providers, and configurable retention are later extensions. Normal lifecycle operations do not delete Attempts or Evidence; they are retained with WorkPlan history. A tenant retention / legal-erasure policy must be designed separately before physical erasure is enabled.
+
+### 5.1.1 Skip approval and Completion Exception contract
+
+- An Optional non-Verification Task can be skipped immediately by a Principal granted `workplans:task_skip`, with a non-empty reason. It is recorded as `skipped`, never `succeeded`.
+- A Required Task skip is a two-step waiver. A Principal granted `workplans:task_skip_required` creates a pending skip request with a reason. A different Principal, independently granted `workplans:task_skip_required_approve`, approves or rejects it. The database enforces `requested_by_principal_id <> decided_by_principal_id`. Approval changes the Task to `skipped`; it does not make it complete.
+- Verification Tasks cannot be skipped, including through the required-skip path. If verification is no longer applicable, a not-yet-started plan amendment must withdraw the Task with history; after work starts, the Verification Task remains a completion gate.
+- Only an Optional skipped predecessor may satisfy a dependency edge, and only when that edge has `allow_skipped_predecessor=true`. A Required skipped Task never satisfies a dependency. `failed`, `cancelled`, and `indeterminate` never satisfy an edge.
+- A Required skipped Task still blocks ordinary WorkPlan completion. A separate `workplans:complete_override` command must create an immutable Completion Exception identifying each waived Task and recording actor, reason, and time. The Task remains `skipped`; no exception rewrites it to `succeeded`. Completion Exception cannot waive a Verification Task, a running / Indeterminate Attempt, a non-terminal Maintenance record, or unresolved Protection close-out.
+- Skip requests, decisions, Completion Exceptions, and resulting Task / WorkPlan state changes each append Domain History and Audit records in the same transaction. A required skip approval is not a global role; both principals need the corresponding default-deny Policy grants.
+
 ### 5.2 Automated Tasks and Job linkage
 
 Automated Task does not execute code itself. It references a Task kind and a validated payload accepted by a registered handler.
@@ -442,6 +461,8 @@ The atomic transaction is an implementation prerequisite, not a feature that PR 
 - Manual Task cancellation records whether work had started and the known result. Unknown results become Indeterminate.
 - An Indeterminate Job blocks Task dependents and WorkPlan close-out until it is resolved. Confirmed success projects to succeeded; confirmed non-application may permit a new execution after an explicit restart decision; unresolved or risk-acknowledged replay does not erase prior attempts.
 - Completion confirmation, work notes, and evidence references are immutable history entries or append-only events; do not rewrite previous evidence.
+
+The Phase 3.2-A migration reserves the Attempt / Evidence structure without a Job FK. Its numbered migration is `0018` so the unmerged PR #6 migrations `0016` and `0017` remain available when that PR is later merged. Phase 3.2-A does not add Outbox tables or notification workers: no external delivery is needed for this manual-only slice. WorkPlan Domain History and the existing Audit Event are written in the same transaction. A later Outbox integration must append its envelope in the same transaction as the state change and deliver only after commit.
 
 ## 6. Maintenance model and lifecycle
 
@@ -523,6 +544,8 @@ While acceptance is pending, the current responsible person remains accountable 
 
 Handover history must include old/new Principal IDs, initiator, authorizing Policy action, request / acceptance times, accepted-by Principal, reason, Resource / WorkPlan / Maintenance IDs, assignment snapshot, emergency flag, and effective time.
 
+This is the Proposed Phase 3.2-C contract. A pending handover never changes the current responsible assignment or Protection owner. Acceptance by the proposed responsible Principal is the only event that makes the handover effective. If the former Principal is disabled, the emergency path still requires acceptance; a separately Policy-authorized `maintenance:end` action remains available to close the Maintenance safely. Phase 3.2-A creates no Maintenance or handover tables.
+
 ### 6.5 Emergency immediate start
 
 Provide a dedicated immediate-start command. It must not be represented as an ordinary scheduled confirmation.
@@ -572,13 +595,19 @@ Use one `protection_request_owners` row for each `protection_requests` row. The 
 - A single WorkPlan or Maintenance that protects several Resources has several Owner Registry rows—one per Resource Request—and each row points to the same WorkPlan / Maintenance ID. Do not create one Registry row per WorkPlan and attach multiple Resource Requests to it.
 - A manual source may be shared as the logical source for several manual Requests, but it still has one distinct Owner Registry row per Request. The manual source is not itself the 1:1 Request registry.
 
+The reciprocal existence invariant is fixed as a database invariant: both tables carry a non-null, unique, same-Tenant composite FK to the other (`protection_requests.protection_owner_id` and `protection_request_owners.protection_request_id`), and both FKs are `DEFERRABLE INITIALLY DEFERRED`. A deferred constraint trigger on each table additionally validates reciprocal identity and Request / Owner Resource parity at commit. This allows the pair to be inserted in either order in one transaction while rejecting a half-pair at commit. The two unique constraints enforce one-to-one cardinality in both directions. This is the chosen Phase 3.2-B schema contract; the exact trigger SQL is implemented and tested in that slice.
+
+The initial Owner Registry root set is closed to `work_plan`, `maintenance`, and `manual`. A manual source is a durable grouping root; a migration backfill creates one source per legacy row unless an explicit same-Tenant grouping can be proven from durable data. The old `human_work` / `maintenance` kind is not proof of a WorkPlan or Maintenance owner. Additional owner kinds require a Core migration and new typed FK / CHECK branch.
+
+Normal lifecycle operations never physically delete Owner Registry or Request records. WorkPlan archive, Principal disablement, release, expiry, and revocation do not cascade-delete them. The system has no default hard-delete retention period. A future tenant retention / legal-erasure process must export or otherwise preserve required audit evidence, confirm there are no active Requests or unresolved owner obligations, and delete the reciprocal pair in one separately authorized transaction. A deferred parity trigger rejects deletion of only one side. The existing Audit Event remains append-only.
+
 Proposed `protection_request_owners` fields:
 
-- `tenant_id NOT NULL, id, owner_kind TEXT NOT NULL`;
+- `tenant_id NOT NULL, id, protection_request_id NOT NULL, owner_kind TEXT NOT NULL`;
 - nullable `work_plan_id, maintenance_id, manual_protection_source_id`;
 - `created_at`.
 
-The Owner Registry primary key is `(tenant_id,id)`; `owner_kind` and `tenant_id` are NOT NULL so a SQL CHECK cannot pass through UNKNOWN when the discriminator is absent. All parent tables expose a unique `(tenant_id,id)` key for the composite references.
+The Owner Registry primary key is `(tenant_id,id)`; `protection_request_id` is unique and uses a same-Tenant FK to `protection_requests(tenant_id,id)`. `owner_kind` and `tenant_id` are NOT NULL so a SQL CHECK cannot pass through UNKNOWN when the discriminator is absent. All parent tables expose a unique `(tenant_id,id)` key for the composite references. The Request's `protection_owner_id` is also unique and references the Owner Registry, so cardinality is enforced in both directions.
 
 Use a DB CHECK that couples the discriminator and the one populated FK, for example:
 
@@ -620,7 +649,9 @@ For Resource R and action A:
 - A permissive Request can never override a denial from another Request.
 - Different actions are aggregated independently.
 
-The request stores a versioned policy snapshot so historical interpretation does not change when a built-in policy template is updated. Custom policies remain Proposed and must be validated against a closed action vocabulary.
+The request stores a versioned policy snapshot so historical interpretation does not change when a built-in policy template is updated. The initial snapshot is generated by Core when the Request is created and is immutable. A pending Request whose policy template version has become stale cannot be activated; the owner must explicitly create a replacement Request with the current template. Custom policies remain Proposed and must be validated against a closed action vocabulary.
+
+The initial action identifiers use the existing `namespace:verb` Policy syntax: `discovery:read`, `discovery:ingest`, `devices:backup`, `devices:verify`, `devices:config`, `operations:plan`, `operations:preview`, `operations:approve`, `operations:apply`, `operations:verify`, `operations:rollback`, `operations:manual_change`, `operations:auto_repair`, and `jobs:execute`. The built-in snapshot is versioned (initial key `protection.default`, version `1`) and stores a bounded JSON object mapping every supported action to `allow`, `warn`, or `deny`. An action absent from an older snapshot is treated as `deny` until the Request is explicitly replaced with a current snapshot. A future Custom Policy may only select from the Core action catalogue and these three effects; it cannot execute expressions or user code.
 
 At minimum, Protection actions include Discovery, Observation, Snapshot, Monitoring, HealthCheck, DesiredStateUpdate, DriftDetection, PlanCreate, Preview, Approval, Apply, Rollback, Verify, ManualChange, AutoRepair, and JobExecute.
 
@@ -647,6 +678,8 @@ The matrix below is Proposed. It preserves the current Operations block where th
 
 This matrix does not authorize an operation merely because an operator has a WorkPlan. Policy and Operations approval checks remain independent.
 
+The effective action decision is computed by one shared evaluator used by UI / query surfaces and the final Operations guard: `deny` wins over `warn`, which wins over `allow`; any one active Request may restrict an action, and no Request can grant an exception to another owner's denial. Missing or unrecognized action entries fail closed. The display surface may explain the reason and owner contributing to the decision, but Apply must call the same evaluator after acquiring the Resource row lock and must not trust a cached display result.
+
 ### 7.5 Request expiry, release, deletion, and cache
 
 - An expired Request is immediately excluded from Effective Protection using database time.
@@ -661,11 +694,11 @@ This matrix does not authorize an operation merely because an operator has a Wor
 
 ### 7.6 Concurrency and transaction boundary
 
-Every mutation that can change Effective Protection and every mutation-capable Operations Apply must serialize through the same PostgreSQL Resource row lock. The Resource row lock is the common serialization gate; it is distinct from the persisted Operations Resource lease / lock record.
+Every mutation that can change Effective Protection and every mutation-capable Operations Apply must serialize through the same PostgreSQL Resource row lock. The Resource row lock is the common serialization gate; it is distinct from the persisted Operations Resource lease / lock record. The Phase 2 implementation was inspected at `src/operations/mod.rs` and `migrations/0010_operations.sql` on main (`a1a62e4976e43a61443d49176ae58d8253744c45`).
 
 Use PostgreSQL `READ COMMITTED` for this protocol. Acquire all applicable row locks first, then issue a separate statement to read current Requests / Effective Protection so the query receives a fresh statement snapshot after any lock wait. Use PostgreSQL `clock_timestamp()` for effective / expiry decisions after lock acquisition; do not rely on a transaction-start timestamp that may have become stale while waiting.
 
-For one or many Resources, lock each `resources` row with `SELECT ... FOR UPDATE` in ascending UUID order. Never acquire a subset and later request an earlier UUID. The full target set must be validated and locked before creating an Operation Run or external-start marker.
+For one or many Resources, lock each `resources` row with `SELECT ... FOR UPDATE` in ascending UUID order. Phase 2's `validate_create_plan` sorts and deduplicates Resource UUIDs, and the execution path passes the resulting ordered target set to `lock_resources`, which acquires row locks one at a time. Never acquire a subset and later request an earlier UUID. The full target set must be validated and locked before creating an Operation Run or external-start marker.
 
 The required flow for a Protection mutation is:
 
@@ -675,17 +708,18 @@ The required flow for a Protection mutation is:
 4. Check existing unexpired Operation Resource locks, validate owner scope / status / expiry and Policy, and mutate only the selected Request.
 5. Append domain history, Audit, and Outbox in the same transaction; commit.
 
-Operations Plan creation locks all targets in ascending UUID order before checking Effective Protection and creating the Plan. Preview locks the Operation Plan first and then all target Resources before evaluating Protection. Apply / Verify / Rollback must:
+The inspected Phase 2 code has an important distinction between preflight and execution. Plan creation calls `ensure_unprotected` before inserting the Plan but does not lock Resource rows. Preview performs a Protection preflight and invokes the Adapter's read / planning calls without holding Resource row locks; it later locks only the Operation Plan while saving the preview. These checks are useful for early feedback, but they are not the concurrency boundary and a concurrent Protection change may make a saved Plan / Preview stale. Apply, Verify, and Rollback are authoritative and must:
 
 1. Lock the Operation Plan row(s) in ascending UUID order.
-2. Lock all target Resource rows in ascending UUID order.
-3. Read the latest Effective Protection for each target and action from the shared authoritative evaluator. Apply must deny if any target is denied.
-4. Create the Operation Run and the distinct persisted `operation_resource_locks` rows in that same transaction.
-5. Commit before invoking any Adapter or external API. The persisted lock / lease prevents a Protection creator from starting while the operation is executing.
+2. Revalidate Plan status, digest, approval, and other current preconditions.
+3. Perform the early Protection query if desired, then lock all target Resource rows in ascending UUID order.
+4. Issue a separate Protection query after the Resource locks are acquired. Under PostgreSQL's default `READ COMMITTED` isolation this statement receives a fresh snapshot after any lock wait. Apply must deny if any target is denied.
+5. Create the Operation Run and the distinct persisted `operation_resource_locks` rows in that same transaction. If any Resource lease cannot be acquired, roll back the entire transaction.
+6. Commit before invoking any Adapter or external API. The persisted lock / lease prevents a Protection creator from starting while the operation is executing.
 
 Task-backed mutation Jobs lock WorkPlan -> Task -> Operation Plan (if used) -> Job / Attempt lease rows -> all target Resources -> Protection projection -> Operation Run / Operations Resource lock. Validate Job owner UUID, Generation, Attempt identity, and unexpired lease; then evaluate Effective Protection and write `external_started_at` in the same transaction. The Job Lease proves which Worker may advance the Job; the Operations Resource lock serializes infrastructure changes. Neither substitutes for the other. A mutation-capable Task must use the Operations execution path or an equivalent shared Resource lock; a Job Lease alone is insufficient.
 
-**Global row-lock order** (omit categories not involved; sort IDs within each category):
+**Global row-lock order for future cross-domain transactions** (omit categories not involved; sort IDs within each category):
 
 1. WorkPlan rows.
 2. Maintenance rows.
@@ -697,9 +731,9 @@ Task-backed mutation Jobs lock WorkPlan -> Task -> Operation Plan (if used) -> J
 8. Operation Run and persisted Operations Resource-lock rows.
 9. Append-only domain history, Audit, and Outbox inserts.
 
-Operations transactions never lock WorkPlan / Task rows. A WorkPlan completion / cancellation transaction must not lock an Operations Plan row after it has locked a Resource; it only inspects the operation-lock projection while holding the Resource gate. This avoids a reverse Plan / Resource ordering. When a transaction participates in multiple domains, it must acquire earlier categories before later ones and must not acquire an earlier category after a later category.
+The current Phase 2 Operations paths do not lock WorkPlan / Task rows. A WorkPlan completion / cancellation transaction must not lock an Operations Plan row after it has locked a Resource; it only inspects the operation-lock projection while holding the Resource gate. This avoids a reverse Plan / Resource ordering. The current `release_protection` locks the legacy Protection row but not the Resource row; Phase 3.2-B must change owner-scoped Request activation / release / expiry to acquire the Resource row first. When a transaction participates in multiple domains, it must acquire earlier categories before later ones and must not acquire an earlier category after a later category.
 
-**Apply vs Protection creation is linearized as follows:**
+The current Phase 2 Apply vs legacy Protection creation paths are linearized as follows:
 
 - If the Protection transaction obtains the Resource row first, Apply waits. After the Protection commit, Apply obtains the Resource row and reads the newly active Request in a fresh statement snapshot, so Apply is denied.
 - If Apply obtains the Resource row first, it evaluates the current Request set and creates the Operation Run / persisted Resource lock before commit. A concurrent Protection create / activation waits; after Apply commits, the Protection transaction sees the unexpired Operation Resource lock and fails with a conflict. It cannot create a gap between a preflight check and the external operation.
@@ -707,6 +741,8 @@ Operations transactions never lock WorkPlan / Task rows. A WorkPlan completion /
 - Multi-Resource Operations lock the entire validated set in ascending UUID order and make the decision atomically. If any target is denied or any lock cannot be acquired, no partial Run / external marker is committed.
 
 No external API, Adapter, device call, Chat / Calendar delivery, or other network side effect may occur inside a DB transaction. Commit the Operation Run / Resource lock / external-start marker first, call the external system after commit, then persist outcome in a separately fenced transaction. On uncertain outcome, use Indeterminate rather than blind replay.
+
+The code currently uses `DatabaseConnection::begin()` without an explicit `SET TRANSACTION`; its PostgreSQL behavior therefore relies on the server's default `READ COMMITTED` isolation. The current Apply path performs an early `ensure_unprotected`, then locks Resource rows, then calls `ensure_unprotected` again before inserting `operation_runs` and `operation_resource_locks` in the same transaction. The Adapter call starts only after `start_run` commits. Protection creation locks the Resource row before checking the persisted Operation Resource lock. Plan creation and Preview do not lock Resource rows, so their checks are preflight only; a stale Plan / Preview is still blocked by the final Apply / Verify / Rollback guard. This is the safety invariant Phase 3.2-B must preserve and extend to the shared Effective Protection evaluator.
 
 For SQLSTATE `40P01` (deadlock) or `40001` (serialization failure), roll back and retry the entire transaction at most three times with bounded jitter, retaining the same idempotency key. Retry only while no external-start marker or external side effect has been committed. After an external start, do not replay the action as a transaction retry; reconcile through the Job / Operation outcome protocol.
 
@@ -803,6 +839,8 @@ Reuse the existing default-deny Policy engine. Candidate action names include:
 - workplans:protection_activate, workplans:protection_close_out;
 - maintenance:read, maintenance:schedule, maintenance:start, maintenance:start_immediately, maintenance:handover, maintenance:end;
 - operations:protect, operations:protection_release, and a separately reviewed operations:protection_override.
+
+For Phase 3.2-A, the implemented action set is limited to `workplans:read`, `workplans:write`, `workplans:assign`, `workplans:plan`, `workplans:start`, `workplans:suspend`, `workplans:resume`, `workplans:fail`, `workplans:cancel`, `workplans:complete`, `workplans:complete_override`, `workplans:task_start`, `workplans:task_complete`, `workplans:task_verify`, `workplans:task_skip`, `workplans:task_skip_required`, `workplans:task_skip_required_approve`, `workplans:task_reopen`, `workplans:task_resolve`, and `workplans:progress`. These are Policy action strings, not roles. WorkPlan assignments never grant any of these permissions. Requests derive Tenant / Principal only from `AuthContext`; bodies cannot supply authority-bearing identity fields.
 
 These are Proposed action identifiers, not fixed roles. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
 
@@ -921,6 +959,8 @@ A Down migration must refuse to run unless all of the following are true:
 
 If any check fails, raise an explicit migration error and leave the new schema and data intact. Never choose one Request arbitrarily, silently merge owners, or release protection as part of Down.
 
+For the Phase 3.2-A WorkPlan migration, Down is stricter: it refuses while any WorkPlan, assignment, target, Task, Attempt, Evidence, skip decision, Completion Exception, progress change, or Domain History row exists. It may drop the empty Phase 3.2-A schema only when all of those tables are empty. This makes ordinary rollback non-destructive; data export / retention is a separate reviewed recovery procedure. Migration `0018` is reserved for WorkPlan Core because PR #6 owns the unmerged `0016` / `0017` migration numbers. The WorkPlan migration contains no Job FK and no dependency on Job entities.
+
 ### 12.5 Job FK migration
 
 Do not add a jobs FK to the initial Phase 3.2 migration. After PR #6 is merged, add the Task-to-Job link in a later migration that declares the exact Phase 3.1 table and unique-key dependencies. Down migration must not delete Tasks or Jobs; it may be blocked while active or Indeterminate Task Jobs exist.
@@ -1034,31 +1074,22 @@ The WorkPlan core and manual workflows do not require Job tables. Automated Task
 
 The following are intentionally not all resolved. Classifications distinguish items that affect persistent invariants from details that can safely be completed during implementation or only when a future extension is selected.
 
-### A. Must be settled before Phase 3.2 implementation starts
+### A. Settled before Phase 3.2-A implementation
 
-1. Final SQL shape for bidirectional Owner Registry / Request 1:1 constraint triggers, including their behavior under migration rollback and any future retention / legal-erasure exception.
-2. Exact closed owner-kind set for the first migration (`work_plan`, `maintenance`, `manual`) and the lifecycle contract for grouping multiple manual Requests under one `manual_protection_source`.
-3. Final initial Protection action vocabulary and immutable policy-snapshot format. The deny-monotonic aggregate and shared evaluator are Proposed, not a user-accepted policy vocabulary.
-4. Exact Task attempt / evidence table shape and retention rules, including whether a manual Task can be re-opened after a confirmed success.
-5. Required Task skip / completion-exception approval contract and the exact Policy action identifiers; preserve the distinct-Principal approval invariant proposed in Section 5.1.
-6. Maintenance handover history schema and authorization action mapping to the existing Policy / WorkPlan Assignment model.
-7. Exact Resource / Operation Run lock integration against Phase 2 code, including the transaction isolation and lock-order tests. Do not implement an alternative lock path.
-8. Legacy Protection backfill mapping and deployment compatibility barrier; specifically verify how old Core instances are prevented from applying without seeing new Requests.
-9. Migration Down refusal conditions and whether legal retention requires a supported archive/export path rather than physical deletion.
+No persistent invariant required by Phase 3.2-A remains open. The implementation contract is fixed in Sections 3–5 and 9–12: Resource-only typed targets; Tenant-composite FKs; WorkPlan / Task lifecycle and version checks; serialized DAG edits with a database cycle trigger; append-only Attempts, Evidence references, skip decisions, Completion Exceptions, progress history, and Domain History; separate Task / Manual progress; default-deny Policy and transactional Audit; no Outbox or Job dependency in this slice; and the verified Phase 2 lock boundary remains untouched.
 
-### B. May be decided during Phase 3.2 implementation
+### B. Must be implemented / tested in the corresponding follow-on slice
 
-1. Exact API request / response envelopes, pagination, field naming, and OpenAPI generation details.
-2. UI grouping, labels, filters, warning presentation, and how unresolved Protection close-out is surfaced.
-3. Exact Outbox envelope fields, delivery retry schedule, and notification provider configuration, provided state changes remain committed independently of delivery.
-4. Warning retention / acknowledgement expiry.
-5. Whether the first WorkPlan timeline uses a dedicated `work_plan_events` table or a projection over domain history and Audit, provided immutable history and transactional Audit are preserved.
-6. Evidence attachment storage implementation and operational retention settings, within the established authorization / privacy boundary.
-7. Whether to add a stale-window warning for long-overdue Maintenance confirmation; it must not silently activate or cancel the record.
-8. Exact bounded Task type catalogue / validation helper, while retaining namespaced extensibility and no plugin-defined runtime types.
+1. Phase 3.2-B implements the reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, history retention, and the shared Effective Protection evaluator described in Section 7.
+2. Phase 3.2-B implements the versioned immutable action snapshot, deny-monotonic aggregation, owner-scoped release, legacy backfill, compatibility deployment barrier, and non-lossy Down refusal. The design decisions and closed owner / action catalogues are fixed above; exact SQL, rollout tooling, and race tests belong to 3.2-B.
+3. Phase 3.2-C implements Maintenance and handover history with explicit new-assignee acceptance, emergency handover / end behavior, and the Policy action mapping in Section 6.
+4. Phase 3.2-D adds Job links only after PR #6 merges and closes the atomic Job Lease / Resource lock / Effective Protection / external-start boundary before enabling mutation-capable Automated Tasks.
 
-### C. Defer until a future extension actually requires it
+### C. May be decided during implementation or deferred to a future extension
 
+Implementation-time details include exact JSON envelopes, pagination mechanics, UI labels / grouping, Task type catalogue validation, and presentation of warnings. They may be chosen while implementing the applicable slice as long as the invariants above remain true and the documentation is updated with the code.
+
+Future extensions include:
 1. Additional typed Protection owners such as Incident or Automation, and any Plugin-provided owner. Each requires a Core-approved typed FK / migration; arbitrary polymorphic owner IDs remain prohibited.
 2. Non-Resource Work Targets and whether several such targets justify a shared Managed Object Identity. Each new target must first have an explicit same-Tenant FK relation.
 3. Chat / Calendar integrations, delivery providers, and richer notification interactions.
