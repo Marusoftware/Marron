@@ -66,6 +66,60 @@ impl From<DbErr> for JobsError {
     }
 }
 
+/// The replay contract is registered explicitly with every Job handler.
+/// A Job's first claim persists this value so a later deployment cannot
+/// silently loosen the safety policy for already-enqueued work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobRetrySafety {
+    Idempotent,
+    Reconcilable,
+    NonReplayable,
+}
+
+impl JobRetrySafety {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idempotent => "idempotent",
+            Self::Reconcilable => "reconcilable",
+            Self::NonReplayable => "non_replayable",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, JobsError> {
+        match value {
+            "idempotent" => Ok(Self::Idempotent),
+            "reconcilable" => Ok(Self::Reconcilable),
+            "non_replayable" => Ok(Self::NonReplayable),
+            _ => Err(JobsError::Invalid(
+                "unknown persisted Job retry safety policy",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum IndeterminateDecision {
+    /// A safe observation confirms that the external operation succeeded.
+    ConfirmSucceeded { result: JsonValue },
+    /// A reconciliation check confirms that the external operation did not run.
+    ConfirmNotApplied,
+    /// A human explicitly authorizes replay despite possible duplicate effects.
+    AuthorizeReplay {
+        acknowledge_duplicate_side_effect_risk: bool,
+    },
+    /// A human or trusted reconciliation confirms a final failure.
+    ConfirmFailed { code: String, message: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolveIndeterminateJob {
+    pub actor_principal_id: Uuid,
+    pub rationale: String,
+    pub evidence: JsonValue,
+    pub decision: IndeterminateDecision,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnqueueJob {
@@ -83,6 +137,8 @@ pub struct JobRecord {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub kind: String,
+    pub retry_safety: Option<String>,
+    pub manual_retry_authorized: bool,
     pub payload: JsonValue,
     pub status: String,
     pub priority: i32,
@@ -112,6 +168,8 @@ pub struct JobAttemptRecord {
     pub attempt_number: i16,
     pub lease_owner: Uuid,
     pub generation: i64,
+    pub retry_safety: String,
+    pub external_started_at: Option<DateTime<Utc>>,
     pub status: String,
     pub result: Option<JsonValue>,
     pub error_code: Option<String>,
@@ -131,6 +189,7 @@ pub enum CancellationOutcome {
     CancelledBeforeStart,
     Requested,
     AlreadyRequested,
+    IndeterminateRequiresResolution,
     AlreadyFinished,
 }
 
@@ -150,6 +209,7 @@ pub struct JobLease {
 pub struct ClaimedJob {
     pub lease: JobLease,
     pub kind: String,
+    pub retry_safety: JobRetrySafety,
     pub payload: JsonValue,
     pub max_attempts: i16,
 }
@@ -268,7 +328,7 @@ pub async fn enqueue_job_in(
           idempotency_key, requested_by_principal_id) \
          VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()), $7, $8, $9) \
          ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING \
-         RETURNING id, tenant_id, kind, payload, status, priority, available_at, max_attempts, \
+         RETURNING id, tenant_id, kind, retry_safety, manual_retry_authorized, payload, status, priority, available_at, max_attempts, \
                    attempts, idempotency_key, requested_by_principal_id, cancel_requested_at, \
                    lease_owner, lease_until, generation, result, last_error_code, last_error_message, \
                    created_at, updated_at, started_at, completed_at",
@@ -305,7 +365,7 @@ pub async fn enqueue_job_in(
     };
     let existing: Option<JobRecord> = fetch_one(
         db,
-        "SELECT id, tenant_id, kind, payload, status, priority, available_at, max_attempts, \
+        "SELECT id, tenant_id, kind, retry_safety, manual_retry_authorized, payload, status, priority, available_at, max_attempts, \
                 attempts, idempotency_key, requested_by_principal_id, cancel_requested_at, \
                 lease_owner, lease_until, generation, result, last_error_code, last_error_message, \
                 created_at, updated_at, started_at, completed_at \
@@ -336,7 +396,7 @@ pub async fn get_job(
 ) -> Result<Option<JobRecord>, JobsError> {
     Ok(fetch_one(
         db,
-        "SELECT id, tenant_id, kind, payload, status, priority, available_at, max_attempts, \
+        "SELECT id, tenant_id, kind, retry_safety, manual_retry_authorized, payload, status, priority, available_at, max_attempts, \
                 attempts, idempotency_key, requested_by_principal_id, cancel_requested_at, \
                 lease_owner, lease_until, generation, result, last_error_code, last_error_message, \
                 created_at, updated_at, started_at, completed_at \
@@ -354,8 +414,8 @@ pub async fn list_job_attempts(
 ) -> Result<Vec<JobAttemptRecord>, JobsError> {
     Ok(fetch_all(
         db,
-        "SELECT id, tenant_id, job_id, attempt_number, lease_owner, generation, status, \
-                result, error_code, error_message, started_at, finished_at \
+        "SELECT id, tenant_id, job_id, attempt_number, lease_owner, generation, retry_safety, \
+                external_started_at, status, result, error_code, error_message, started_at, finished_at \
          FROM job_attempts WHERE tenant_id = $1 AND job_id = $2 \
          ORDER BY attempt_number DESC LIMIT $3",
         vec![tenant_id.into(), job_id.into(), limit.clamp(1, 100).into()],
@@ -383,12 +443,12 @@ pub async fn request_cancellation(
         return Err(JobsError::NotFound);
     };
     let outcome = match state.status.as_str() {
-        "queued" => {
+        "queued" | "retry_waiting" => {
             execute(
                 &transaction,
                 "UPDATE jobs SET status = 'cancelled', cancel_requested_at = now(), \
-                        completed_at = now(), updated_at = now() \
-                 WHERE tenant_id = $1 AND id = $2 AND status = 'queued'",
+                        manual_retry_authorized = false, completed_at = now(), updated_at = now() \
+                 WHERE tenant_id = $1 AND id = $2 AND status IN ('queued', 'retry_waiting')",
                 vec![tenant_id.into(), job_id.into()],
             )
             .await?;
@@ -424,6 +484,7 @@ pub async fn request_cancellation(
             .await?;
             CancellationOutcome::Requested
         }
+        "indeterminate" => CancellationOutcome::IndeterminateRequiresResolution,
         _ => CancellationOutcome::AlreadyFinished,
     };
     transaction.commit().await?;
@@ -434,6 +495,237 @@ pub async fn request_cancellation(
 struct CancelState {
     status: String,
     cancel_requested_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromQueryResult)]
+struct IndeterminateJobState {
+    status: String,
+    retry_safety: Option<String>,
+}
+
+/// Resolve an indeterminate Job after a verified observation or explicit
+/// human decision. The decision row, audit record, state change, and outbox
+/// events commit atomically. A manual replay requires explicit risk acceptance.
+pub async fn resolve_indeterminate_job(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    job_id: Uuid,
+    resolution: ResolveIndeterminateJob,
+) -> Result<JobRecord, JobsError> {
+    let rationale = bounded_text(&resolution.rationale, 2_000, "");
+    if rationale.is_empty() {
+        return Err(JobsError::Invalid("resolution rationale is required"));
+    }
+    if !resolution.evidence.is_object()
+        || serde_json::to_vec(&resolution.evidence)
+            .map_or(true, |bytes| bytes.len() > MAX_RESULT_BYTES)
+        || contains_sensitive_key(&resolution.evidence)
+    {
+        return Err(JobsError::Invalid(
+            "resolution evidence must be a safe JSON object up to 64 KiB",
+        ));
+    }
+
+    let (decision, new_status, result, error, risk_acknowledged, authorize_retry) = match resolution
+        .decision
+    {
+        IndeterminateDecision::ConfirmSucceeded { result } => {
+            validate_result(&result)?;
+            (
+                "confirmed_succeeded",
+                "succeeded",
+                Some(result),
+                None,
+                false,
+                false,
+            )
+        }
+        IndeterminateDecision::ConfirmNotApplied => (
+            "confirmed_not_applied",
+            "retry_waiting",
+            None,
+            None,
+            false,
+            true,
+        ),
+        IndeterminateDecision::AuthorizeReplay {
+            acknowledge_duplicate_side_effect_risk,
+        } => {
+            if !acknowledge_duplicate_side_effect_risk {
+                return Err(JobsError::Invalid(
+                    "manual replay requires explicit duplicate-side-effect risk acknowledgement",
+                ));
+            }
+            ("authorize_replay", "retry_waiting", None, None, true, true)
+        }
+        IndeterminateDecision::ConfirmFailed { code, message } => {
+            let error = sanitize_execution_error(JobExecutionError::new(code, message, false));
+            (
+                "confirmed_failed",
+                "failed",
+                None,
+                Some(error),
+                false,
+                false,
+            )
+        }
+    };
+
+    let transaction = db.begin().await?;
+    let Some(state): Option<IndeterminateJobState> = fetch_one(
+        &transaction,
+        "SELECT status, retry_safety FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        vec![tenant_id.into(), job_id.into()],
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(JobsError::NotFound);
+    };
+    if state.status != "indeterminate" || state.retry_safety.is_none() {
+        transaction.rollback().await?;
+        return Err(JobsError::Invalid(
+            "only an indeterminate Job with a frozen retry policy can be resolved",
+        ));
+    }
+    let retry_safety = JobRetrySafety::parse(state.retry_safety.as_deref().unwrap_or_default())?;
+    let resolution_id = Uuid::new_v4();
+    execute(
+        &transaction,
+        "INSERT INTO job_resolutions \
+         (id, tenant_id, job_id, actor_principal_id, decision, rationale, evidence, duplicate_side_effect_risk_acknowledged) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        vec![
+            resolution_id.into(),
+            tenant_id.into(),
+            job_id.into(),
+            resolution.actor_principal_id.into(),
+            decision.into(),
+            rationale.clone().into(),
+            resolution.evidence.clone().into(),
+            risk_acknowledged.into(),
+        ],
+    )
+    .await?;
+
+    let (error_code, error_message) = error
+        .as_ref()
+        .map(|error| (Some(error.code.as_str()), Some(error.message.as_str())))
+        .unwrap_or((None, None));
+    execute(
+        &transaction,
+        "UPDATE jobs SET status = $3, result = $4, available_at = CASE WHEN $3 = 'retry_waiting' THEN now() ELSE available_at END, \
+                manual_retry_authorized = $5, lease_owner = NULL, lease_until = NULL, \
+                cancel_requested_at = CASE WHEN $3 = 'retry_waiting' THEN NULL ELSE cancel_requested_at END, \
+                completed_at = CASE WHEN $3 IN ('succeeded', 'failed') THEN now() ELSE NULL END, \
+                updated_at = now(), last_error_code = $6, last_error_message = $7 \
+         WHERE tenant_id = $1 AND id = $2 AND status = 'indeterminate'",
+        vec![
+            tenant_id.into(),
+            job_id.into(),
+            new_status.into(),
+            result.clone().into(),
+            authorize_retry.into(),
+            error_code.into(),
+            error_message.into(),
+        ],
+    )
+    .await?;
+
+    crate::auth::append_audit(
+        &transaction,
+        tenant_id,
+        Some(resolution.actor_principal_id),
+        None,
+        "job.indeterminate_resolved",
+        json!({
+            "job_id": job_id,
+            "resolution_id": resolution_id,
+            "decision": decision,
+            "retry_safety": retry_safety.as_str(),
+            "duplicate_side_effect_risk_acknowledged": risk_acknowledged,
+        }),
+    )
+    .await?;
+
+    append_raw_job_event(
+        &transaction,
+        tenant_id,
+        job_id,
+        &format!("job:{job_id}:reconciled:{resolution_id}"),
+        "job.reconciled",
+        json!({
+            "job_id": job_id,
+            "resolution_id": resolution_id,
+            "decision": decision,
+            "status": new_status,
+            "retry_safety": retry_safety.as_str(),
+            "duplicate_side_effect_risk_acknowledged": risk_acknowledged,
+        }),
+    )
+    .await?;
+    if authorize_retry {
+        append_raw_job_event(
+            &transaction,
+            tenant_id,
+            job_id,
+            &format!("job:{job_id}:retry-scheduled:resolution:{resolution_id}"),
+            "job.retry_scheduled",
+            json!({
+                "job_id": job_id,
+                "resolution_id": resolution_id,
+                "reason": decision,
+                "explicit_retry_approved": true,
+                "duplicate_side_effect_risk_acknowledged": risk_acknowledged,
+            }),
+        )
+        .await?;
+    }
+
+    let job: Option<JobRecord> = fetch_one(
+        &transaction,
+        "SELECT id, tenant_id, kind, retry_safety, manual_retry_authorized, payload, status, priority, available_at, max_attempts, \
+                attempts, idempotency_key, requested_by_principal_id, cancel_requested_at, \
+                lease_owner, lease_until, generation, result, last_error_code, last_error_message, \
+                created_at, updated_at, started_at, completed_at \
+         FROM jobs WHERE tenant_id = $1 AND id = $2",
+        vec![tenant_id.into(), job_id.into()],
+    )
+    .await?;
+    let Some(job) = job else {
+        transaction.rollback().await?;
+        return Err(JobsError::NotFound);
+    };
+    transaction.commit().await?;
+    Ok(job)
+}
+
+/// Record a consumer receipt in the caller's transaction, alongside the
+/// consumer's own database effects. `false` means this event was already
+/// applied by this consumer and its effects must not be repeated.
+pub async fn record_outbox_consumption(
+    db: &sea_orm::DatabaseTransaction,
+    tenant_id: Uuid,
+    event_id: Uuid,
+    consumer_name: &str,
+) -> Result<bool, JobsError> {
+    let consumer_name = consumer_name.trim();
+    if consumer_name.is_empty() || consumer_name.len() > 150 {
+        return Err(JobsError::Invalid("consumer name must be 1-150 bytes"));
+    }
+    let inserted = execute(
+        db,
+        "INSERT INTO event_consumer_receipts (id, tenant_id, event_id, consumer_name) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, consumer_name, event_id) DO NOTHING",
+        vec![
+            Uuid::new_v4().into(),
+            tenant_id.into(),
+            event_id.into(),
+            consumer_name.to_owned().into(),
+        ],
+    )
+    .await?;
+    Ok(inserted.rows_affected() == 1)
 }
 
 #[derive(Debug, Clone)]
@@ -469,12 +761,54 @@ impl From<JobExecutionError> for JobHandlerError {
 pub struct JobContext {
     db: DatabaseConnection,
     lease: JobLease,
+    retry_safety: JobRetrySafety,
     cancellation: watch::Receiver<bool>,
 }
 
 impl JobContext {
     pub fn lease(&self) -> &JobLease {
         &self.lease
+    }
+
+    pub fn retry_safety(&self) -> JobRetrySafety {
+        self.retry_safety
+    }
+
+    /// Persist the external-effect boundary before issuing a non-transactional
+    /// external command. If this marker exists after a crash, the outcome is
+    /// treated as uncertain unless the kind is explicitly idempotent.
+    pub async fn begin_external_operation(&self) -> Result<(), JobsError> {
+        let transaction = self.db.begin().await?;
+        if lock_current_claim(&transaction, &self.lease)
+            .await?
+            .is_none()
+        {
+            transaction.rollback().await?;
+            return Err(JobsError::LeaseLost);
+        }
+        let updated = execute(
+            &transaction,
+            "UPDATE job_attempts SET external_started_at = COALESCE(external_started_at, now()) \
+             WHERE tenant_id = $1 AND job_id = $2 AND attempt_number = $3 \
+               AND lease_owner = $4 AND generation = $5 AND status = 'running' \
+               AND EXISTS (SELECT 1 FROM jobs job WHERE job.tenant_id = $1 AND job.id = $2 \
+                    AND job.status = 'running' AND job.lease_owner = $4 \
+                    AND job.generation = $5 AND job.lease_until > now())",
+            vec![
+                self.lease.tenant_id.into(),
+                self.lease.job_id.into(),
+                self.lease.attempt_number.into(),
+                self.lease.lease_owner.into(),
+                self.lease.generation.into(),
+            ],
+        )
+        .await?;
+        if updated.rows_affected() != 1 {
+            transaction.rollback().await?;
+            return Err(JobsError::LeaseLost);
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -509,9 +843,15 @@ pub trait JobHandler: Send + Sync + 'static {
     ) -> Result<JsonValue, JobHandlerError>;
 }
 
+#[derive(Clone)]
+struct RegisteredJobHandler {
+    retry_safety: JobRetrySafety,
+    handler: Arc<dyn JobHandler>,
+}
+
 #[derive(Clone, Default)]
 pub struct JobRegistry {
-    handlers: Arc<HashMap<String, Arc<dyn JobHandler>>>,
+    handlers: Arc<HashMap<String, RegisteredJobHandler>>,
 }
 
 impl JobRegistry {
@@ -519,7 +859,12 @@ impl JobRegistry {
         Self::default()
     }
 
-    pub fn register(&mut self, kind: &str, handler: impl JobHandler) -> Result<(), JobsError> {
+    pub fn register(
+        &mut self,
+        kind: &str,
+        retry_safety: JobRetrySafety,
+        handler: impl JobHandler,
+    ) -> Result<(), JobsError> {
         let kind = validate_kind(kind.to_owned())?;
         let handlers = Arc::make_mut(&mut self.handlers);
         if handlers.contains_key(&kind) {
@@ -527,17 +872,27 @@ impl JobRegistry {
                 "a handler is already registered for this kind",
             ));
         }
-        handlers.insert(kind, Arc::new(handler));
+        handlers.insert(
+            kind,
+            RegisteredJobHandler {
+                retry_safety,
+                handler: Arc::new(handler),
+            },
+        );
         Ok(())
     }
 
-    fn kinds(&self) -> Vec<String> {
-        let mut kinds = self.handlers.keys().cloned().collect::<Vec<_>>();
-        kinds.sort();
-        kinds
+    fn registrations(&self) -> Vec<(String, JobRetrySafety)> {
+        let mut registrations = self
+            .handlers
+            .iter()
+            .map(|(kind, registration)| (kind.clone(), registration.retry_safety))
+            .collect::<Vec<_>>();
+        registrations.sort_by(|left, right| left.0.cmp(&right.0));
+        registrations
     }
 
-    fn get(&self, kind: &str) -> Option<Arc<dyn JobHandler>> {
+    fn get(&self, kind: &str) -> Option<RegisteredJobHandler> {
         self.handlers.get(kind).cloned()
     }
 }
@@ -613,19 +968,22 @@ impl JobWorker {
         })
     }
 
-    /// Claim and execute at most one registered Job. Multiple Core processes
-    /// may run this method concurrently; PostgreSQL `SKIP LOCKED` arbitrates
-    /// claims while generation fencing rejects delayed owners.
+    /// Recover one expired lease and execute at most one registered Job.
+    /// Multiple Core processes may run this concurrently; PostgreSQL
+    /// `SKIP LOCKED` arbitrates claims while Generation fencing rejects stale owners.
     pub async fn run_once(&self) -> Result<WorkerTick, JobsError> {
-        let kinds = self.registry.kinds();
-        if kinds.is_empty() {
-            return Ok(WorkerTick::Idle);
-        }
-        let Some(claim) = claim_next_job(&self.db, &kinds, self.config.lease_duration).await?
+        let registrations = self.registry.registrations();
+        let Some(claim) = claim_next_job(
+            &self.db,
+            &registrations,
+            self.config.lease_duration,
+            retry_delay(1, &self.config),
+        )
+        .await?
         else {
             return Ok(WorkerTick::Idle);
         };
-        let Some(handler) = self.registry.get(&claim.kind) else {
+        let Some(registration) = self.registry.get(&claim.kind) else {
             // The claim query is restricted to registered kinds. Treat an
             // impossible registry mismatch as a lease-safe retryable failure.
             let persisted = fail_claim(
@@ -654,10 +1012,12 @@ impl JobWorker {
         let context = JobContext {
             db: self.db.clone(),
             lease: claim.lease.clone(),
+            retry_safety: claim.retry_safety,
             cancellation: cancel_rx,
         };
         let payload = claim.payload.clone();
-        let mut task = tokio::spawn(async move { handler.execute(context, payload).await });
+        let mut task =
+            tokio::spawn(async move { registration.handler.execute(context, payload).await });
 
         loop {
             tokio::select! {
@@ -750,10 +1110,10 @@ impl JobWorker {
                 }
             }
             Err(JobHandlerError::Cancelled { reason }) => {
-                if cancel_claim(&self.db, claim, &reason).await? {
+                if let Some(status) = cancel_claim(&self.db, claim, &reason).await? {
                     Ok(WorkerTick::Processed {
                         job_id: claim.lease.job_id,
-                        status: "cancelled",
+                        status,
                     })
                 } else {
                     Ok(WorkerTick::LeaseLost {
@@ -783,8 +1143,9 @@ impl JobWorker {
         }
     }
 
-    /// Long-running loop. An empty registry is a safe idle worker; unregistered
-    /// Job kinds are not claimed and remain available to a later handler.
+    /// Long-running loop. Even with an empty registry, the Worker reclaims
+    /// expired running leases using the Job's frozen policy. New attempts for
+    /// unregistered or policy-mismatched kinds remain unclaimed.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
@@ -817,39 +1178,70 @@ struct ClaimCandidate {
     lease_owner: Option<Uuid>,
     generation: i64,
     cancel_requested: bool,
+    expected_retry_safety: String,
+    external_operation_started: bool,
 }
 
 async fn claim_next_job(
     db: &DatabaseConnection,
-    kinds: &[String],
+    registrations: &[(String, JobRetrySafety)],
     lease_duration: Duration,
+    lease_lost_backoff: Duration,
 ) -> Result<Option<ClaimedJob>, JobsError> {
-    if kinds.is_empty() {
-        return Ok(None);
+    // Keep expired running Jobs visible even when a handler was removed or
+    // its declared policy changed. Lease cleanup uses the policy frozen on
+    // the Job; only a later queued claim requires a matching registration.
+    let values_clause = if registrations.is_empty() {
+        "(NULL::text, NULL::text)".to_owned()
+    } else {
+        registrations
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let kind_parameter = index * 2 + 1;
+                let safety_parameter = kind_parameter + 1;
+                format!("(${kind_parameter}::text, ${safety_parameter}::text)")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut values = Vec::with_capacity(registrations.len() * 2);
+    for (kind, safety) in registrations {
+        values.push(kind.clone().into());
+        values.push(safety.as_str().to_owned().into());
     }
-    let placeholders = (1..=kinds.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
     let sql = format!(
-        "SELECT id, tenant_id, kind, payload, status, attempts, max_attempts, \
-                lease_owner, generation, (cancel_requested_at IS NOT NULL) AS cancel_requested \
-         FROM jobs WHERE kind IN ({placeholders}) AND ( \
-             (status = 'queued' AND available_at <= now()) OR \
-             (status = 'running' AND lease_until <= now()) \
-         ) ORDER BY priority DESC, available_at ASC, created_at ASC, id ASC \
-         LIMIT 1 FOR UPDATE SKIP LOCKED"
+        "SELECT job.id, job.tenant_id, job.status, job.attempts, job.max_attempts, \
+                job.lease_owner, job.generation, (job.cancel_requested_at IS NOT NULL) AS cancel_requested, \
+                CASE WHEN job.status = 'running' \
+                     THEN COALESCE(job.retry_safety, 'non_replayable') \
+                     ELSE COALESCE(job.retry_safety, registered.expected_retry_safety, 'non_replayable') \
+                END AS expected_retry_safety, \
+                (attempt.external_started_at IS NOT NULL) AS external_operation_started \
+         FROM jobs job \
+         LEFT JOIN (VALUES {values_clause}) AS registered(kind, expected_retry_safety) \
+           ON registered.kind = job.kind \
+         LEFT JOIN job_attempts attempt \
+           ON attempt.tenant_id = job.tenant_id AND attempt.job_id = job.id \
+          AND attempt.attempt_number = job.attempts AND attempt.status = 'running' \
+         WHERE (job.status = 'running' AND job.lease_until <= now()) \
+            OR (registered.kind IS NOT NULL \
+                AND (job.retry_safety IS NULL OR job.retry_safety = registered.expected_retry_safety) \
+                AND job.status IN ('queued', 'retry_waiting') AND job.available_at <= now() \
+                AND (job.attempts < job.max_attempts OR job.manual_retry_authorized)) \
+         ORDER BY job.priority DESC, job.available_at ASC, job.created_at ASC, job.id ASC \
+         LIMIT 1 FOR UPDATE OF job SKIP LOCKED"
     );
-    let kind_values = kinds.iter().cloned().map(Value::from).collect::<Vec<_>>();
     let transaction = db.begin().await?;
     for _ in 0..MAX_CLAIM_SCAN {
         let Some(candidate): Option<ClaimCandidate> =
-            fetch_one(&transaction, &sql, kind_values.clone()).await?
+            fetch_one(&transaction, &sql, values.clone()).await?
         else {
             transaction.commit().await?;
             return Ok(None);
         };
 
+        let retry_safety = JobRetrySafety::parse(&candidate.expected_retry_safety)?;
         if candidate.status == "running" {
             let Some(old_owner) = candidate.lease_owner else {
                 return Err(JobsError::Database(DbErr::Custom(
@@ -878,11 +1270,68 @@ async fn claim_next_job(
                 )));
             }
 
+            append_raw_job_event(
+                &transaction,
+                candidate.tenant_id,
+                candidate.id,
+                &format!("job:{}:lease-lost:{}", candidate.id, candidate.generation),
+                "job.lease_lost",
+                json!({
+                    "job_id": candidate.id,
+                    "attempt_number": candidate.attempts,
+                    "generation": candidate.generation,
+                    "retry_safety": retry_safety.as_str(),
+                    "external_operation_started": candidate.external_operation_started,
+                }),
+            )
+            .await?;
+
+            let needs_indeterminate = candidate.external_operation_started
+                && (retry_safety != JobRetrySafety::Idempotent
+                    || candidate.cancel_requested
+                    || candidate.attempts >= candidate.max_attempts);
+            if needs_indeterminate {
+                execute(
+                    &transaction,
+                    "UPDATE jobs SET status = 'indeterminate', lease_owner = NULL, lease_until = NULL, \
+                            manual_retry_authorized = false, updated_at = now(), \
+                            last_error_code = 'lease_lost_indeterminate', \
+                            last_error_message = 'External operation may have completed; reconciliation or explicit human resolution is required' \
+                     WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
+                       AND lease_owner = $3 AND generation = $4",
+                    vec![
+                        candidate.tenant_id.into(),
+                        candidate.id.into(),
+                        old_owner.into(),
+                        candidate.generation.into(),
+                    ],
+                )
+                .await?;
+                append_raw_job_event(
+                    &transaction,
+                    candidate.tenant_id,
+                    candidate.id,
+                    &format!(
+                        "job:{}:indeterminate:{}",
+                        candidate.id, candidate.generation
+                    ),
+                    "job.indeterminate",
+                    json!({
+                        "job_id": candidate.id,
+                        "generation": candidate.generation,
+                        "retry_safety": retry_safety.as_str(),
+                        "reason": "lease_lost_after_external_operation_start",
+                    }),
+                )
+                .await?;
+                continue;
+            }
+
             if candidate.cancel_requested {
                 execute(
                     &transaction,
                     "UPDATE jobs SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, \
-                            completed_at = now(), updated_at = now() \
+                            manual_retry_authorized = false, completed_at = now(), updated_at = now() \
                      WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
                        AND lease_owner = $3 AND generation = $4",
                     vec![
@@ -899,7 +1348,7 @@ async fn claim_next_job(
                     candidate.id,
                     &format!("job:{}:cancelled", candidate.id),
                     "job.cancelled",
-                    json!({ "job_id": candidate.id, "status": "cancelled", "after_lease_expiry": true }),
+                    json!({ "job_id": candidate.id, "status": "cancelled", "before_external_operation": true }),
                 )
                 .await?;
                 continue;
@@ -909,9 +1358,9 @@ async fn claim_next_job(
                 execute(
                     &transaction,
                     "UPDATE jobs SET status = 'failed', lease_owner = NULL, lease_until = NULL, \
-                            completed_at = now(), updated_at = now(), \
+                            manual_retry_authorized = false, completed_at = now(), updated_at = now(), \
                             last_error_code = 'lease_expired', \
-                            last_error_message = 'Job exhausted its attempts after a worker lease expired' \
+                            last_error_message = 'Job exhausted its attempts before an external operation started' \
                      WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
                        AND lease_owner = $3 AND generation = $4",
                     vec![
@@ -928,29 +1377,65 @@ async fn claim_next_job(
                     candidate.id,
                     &format!("job:{}:failed:{}", candidate.id, candidate.generation),
                     "job.failed",
-                    json!({ "job_id": candidate.id, "status": "failed", "reason": "lease_expired" }),
+                    json!({ "job_id": candidate.id, "status": "failed", "reason": "lease_expired_before_external_operation" }),
                 )
                 .await?;
                 continue;
             }
+
+            execute(
+                &transaction,
+                "UPDATE jobs SET status = 'retry_waiting', available_at = now() + ($5::bigint * interval '1 millisecond'), \
+                        lease_owner = NULL, lease_until = NULL, manual_retry_authorized = false, updated_at = now(), \
+                        last_error_code = 'lease_expired_before_result', \
+                        last_error_message = 'Lease expired; retry is permitted by the persisted Job kind policy' \
+                 WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
+                   AND lease_owner = $3 AND generation = $4",
+                vec![
+                    candidate.tenant_id.into(),
+                    candidate.id.into(),
+                    old_owner.into(),
+                    candidate.generation.into(),
+                    duration_millis(lease_lost_backoff).into(),
+                ],
+            )
+            .await?;
+            append_raw_job_event(
+                &transaction,
+                candidate.tenant_id,
+                candidate.id,
+                &format!(
+                    "job:{}:retry-scheduled:lease-lost:{}",
+                    candidate.id, candidate.generation
+                ),
+                "job.retry_scheduled",
+                json!({
+                    "job_id": candidate.id,
+                    "generation": candidate.generation,
+                    "retry_safety": retry_safety.as_str(),
+                    "reason": "lease_lost_before_uncertain_external_effect",
+                }),
+            )
+            .await?;
+            continue;
         }
 
         let owner = Uuid::new_v4();
         let claimed: Option<ClaimedRow> = fetch_one(
             &transaction,
             "UPDATE jobs SET status = 'running', attempts = attempts + 1, \
+                    retry_safety = COALESCE(retry_safety, $5), manual_retry_authorized = false, \
                     lease_owner = $3, lease_until = now() + ($4::bigint * interval '1 millisecond'), \
                     generation = generation + 1, started_at = COALESCE(started_at, now()), updated_at = now() \
-             WHERE tenant_id = $1 AND id = $2 AND ( \
-                 (status = 'queued' AND available_at <= now()) OR \
-                 (status = 'running' AND lease_until <= now()) \
-             ) \
+             WHERE tenant_id = $1 AND id = $2 AND status IN ('queued', 'retry_waiting') \
+               AND available_at <= now() AND (attempts < max_attempts OR manual_retry_authorized) \
              RETURNING id, tenant_id, kind, payload, attempts, max_attempts, lease_owner, generation, lease_until",
             vec![
                 candidate.tenant_id.into(),
                 candidate.id.into(),
                 owner.into(),
                 duration_millis(lease_duration).into(),
+                Value::from(retry_safety.as_str()),
             ],
         )
         .await?;
@@ -962,8 +1447,8 @@ async fn claim_next_job(
         execute(
             &transaction,
             "INSERT INTO job_attempts \
-             (id, tenant_id, job_id, attempt_number, lease_owner, generation, status) \
-             VALUES ($1, $2, $3, $4, $5, $6, 'running')",
+             (id, tenant_id, job_id, attempt_number, lease_owner, generation, retry_safety, status) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'running')",
             vec![
                 attempt_id.into(),
                 claimed.tenant_id.into(),
@@ -971,6 +1456,7 @@ async fn claim_next_job(
                 attempt_number.into(),
                 claimed.lease_owner.into(),
                 claimed.generation.into(),
+                retry_safety.as_str().into(),
             ],
         )
         .await?;
@@ -984,6 +1470,7 @@ async fn claim_next_job(
                 "job_id": claimed.id,
                 "attempt_number": attempt_number,
                 "generation": claimed.generation,
+                "retry_safety": retry_safety.as_str(),
             }),
         )
         .await?;
@@ -998,6 +1485,7 @@ async fn claim_next_job(
                 lease_until: claimed.lease_until,
             },
             kind: claimed.kind,
+            retry_safety,
             payload: claimed.payload,
             max_attempts: claimed.max_attempts,
         }));
@@ -1098,11 +1586,12 @@ async fn complete_claim(
         transaction.rollback().await?;
         return Ok(false);
     }
-    execute(
+    let job = execute(
         &transaction,
         "UPDATE jobs SET status = 'succeeded', result = $5, lease_owner = NULL, lease_until = NULL, \
                 completed_at = now(), updated_at = now(), last_error_code = NULL, last_error_message = NULL \
-         WHERE tenant_id = $1 AND id = $2 AND status = 'running' AND lease_owner = $3 AND generation = $4",
+         WHERE tenant_id = $1 AND id = $2 AND status = 'running' AND lease_owner = $3 \
+           AND generation = $4 AND lease_until > now()",
         vec![
             claim.lease.tenant_id.into(),
             claim.lease.job_id.into(),
@@ -1112,6 +1601,10 @@ async fn complete_claim(
         ],
     )
     .await?;
+    if job.rows_affected() != 1 {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
     append_raw_job_event(
         &transaction,
         claim.lease.tenant_id,
@@ -1136,6 +1629,8 @@ async fn complete_claim(
 #[derive(FromQueryResult)]
 struct ClaimGuard {
     cancel_requested: bool,
+    external_operation_started: bool,
+    retry_safety: String,
 }
 
 async fn lock_current_claim(
@@ -1144,13 +1639,21 @@ async fn lock_current_claim(
 ) -> Result<Option<ClaimGuard>, JobsError> {
     Ok(fetch_one(
         transaction,
-        "SELECT (cancel_requested_at IS NOT NULL) AS cancel_requested FROM jobs \
-         WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
-           AND lease_owner = $3 AND generation = $4 AND lease_until > now() \
-         FOR UPDATE",
+        "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested, \
+                (attempt.external_started_at IS NOT NULL) AS external_operation_started, \
+                attempt.retry_safety \
+         FROM jobs job \
+         JOIN job_attempts attempt ON attempt.tenant_id = job.tenant_id \
+          AND attempt.job_id = job.id AND attempt.attempt_number = $3 \
+          AND attempt.lease_owner = $4 AND attempt.generation = $5 \
+         WHERE job.tenant_id = $1 AND job.id = $2 AND job.status = 'running' \
+           AND job.lease_owner = $4 AND job.generation = $5 AND job.lease_until > now() \
+           AND attempt.status = 'running' \
+         FOR UPDATE OF job, attempt",
         vec![
             lease.tenant_id.into(),
             lease.job_id.into(),
+            lease.attempt_number.into(),
             lease.lease_owner.into(),
             lease.generation.into(),
         ],
@@ -1170,11 +1673,20 @@ async fn fail_claim(
         transaction.rollback().await?;
         return Ok(None);
     };
-    // A cancellation request takes precedence over retry. Do not re-queue a
-    // Job that was explicitly cancelled while its handler was running.
-    let cancelled = guard.cancel_requested;
-    let retry = !cancelled && error.retryable && claim.lease.attempt_number < claim.max_attempts;
-    let attempt_status = if cancelled {
+    let retry_safety = JobRetrySafety::parse(&guard.retry_safety)?;
+    // The marker means the external result may be unknown. Idempotency only
+    // permits another attempt when it is explicitly retryable and budget
+    // remains; it does not turn an exhausted/non-retryable unknown result into
+    // a known failure. Those cases require reconciliation too.
+    let has_retry_budget = claim.lease.attempt_number < claim.max_attempts;
+    let may_retry = error.retryable && has_retry_budget;
+    let indeterminate = guard.external_operation_started
+        && (retry_safety != JobRetrySafety::Idempotent || guard.cancel_requested || !may_retry);
+    let cancelled = guard.cancel_requested && !guard.external_operation_started;
+    let retry = !cancelled && !indeterminate && may_retry;
+    let attempt_status = if indeterminate {
+        "indeterminate"
+    } else if cancelled {
         "cancelled"
     } else if retry {
         "retry_scheduled"
@@ -1193,8 +1705,12 @@ async fn fail_claim(
             claim.lease.lease_owner.into(),
             claim.lease.generation.into(),
             attempt_status.to_owned().into(),
-            error.code.clone().into(),
-            error.message.clone().into(),
+            if indeterminate { "external_outcome_unknown".to_owned() } else { error.code.clone() }.into(),
+            if indeterminate {
+                "External operation may have completed; reconciliation or explicit human resolution is required".to_owned()
+            } else {
+                error.message.clone()
+            }.into(),
         ],
     )
     .await?;
@@ -1202,13 +1718,35 @@ async fn fail_claim(
         transaction.rollback().await?;
         return Ok(None);
     }
-    if cancelled {
-        execute(
+
+    if indeterminate {
+        let job = execute(
+            &transaction,
+            "UPDATE jobs SET status = 'indeterminate', lease_owner = NULL, lease_until = NULL, \
+                    manual_retry_authorized = false, updated_at = now(), \
+                    last_error_code = 'external_outcome_unknown', \
+                    last_error_message = 'External operation may have completed; reconciliation or explicit human resolution is required' \
+             WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
+               AND lease_owner = $3 AND generation = $4 AND lease_until > now()",
+            vec![
+                claim.lease.tenant_id.into(),
+                claim.lease.job_id.into(),
+                claim.lease.lease_owner.into(),
+                claim.lease.generation.into(),
+            ],
+        )
+        .await?;
+        if job.rows_affected() != 1 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+    } else if cancelled {
+        let job = execute(
             &transaction,
             "UPDATE jobs SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, \
                     completed_at = now(), updated_at = now(), last_error_code = $5, last_error_message = $6 \
              WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
-               AND lease_owner = $3 AND generation = $4",
+               AND lease_owner = $3 AND generation = $4 AND lease_until > now()",
             vec![
                 claim.lease.tenant_id.into(),
                 claim.lease.job_id.into(),
@@ -1219,14 +1757,18 @@ async fn fail_claim(
             ],
         )
         .await?;
+        if job.rows_affected() != 1 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
     } else if retry {
-        execute(
+        let job = execute(
             &transaction,
-            "UPDATE jobs SET status = 'queued', available_at = now() + ($5::bigint * interval '1 millisecond'), \
+            "UPDATE jobs SET status = 'retry_waiting', available_at = now() + ($5::bigint * interval '1 millisecond'), \
                     lease_owner = NULL, lease_until = NULL, updated_at = now(), \
                     last_error_code = $6, last_error_message = $7 \
              WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
-               AND lease_owner = $3 AND generation = $4",
+               AND lease_owner = $3 AND generation = $4 AND lease_until > now()",
             vec![
                 claim.lease.tenant_id.into(),
                 claim.lease.job_id.into(),
@@ -1238,13 +1780,17 @@ async fn fail_claim(
             ],
         )
         .await?;
+        if job.rows_affected() != 1 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
     } else {
-        execute(
+        let job = execute(
             &transaction,
             "UPDATE jobs SET status = 'failed', lease_owner = NULL, lease_until = NULL, \
                     completed_at = now(), updated_at = now(), last_error_code = $5, last_error_message = $6 \
              WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
-               AND lease_owner = $3 AND generation = $4",
+               AND lease_owner = $3 AND generation = $4 AND lease_until > now()",
             vec![
                 claim.lease.tenant_id.into(),
                 claim.lease.job_id.into(),
@@ -1255,20 +1801,39 @@ async fn fail_claim(
             ],
         )
         .await?;
+        if job.rows_affected() != 1 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
     }
-    let event_type = if cancelled {
-        "job.cancelled"
+    let (event_type, event_key) = if indeterminate {
+        (
+            "job.indeterminate",
+            format!(
+                "job:{}:indeterminate:{}",
+                claim.lease.job_id, claim.lease.generation
+            ),
+        )
+    } else if cancelled {
+        (
+            "job.cancelled",
+            format!("job:{}:cancelled", claim.lease.job_id),
+        )
     } else if retry {
-        "job.retry_scheduled"
+        (
+            "job.retry_scheduled",
+            format!(
+                "job:{}:retry_scheduled:{}",
+                claim.lease.job_id, claim.lease.generation
+            ),
+        )
     } else {
-        "job.failed"
-    };
-    let event_key = if cancelled {
-        format!("job:{}:cancelled", claim.lease.job_id)
-    } else {
-        format!(
-            "job:{}:{}:{}",
-            claim.lease.job_id, attempt_status, claim.lease.generation
+        (
+            "job.failed",
+            format!(
+                "job:{}:failed:{}",
+                claim.lease.job_id, claim.lease.generation
+            ),
         )
     };
     append_raw_job_event(
@@ -1281,14 +1846,18 @@ async fn fail_claim(
             "job_id": claim.lease.job_id,
             "attempt_number": claim.lease.attempt_number,
             "generation": claim.lease.generation,
-            "error_code": error.code,
+            "retry_safety": retry_safety.as_str(),
+            "external_operation_started": guard.external_operation_started,
+            "error_code": if indeterminate { "external_outcome_unknown" } else { error.code.as_str() },
             "retryable": error.retryable,
-            "cancel_requested": cancelled,
+            "cancel_requested": guard.cancel_requested,
         }),
     )
     .await?;
     transaction.commit().await?;
-    Ok(Some(if cancelled {
+    Ok(Some(if indeterminate {
+        "indeterminate"
+    } else if cancelled {
         "cancelled"
     } else if retry {
         "retry_scheduled"
@@ -1301,20 +1870,25 @@ async fn cancel_claim(
     db: &DatabaseConnection,
     claim: &ClaimedJob,
     reason: &str,
-) -> Result<bool, JobsError> {
+) -> Result<Option<&'static str>, JobsError> {
     let reason = bounded_text(reason, MAX_ERROR_MESSAGE_LENGTH, "cancelled by handler");
     let transaction = db.begin().await?;
-    if lock_current_claim(&transaction, &claim.lease)
-        .await?
-        .is_none()
-    {
+    let Some(guard) = lock_current_claim(&transaction, &claim.lease).await? else {
         transaction.rollback().await?;
-        return Ok(false);
-    }
+        return Ok(None);
+    };
+    let (status, error_code, error_message) = if guard.external_operation_started {
+        (
+            "indeterminate",
+            "external_outcome_unknown",
+            "External operation may have completed; reconciliation or explicit human resolution is required".to_owned(),
+        )
+    } else {
+        ("cancelled", "cancelled", reason.clone())
+    };
     let attempt = execute(
         &transaction,
-        "UPDATE job_attempts SET status = 'cancelled', error_code = 'cancelled', \
-                error_message = $6, finished_at = now() \
+        "UPDATE job_attempts SET status = $6, error_code = $7, error_message = $8, finished_at = now() \
          WHERE tenant_id = $1 AND job_id = $2 AND attempt_number = $3 \
            AND lease_owner = $4 AND generation = $5 AND status = 'running'",
         vec![
@@ -1323,41 +1897,80 @@ async fn cancel_claim(
             claim.lease.attempt_number.into(),
             claim.lease.lease_owner.into(),
             claim.lease.generation.into(),
-            reason.clone().into(),
+            status.to_owned().into(),
+            error_code.into(),
+            error_message.clone().into(),
         ],
     )
     .await?;
     if attempt.rows_affected() != 1 {
         transaction.rollback().await?;
-        return Ok(false);
+        return Ok(None);
     }
-    execute(
+    let completed_at = if status == "cancelled" {
+        "now()"
+    } else {
+        "NULL"
+    };
+    let job = execute(
         &transaction,
-        "UPDATE jobs SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, \
-                cancel_requested_at = COALESCE(cancel_requested_at, now()), \
-                completed_at = now(), updated_at = now(), last_error_code = 'cancelled', last_error_message = $5 \
-         WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
-           AND lease_owner = $3 AND generation = $4",
+        &format!(
+            "UPDATE jobs SET status = $5, lease_owner = NULL, lease_until = NULL, \
+                    cancel_requested_at = COALESCE(cancel_requested_at, now()), \
+                    completed_at = {completed_at}, updated_at = now(), last_error_code = $6, last_error_message = $7 \
+             WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
+               AND lease_owner = $3 AND generation = $4 AND lease_until > now()"
+        ),
         vec![
             claim.lease.tenant_id.into(),
             claim.lease.job_id.into(),
             claim.lease.lease_owner.into(),
             claim.lease.generation.into(),
-            reason.clone().into(),
+            status.to_owned().into(),
+            error_code.into(),
+            error_message.clone().into(),
         ],
     )
     .await?;
+    if job.rows_affected() != 1 {
+        transaction.rollback().await?;
+        return Ok(None);
+    }
+    let (event_type, event_key) = if status == "indeterminate" {
+        (
+            "job.indeterminate",
+            format!(
+                "job:{}:indeterminate:{}",
+                claim.lease.job_id, claim.lease.generation
+            ),
+        )
+    } else {
+        (
+            "job.cancelled",
+            format!("job:{}:cancelled", claim.lease.job_id),
+        )
+    };
     append_raw_job_event(
         &transaction,
         claim.lease.tenant_id,
         claim.lease.job_id,
-        &format!("job:{}:cancelled", claim.lease.job_id),
-        "job.cancelled",
-        json!({ "job_id": claim.lease.job_id, "status": "cancelled", "reason": reason }),
+        &event_key,
+        event_type,
+        json!({
+            "job_id": claim.lease.job_id,
+            "status": status,
+            "reason": if status == "indeterminate" { "external_outcome_unknown" } else { reason.as_str() },
+            "external_operation_started": guard.external_operation_started,
+            "retry_safety": guard.retry_safety,
+        }),
     )
     .await?;
     transaction.commit().await?;
-    Ok(true)
+    Ok(Some(if status == "indeterminate" {
+        "indeterminate"
+    } else {
+        "cancelled"
+    }))
 }
 
 /// Claim one durable event for an outbox dispatcher. Claims are fenced in the

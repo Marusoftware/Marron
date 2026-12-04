@@ -7,6 +7,8 @@ pub struct Model {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub kind: String,
+    pub retry_safety: Option<String>,
+    pub manual_retry_authorized: bool,
     pub payload: Json,
     pub status: String,
     pub priority: i32,

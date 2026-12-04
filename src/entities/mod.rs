@@ -10,6 +10,8 @@ pub mod discovery_candidate;
 pub mod discovery_source;
 pub mod drift_candidate;
 #[allow(dead_code)]
+pub mod event_consumer_receipt;
+#[allow(dead_code)]
 pub mod event_outbox;
 pub mod jam_agent;
 pub mod jam_enrollment_token;
@@ -17,6 +19,8 @@ pub mod jam_enrollment_token;
 pub mod job;
 #[allow(dead_code)]
 pub mod job_attempt;
+#[allow(dead_code)]
+pub mod job_resolution;
 pub mod local_user;
 pub mod observed_state;
 pub mod policy_rule;

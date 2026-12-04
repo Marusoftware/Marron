@@ -6,6 +6,7 @@
 mod tests {
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
     use sea_orm_migration::MigratorTrait;
+    use uuid::Uuid;
 
     use crate::migration::Migrator;
 
@@ -36,6 +37,7 @@ mod tests {
                 "m20261203_000014_phase2_p1",
                 "m20261203_000015_physical_port_faces",
                 "m20261204_000016_jobs_worker_outbox",
+                "m20261204_000017_jobs_retry_safety_indeterminate",
             ]
         );
     }
@@ -58,7 +60,13 @@ mod tests {
         Migrator::up(&db, None)
             .await
             .expect("apply all migrations including Phase 3 Jobs foundation");
-        for table in ["jobs", "job_attempts", "event_outbox"] {
+        for table in [
+            "jobs",
+            "job_attempts",
+            "event_outbox",
+            "job_resolutions",
+            "event_consumer_receipts",
+        ] {
             let exists = db
                 .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
@@ -69,6 +77,30 @@ mod tests {
                 .is_some();
             assert!(exists, "Up must create {table}");
         }
+        let retry_safety_column = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='jobs' AND column_name='retry_safety'".to_owned(),
+            ))
+            .await
+            .expect("inspect Job retry-safety column")
+            .is_some();
+        assert!(
+            retry_safety_column,
+            "the retry safety policy must be persisted"
+        );
+        let external_start_column = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='job_attempts' AND column_name='external_started_at'".to_owned(),
+            ))
+            .await
+            .expect("inspect external-operation boundary marker")
+            .is_some();
+        assert!(
+            external_start_column,
+            "attempts must persist the external-operation boundary"
+        );
         let claim_index = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -79,10 +111,110 @@ mod tests {
             .is_some();
         assert!(claim_index, "Up must create the queued Job claim index");
 
+        // Re-apply 0017 over a deliberately old-schema pending retry. The old
+        // implementation had no external-effect marker, so the migration must
+        // quarantine this Job and its last Attempt instead of replaying it.
         Migrator::down(&db, Some(1))
             .await
-            .expect("revert Phase 3 Jobs and outbox migration");
-        for table in ["jobs", "job_attempts", "event_outbox"] {
+            .expect("temporarily roll back only the retry-safety migration");
+        let legacy_tenant_id = Uuid::new_v4();
+        let legacy_job_id = Uuid::new_v4();
+        let legacy_attempt_id = Uuid::new_v4();
+        let legacy_owner_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO tenants (id, slug, name) VALUES ($1, $2, 'Legacy Job migration fixture')",
+            vec![
+                legacy_tenant_id.into(),
+                format!("legacy-job-{}", legacy_tenant_id.simple()).into(),
+            ],
+        ))
+        .await
+        .expect("create legacy Job migration Tenant");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO jobs (id, tenant_id, kind, payload, status, max_attempts, attempts, generation, started_at) \
+             VALUES ($1, $2, 'legacy.retry', '{}'::jsonb, 'queued', 5, 1, 1, now() - interval '1 minute')",
+            vec![legacy_job_id.into(), legacy_tenant_id.into()],
+        ))
+        .await
+        .expect("insert legacy queued Job with one prior attempt");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO job_attempts (id, tenant_id, job_id, attempt_number, lease_owner, generation, status, started_at, finished_at, error_code, error_message) \
+             VALUES ($1, $2, $3, 1, $4, 1, 'retry_scheduled', now() - interval '1 minute', now(), 'legacy_retry', 'legacy implementation scheduled retry')",
+            vec![legacy_attempt_id.into(), legacy_tenant_id.into(), legacy_job_id.into(), legacy_owner_id.into()],
+        ))
+        .await
+        .expect("insert legacy retry-scheduled Attempt");
+        Migrator::up(&db, Some(1))
+            .await
+            .expect("apply retry-safety migration over legacy Job data");
+        let quarantined_job = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM jobs WHERE tenant_id = $1 AND id = $2 AND status = 'indeterminate' AND retry_safety = 'non_replayable'",
+                vec![legacy_tenant_id.into(), legacy_job_id.into()],
+            ))
+            .await
+            .expect("inspect migrated legacy Job")
+            .is_some();
+        assert!(
+            quarantined_job,
+            "legacy queued Job must become Indeterminate"
+        );
+        let quarantined_attempt = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM job_attempts WHERE tenant_id = $1 AND job_id = $2 AND status = 'indeterminate' AND retry_safety = 'non_replayable'",
+                vec![legacy_tenant_id.into(), legacy_job_id.into()],
+            ))
+            .await
+            .expect("inspect migrated legacy Attempt")
+            .is_some();
+        assert!(
+            quarantined_attempt,
+            "the last legacy Attempt must be marked Indeterminate"
+        );
+        let quarantine_event = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM event_outbox WHERE tenant_id = $1 AND aggregate_id = $2 AND event_type = 'job.indeterminate' AND payload->>'reason' = 'legacy_retry_outcome_unknown'",
+                vec![legacy_tenant_id.into(), legacy_job_id.into()],
+            ))
+            .await
+            .expect("inspect legacy Indeterminate outbox event")
+            .is_some();
+        assert!(
+            quarantine_event,
+            "legacy migration quarantine must append an outbox event"
+        );
+
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM job_attempts WHERE tenant_id = $1 AND job_id = $2",
+            vec![legacy_tenant_id.into(), legacy_job_id.into()],
+        ))
+        .await
+        .expect("remove the resolved disposable legacy Attempt fixture");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM jobs WHERE tenant_id = $1 AND id = $2",
+            vec![legacy_tenant_id.into(), legacy_job_id.into()],
+        ))
+        .await
+        .expect("remove the resolved disposable legacy Job fixture");
+
+        Migrator::down(&db, Some(2))
+            .await
+            .expect("revert retry safety and Phase 3 Jobs migrations");
+        for table in [
+            "jobs",
+            "job_attempts",
+            "event_outbox",
+            "job_resolutions",
+            "event_consumer_receipts",
+        ] {
             let exists = db
                 .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
@@ -136,9 +268,9 @@ mod tests {
             .is_some();
         assert!(source_guard, "Up must install source Interface validation");
 
-        // Migration 0016 is now the latest migration; also roll it back so
-        // this test still exercises exactly 0015, 0014, and 0013.
-        Migrator::down(&db, Some(4))
+        // Roll back migrations 0017 and 0016 as well so this test still
+        // exercises exactly 0015, 0014, and 0013.
+        Migrator::down(&db, Some(5))
             .await
             .expect("revert physical Port faces, P1, and Phase 2 hardening migrations");
         let has_lease_owner = db
@@ -217,8 +349,8 @@ mod tests {
             .is_some();
         assert!(group_guard, "Up must enforce MapGroup target existence");
 
-        // Include the newly added 0016 migration before rolling back 0015/0014.
-        Migrator::down(&db, Some(3))
+        // Include the two Phase 3 migrations before rolling back 0015/0014.
+        Migrator::down(&db, Some(4))
             .await
             .expect("revert physical Port faces and the Phase 2 P1 migration");
         for table in ["racks", "rack_mounts", "port_links"] {
@@ -290,8 +422,8 @@ mod tests {
         // Downgrade projects an oriented face back into the legacy position
         // field; the next Up must recover it as face rather than free-form
         // position. The disposable integration suite has prior Port fixtures.
-        // Include 0016 before rolling back the 0015 Port-face migration.
-        Migrator::down(&db, Some(2))
+        // Include migrations 0016 and 0017 before rolling back 0015.
+        Migrator::down(&db, Some(3))
             .await
             .expect("revert the physical Port face migration");
         let has_face = db

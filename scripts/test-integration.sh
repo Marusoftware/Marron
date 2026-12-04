@@ -47,10 +47,10 @@ for test_name in \
   phase2_operations_http_api_integration \
   phase2_p1_rack_ports_map_group_http_api_integration \
   discovery_lease_ownership_rejects_expired_workers \
-  phase3_jobs_worker_outbox_postgres_integration \
   phase3_jobs_outbox_migration_up_down_is_reversible \
   phase2_hardening_migration_up_down_is_reversible \
   phase2_p1_migration_up_down_is_reversible \
-  physical_port_faces_migration_up_down_is_reversible; do
+  physical_port_faces_migration_up_down_is_reversible \
+  phase3_jobs_worker_outbox_postgres_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done

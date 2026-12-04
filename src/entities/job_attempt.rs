@@ -10,6 +10,8 @@ pub struct Model {
     pub attempt_number: i16,
     pub lease_owner: Uuid,
     pub generation: i64,
+    pub retry_safety: String,
+    pub external_started_at: Option<DateTimeUtc>,
     pub status: String,
     pub result: Option<Json>,
     pub error_code: Option<String>,
