@@ -1,0 +1,1151 @@
+//! PostgreSQL-backed integration coverage for Phase 3.2-A WorkPlan Core.
+//!
+//! Run only against the disposable PostgreSQL instance created by
+//! `scripts/test-integration.sh`:
+//! `MARRON_TEST_DATABASE_URL=... cargo test --locked phase3_workplan_http_api_integration -- --ignored --nocapture`
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+    response::Response,
+};
+use chrono::Utc;
+use sea_orm::{
+    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Set, Statement,
+};
+use sea_orm_migration::MigratorTrait;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    auth::{self, CreatePolicyRule},
+    entities::{local_user, principal, tenant},
+    migration::Migrator,
+    workplans_httpapi,
+};
+
+struct Identity {
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    token: String,
+}
+
+async fn create_identity(
+    db: &sea_orm::DatabaseConnection,
+    tenant_id: Option<Uuid>,
+    label: &str,
+) -> Identity {
+    let now = Utc::now();
+    let tenant_id = match tenant_id {
+        Some(id) => id,
+        None => {
+            let id = Uuid::new_v4();
+            tenant::ActiveModel {
+                id: Set(id),
+                slug: Set(format!("workplans-{label}-{}", Uuid::new_v4().simple())),
+                name: Set(format!("WorkPlans {label}")),
+                created_at: Set(now),
+            }
+            .insert(db)
+            .await
+            .expect("create WorkPlan integration Tenant");
+            id
+        }
+    };
+    let principal_id = Uuid::new_v4();
+    let principal_model = principal::Model {
+        id: principal_id,
+        tenant_id,
+        kind: "user".into(),
+        is_system_admin: false,
+        created_at: now,
+    };
+    principal::ActiveModel {
+        id: Set(principal_id),
+        tenant_id: Set(tenant_id),
+        kind: Set("user".into()),
+        is_system_admin: Set(false),
+        created_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .expect("create WorkPlan integration Principal");
+    local_user::ActiveModel {
+        principal_id: Set(principal_id),
+        username: Set(format!("workplans-{label}-{}", Uuid::new_v4().simple())),
+        password_hash: Set("integration-test-session-only".into()),
+        disabled_at: Set(None),
+        created_at: Set(now),
+    }
+    .insert(db)
+    .await
+    .expect("create WorkPlan integration LocalUser");
+    let session = auth::issue_session(db, &principal_model)
+        .await
+        .expect("issue WorkPlan integration session");
+    Identity {
+        tenant_id,
+        principal_id,
+        token: session.access_token,
+    }
+}
+
+async fn grant_actions(db: &sea_orm::DatabaseConnection, identity: &Identity, actions: &[&str]) {
+    for action in actions {
+        auth::create_policy_rule(
+            db,
+            identity.tenant_id,
+            CreatePolicyRule {
+                principal_id: identity.principal_id,
+                resource_id: None,
+                action: (*action).into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+}
+
+async fn request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    payload: Option<Value>,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let body = payload
+        .map(|value| Body::from(value.to_string()))
+        .unwrap_or_else(Body::empty);
+    app.clone()
+        .oneshot(builder.body(body).expect("build request"))
+        .await
+        .expect("run WorkPlan request")
+}
+
+async fn json_body(response: Response) -> Value {
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body");
+    serde_json::from_slice(&bytes).expect("parse JSON response")
+}
+
+async fn create_task(
+    app: &Router,
+    token: &str,
+    work_plan_id: Uuid,
+    expected_version: i64,
+    title: &str,
+    task_type: &str,
+) -> Value {
+    let response = request(
+        app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(token),
+        Some(json!({
+            "expected_version": expected_version,
+            "title": title,
+            "task_type": task_type,
+            "ordinal": expected_version,
+            "required": true
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    json_body(response).await
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to the disposable integration PostgreSQL database"]
+async fn phase3_workplan_http_api_integration() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect WorkPlan integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations including Phase 3.2-A");
+
+    const ACTIONS: &[&str] = &[
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:suspend",
+        "workplans:resume",
+        "workplans:fail",
+        "workplans:cancel",
+        "workplans:complete",
+        "workplans:complete_override",
+        "workplans:task_start",
+        "workplans:task_complete",
+        "workplans:task_verify",
+        "workplans:task_skip",
+        "workplans:task_skip_required",
+        "workplans:task_skip_required_approve",
+        "workplans:task_reopen",
+        "workplans:task_resolve",
+        "workplans:progress",
+    ];
+    let owner = create_identity(&db, None, "owner").await;
+    let approver = create_identity(&db, Some(owner.tenant_id), "approver").await;
+    let same_tenant_without_policy = create_identity(&db, Some(owner.tenant_id), "no-policy").await;
+    let other_tenant = create_identity(&db, None, "other-tenant").await;
+    grant_actions(&db, &owner, ACTIONS).await;
+    grant_actions(&db, &approver, ACTIONS).await;
+    grant_actions(&db, &other_tenant, &["workplans:read"]).await;
+
+    let app = workplans_httpapi::router(db.clone());
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','workplan-test-resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create WorkPlan test Resource");
+
+    let work_plan_request_id = Uuid::new_v4();
+    let create_work_plan_payload = json!({
+        "client_request_id":work_plan_request_id,
+        "title":"Phase 3.2-A integration",
+        "description":"Lifecycle, dependency, attempt and progress coverage",
+        "progress_mode":"hybrid"
+    });
+    let response = request(
+        &app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(create_work_plan_payload.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = json_body(response).await;
+    let work_plan_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    assert_eq!(created["status"], "draft");
+    assert_eq!(created["version"], 1);
+    let duplicate = request(
+        &app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(create_work_plan_payload.clone()),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::CREATED);
+    let duplicate = json_body(duplicate).await;
+    assert_eq!(duplicate["id"], created["id"]);
+    assert_eq!(duplicate["version"], created["version"]);
+    let mismatched_duplicate = request(
+        &app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({
+            "client_request_id":work_plan_request_id,
+            "title":"different payload",
+            "progress_mode":"hybrid"
+        })),
+    )
+    .await;
+    assert_eq!(mismatched_duplicate.status(), StatusCode::CONFLICT);
+
+    let denied = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&same_tenant_without_policy.token),
+        None,
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let isolated = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&other_tenant.token),
+        None,
+    )
+    .await;
+    assert_eq!(isolated.status(), StatusCode::NOT_FOUND);
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":1,
+            "principal_id":owner.principal_id,
+            "assignment_kind":"responsible"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":2,
+            "resource_id":resource_id,
+            "target_role":"target"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let task_request_id = Uuid::new_v4();
+    let task_payload = json!({
+        "client_request_id":task_request_id,
+        "expected_version":3,
+        "title":"prepare",
+        "task_type":"manual",
+        "ordinal":3,
+        "required":true
+    });
+    let task_a_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(task_payload.clone()),
+    )
+    .await;
+    assert_eq!(task_a_response.status(), StatusCode::CREATED);
+    let task_a = json_body(task_a_response).await;
+    let task_a_duplicate = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(task_payload),
+    )
+    .await;
+    assert_eq!(task_a_duplicate.status(), StatusCode::CREATED);
+    let task_a_duplicate = json_body(task_a_duplicate).await;
+    assert_eq!(task_a_duplicate["id"], task_a["id"]);
+    let task_a_mismatch = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "client_request_id":task_request_id,
+            "expected_version":3,
+            "title":"different task",
+            "task_type":"manual",
+            "ordinal":3,
+            "required":true
+        })),
+    )
+    .await;
+    assert_eq!(task_a_mismatch.status(), StatusCode::CONFLICT);
+    let task_b = create_task(&app, &owner.token, work_plan_id, 4, "configure", "manual").await;
+    let task_d = create_task(&app, &owner.token, work_plan_id, 5, "retryable", "manual").await;
+    let task_e = create_task(&app, &owner.token, work_plan_id, 6, "uncertain", "manual").await;
+    let verify_task = create_task(
+        &app,
+        &owner.token,
+        work_plan_id,
+        7,
+        "verify change",
+        "verification",
+    )
+    .await;
+    let task_a_id = Uuid::parse_str(task_a["id"].as_str().unwrap()).unwrap();
+    let task_b_id = Uuid::parse_str(task_b["id"].as_str().unwrap()).unwrap();
+    let task_d_id = Uuid::parse_str(task_d["id"].as_str().unwrap()).unwrap();
+    let task_e_id = Uuid::parse_str(task_e["id"].as_str().unwrap()).unwrap();
+    let verify_task_id = Uuid::parse_str(verify_task["id"].as_str().unwrap()).unwrap();
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_b_id}/dependencies"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":8,
+            "predecessor_task_id":task_a_id,
+            "allow_skipped_predecessor":false
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cycle = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/dependencies"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":9,
+            "predecessor_task_id":task_b_id
+        })),
+    )
+    .await;
+    assert_eq!(cycle.status(), StatusCode::CONFLICT);
+
+    let listed = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let listed = json_body(listed).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == task_b_id.to_string())
+            .unwrap()["blocked"],
+        true
+    );
+
+    let stale_version = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":8})),
+    )
+    .await;
+    assert_eq!(stale_version.status(), StatusCode::CONFLICT);
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":9})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let planned = json_body(response).await;
+    assert_eq!(planned["status"], "planned");
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned["version"]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let started = json_body(response).await;
+    assert_eq!(started["status"], "in_progress");
+
+    let response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/progress"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":started["version"],
+            "value":35,
+            "reason":"on-site work estimate"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let progress_plan = json_body(response).await;
+    assert_eq!(progress_plan["manual_progress"], 35);
+
+    let blocked = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_b_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+
+    let start_a = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(start_a.status(), StatusCode::CREATED);
+    let attempt_a = json_body(start_a).await;
+    let attempt_a_id = attempt_a["id"].as_str().unwrap().to_owned();
+    let completed_a = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"outcome":"succeeded","result_summary":"prepared","result":{}})),
+    )
+    .await;
+    assert_eq!(completed_a.status(), StatusCode::OK);
+
+    let evidence = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/attempts/{attempt_a_id}/evidence"),
+        Some(&owner.token),
+        Some(json!({"evidence_kind":"external_uri","external_uri":"https://example.invalid/proof","label":"pre-change evidence"})),
+    )
+    .await;
+    assert_eq!(evidence.status(), StatusCode::CREATED);
+    let evidence = json_body(evidence).await;
+    assert_eq!(evidence["evidence_kind"], "external_uri");
+    let wrong_task_evidence = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{task_b_id}/attempts/{attempt_a_id}/evidence"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(wrong_task_evidence.status(), StatusCode::NOT_FOUND);
+
+    let start_b = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_b_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(start_b.status(), StatusCode::CREATED);
+    let completed_b = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_b_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"outcome":"succeeded","result_summary":"configured","result":{}})),
+    )
+    .await;
+    assert_eq!(completed_b.status(), StatusCode::OK);
+
+    let start_d = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_d_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(start_d.status(), StatusCode::CREATED);
+    let failed_d = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_d_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"outcome":"failed","result_summary":"first attempt failed","result":{}})),
+    )
+    .await;
+    assert_eq!(failed_d.status(), StatusCode::OK);
+    let retry_d = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_d_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":3,"reason":"retry after correcting prerequisite"})),
+    )
+    .await;
+    assert_eq!(retry_d.status(), StatusCode::CREATED);
+    let retry_d = json_body(retry_d).await;
+    assert_eq!(retry_d["attempt_number"], 2);
+    let completed_d = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_d_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":5,"outcome":"succeeded","result_summary":"retry succeeded","result":{}})),
+    )
+    .await;
+    assert_eq!(completed_d.status(), StatusCode::OK);
+    let attempts_d = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{task_d_id}/attempts"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let attempts_d = json_body(attempts_d).await;
+    assert_eq!(attempts_d["items"].as_array().unwrap().len(), 2);
+    assert_eq!(attempts_d["items"][0]["status"], "failed");
+    assert_eq!(attempts_d["items"][1]["status"], "succeeded");
+
+    let start_e = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_e_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(start_e.status(), StatusCode::CREATED);
+    let attempt_e = json_body(start_e).await;
+    let attempt_e_id = attempt_e["id"].as_str().unwrap().to_owned();
+    let indeterminate = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_e_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"outcome":"indeterminate","result_summary":"result not confirmed","result":{}})),
+    )
+    .await;
+    assert_eq!(indeterminate.status(), StatusCode::OK);
+    let indeterminate_task = json_body(indeterminate).await;
+    assert_eq!(indeterminate_task["status"], "indeterminate");
+    let resolved = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_e_id}/resolve"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":indeterminate_task["version"],
+            "attempt_id":attempt_e_id,
+            "outcome":"not_applied",
+            "reason":"checked device state; the change was not applied"
+        })),
+    )
+    .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let resolved = json_body(resolved).await;
+    assert_eq!(resolved["status"], "pending");
+    let start_e_retry = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_e_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":resolved["version"]})),
+    )
+    .await;
+    assert_eq!(start_e_retry.status(), StatusCode::CREATED);
+    let start_e_retry = json_body(start_e_retry).await;
+    assert_eq!(start_e_retry["attempt_number"], 2);
+    let completed_e = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_e_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":5,"outcome":"succeeded","result_summary":"checked and applied","result":{}})),
+    )
+    .await;
+    assert_eq!(completed_e.status(), StatusCode::OK);
+    let attempts_e = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{task_e_id}/attempts"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let attempts_e = json_body(attempts_e).await;
+    assert_eq!(attempts_e["items"][0]["status"], "indeterminate");
+    assert_eq!(attempts_e["items"][1]["status"], "succeeded");
+
+    let verification_skip = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{verify_task_id}/skip"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"reason":"cannot skip verification"})),
+    )
+    .await;
+    assert_eq!(verification_skip.status(), StatusCode::CONFLICT);
+
+    let work_plan = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let work_plan = json_body(work_plan).await;
+    assert_eq!(work_plan["status"], "verification");
+    assert_eq!(work_plan["progress"]["task_progress"], 80);
+    assert_eq!(work_plan["progress"]["manual_progress"], 35);
+    assert!(
+        work_plan["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event_type"] == "verification_started")
+    );
+
+    let reopen_manual_task = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/reopen"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":3,
+            "reason":"additional change discovered during verification"
+        })),
+    )
+    .await;
+    assert_eq!(reopen_manual_task.status(), StatusCode::OK);
+    assert_eq!(json_body(reopen_manual_task).await["status"], "pending");
+    let reopened_plan = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(json_body(reopened_plan).await["status"], "in_progress");
+    let restart_manual_task = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(restart_manual_task.status(), StatusCode::CREATED);
+    let recomplete_manual_task = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/complete"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":5,
+            "outcome":"succeeded",
+            "result_summary":"rechecked during verification",
+            "result":{}
+        })),
+    )
+    .await;
+    assert_eq!(recomplete_manual_task.status(), StatusCode::OK);
+    let reverified_plan = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let reverified_plan = json_body(reverified_plan).await;
+    assert_eq!(reverified_plan["status"], "verification");
+    assert!(
+        reverified_plan["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event_type"] == "verification_reopened")
+    );
+
+    let start_verify = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{verify_task_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(start_verify.status(), StatusCode::CREATED);
+    let verify_complete = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{verify_task_id}/verify"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"outcome":"succeeded","result_summary":"verified","result":{}})),
+    )
+    .await;
+    assert_eq!(verify_complete.status(), StatusCode::OK);
+    let before_complete = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let before_complete = json_body(before_complete).await;
+    assert_eq!(before_complete["progress"]["task_progress"], 100);
+    let completed = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/complete"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":before_complete["version"],
+            "result_summary":"all work and verification completed"
+        })),
+    )
+    .await;
+    assert_eq!(completed.status(), StatusCode::OK);
+    let completed = json_body(completed).await;
+    assert_eq!(completed["status"], "completed");
+
+    // Required skip is a distinct two-person decision, then an independently
+    // audited Completion Exception is needed to satisfy the WorkPlan gate.
+    let skip_plan_response = request(
+        &app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Required skip decision","progress_mode":"tasks"})),
+    )
+    .await;
+    assert_eq!(skip_plan_response.status(), StatusCode::CREATED);
+    let skip_plan = json_body(skip_plan_response).await;
+    let skip_plan_id = Uuid::parse_str(skip_plan["id"].as_str().unwrap()).unwrap();
+    let assign = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(assign.status(), StatusCode::CREATED);
+    let target = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id})),
+    )
+    .await;
+    assert_eq!(target.status(), StatusCode::CREATED);
+    let required_task = create_task(
+        &app,
+        &owner.token,
+        skip_plan_id,
+        3,
+        "waived required step",
+        "manual",
+    )
+    .await;
+    let required_task_id = Uuid::parse_str(required_task["id"].as_str().unwrap()).unwrap();
+    let optional_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":4,
+            "title":"optional follow-up",
+            "ordinal":5,
+            "required":false
+        })),
+    )
+    .await;
+    assert_eq!(optional_response.status(), StatusCode::CREATED);
+    let optional_task = json_body(optional_response).await;
+    let optional_task_id = Uuid::parse_str(optional_task["id"].as_str().unwrap()).unwrap();
+    let optional_skip = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{optional_task_id}/skip"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"reason":"optional work outside this window"})),
+    )
+    .await;
+    assert_eq!(optional_skip.status(), StatusCode::OK);
+    assert_eq!(json_body(optional_skip).await["status"], "skipped");
+    let skip_request = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{required_task_id}/skip-requests"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"reason":"not required for this execution window"})),
+    )
+    .await;
+    assert_eq!(skip_request.status(), StatusCode::CREATED);
+    let skip_request = json_body(skip_request).await;
+    let skip_request_id = Uuid::parse_str(skip_request["id"].as_str().unwrap()).unwrap();
+    let self_approval = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-skip-requests/{skip_request_id}/decision"),
+        Some(&owner.token),
+        Some(json!({"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(self_approval.status(), StatusCode::CONFLICT);
+    let approved = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-skip-requests/{skip_request_id}/decision"),
+        Some(&approver.token),
+        Some(json!({"decision":"approved","reason":"approved by a separate Principal"})),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::CREATED);
+    let approved = json_body(approved).await;
+    assert_eq!(approved["decision"], "approved");
+
+    let plan_skip = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":8})),
+    )
+    .await;
+    assert_eq!(plan_skip.status(), StatusCode::OK);
+    let plan_skip = json_body(plan_skip).await;
+    let start_skip = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":plan_skip["version"]})),
+    )
+    .await;
+    assert_eq!(start_skip.status(), StatusCode::OK);
+    let start_skip = json_body(start_skip).await;
+    let exception = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/completion-exceptions"),
+        Some(&approver.token),
+        Some(json!({
+            "expected_version":start_skip["version"],
+            "task_ids":[required_task_id],
+            "reason":"approved waiver for this plan"
+        })),
+    )
+    .await;
+    assert_eq!(exception.status(), StatusCode::OK);
+    let exception = json_body(exception).await;
+    let completed_skip = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{skip_plan_id}/complete-override"),
+        Some(&approver.token),
+        Some(json!({
+            "expected_version":exception["version"],
+            "result_summary":"completed with an approved exception",
+            "task_ids":[required_task_id],
+            "reason":"the previously approved exception remains in force"
+        })),
+    )
+    .await;
+    assert_eq!(completed_skip.status(), StatusCode::OK);
+    let completed_skip = json_body(completed_skip).await;
+    assert_eq!(completed_skip["status"], "completed");
+
+    let cancel_plan_response = request(
+        &app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Running task cancellation guard"})),
+    )
+    .await;
+    assert_eq!(cancel_plan_response.status(), StatusCode::CREATED);
+    let cancel_plan = json_body(cancel_plan_response).await;
+    let cancel_plan_id = Uuid::parse_str(cancel_plan["id"].as_str().unwrap()).unwrap();
+    let cancel_assignment = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{cancel_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(cancel_assignment.status(), StatusCode::CREATED);
+    let cancel_target = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{cancel_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id})),
+    )
+    .await;
+    assert_eq!(cancel_target.status(), StatusCode::CREATED);
+    let cancel_task = create_task(
+        &app,
+        &owner.token,
+        cancel_plan_id,
+        3,
+        "running task",
+        "manual",
+    )
+    .await;
+    let cancel_task_id = Uuid::parse_str(cancel_task["id"].as_str().unwrap()).unwrap();
+    let planned_cancel = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{cancel_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(planned_cancel.status(), StatusCode::OK);
+    let planned_cancel = json_body(planned_cancel).await;
+    let started_cancel = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{cancel_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned_cancel["version"]})),
+    )
+    .await;
+    assert_eq!(started_cancel.status(), StatusCode::OK);
+    let started_cancel = json_body(started_cancel).await;
+    let started_cancel_task = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{cancel_task_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(started_cancel_task.status(), StatusCode::CREATED);
+    let running_cancel = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{cancel_plan_id}/cancel"),
+        Some(&owner.token),
+        Some(json!({"expected_version":started_cancel["version"] + 1})),
+    )
+    .await;
+    assert_eq!(running_cancel.status(), StatusCode::CONFLICT);
+    let finish_cancel_task = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{cancel_task_id}/complete"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"outcome":"cancelled","result_summary":"stopped safely","result":{}})),
+    )
+    .await;
+    assert_eq!(finish_cancel_task.status(), StatusCode::OK);
+    let cancelled = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{cancel_plan_id}/cancel"),
+        Some(&owner.token),
+        Some(json!({"expected_version":started_cancel["version"] + 2})),
+    )
+    .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    assert_eq!(json_body(cancelled).await["status"], "cancelled");
+
+    let audit_count = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type LIKE 'workplans.%'",
+            vec![owner.tenant_id.into()],
+        ))
+        .await
+        .expect("read WorkPlan audit count")
+        .expect("audit aggregate row")
+        .try_get_by::<i64, _>("count")
+        .expect("read audit count");
+    assert!(
+        audit_count >= 20,
+        "expected transactional WorkPlan Audit records"
+    );
+
+    let down_is_blocked = Migrator::down(&db, Some(1)).await;
+    assert!(
+        down_is_blocked.is_err(),
+        "Down must refuse while WorkPlan data exists"
+    );
+    let schema_remains = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='work_plans'".to_owned(),
+        ))
+        .await
+        .expect("inspect WorkPlan schema after refused Down")
+        .is_some();
+    assert!(
+        schema_remains,
+        "a refused Down must leave schema and data intact"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to the disposable integration PostgreSQL database"]
+async fn phase3_workplan_migration_up_down_up_is_safe() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let base_db = Database::connect(database_url.clone())
+        .await
+        .expect("connect migration integration database");
+    let schema = format!("workplan_migration_{}", Uuid::new_v4().simple());
+    base_db
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .expect("create isolated migration test schema");
+
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let scoped_db = Database::connect(options)
+        .await
+        .expect("connect isolated migration test schema");
+    scoped_db
+        .execute_unprepared(&format!("SET search_path TO {schema}, public"))
+        .await
+        .expect("select isolated migration schema");
+
+    Migrator::up(&scoped_db, None)
+        .await
+        .expect("migrate isolated schema up");
+    Migrator::down(&scoped_db, Some(1))
+        .await
+        .expect("empty WorkPlan migration can roll back safely");
+    let removed = scoped_db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='work_plans'".to_owned(),
+        ))
+        .await
+        .expect("check empty migration Down")
+        .is_none();
+    assert!(removed, "Down removes the empty Phase 3.2-A schema");
+
+    Migrator::up(&scoped_db, None)
+        .await
+        .expect("migrate isolated schema up after Down");
+    let restored = scoped_db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='work_plans'".to_owned(),
+        ))
+        .await
+        .expect("check migration Up after Down")
+        .is_some();
+    assert!(restored, "Up restores the Phase 3.2-A schema after Down");
+
+    scoped_db
+        .close()
+        .await
+        .expect("close isolated migration connection");
+    base_db
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .expect("remove isolated migration test schema");
+}

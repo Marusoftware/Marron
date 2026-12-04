@@ -4,10 +4,26 @@
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
+    use sea_orm::{
+        ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
+    };
     use sea_orm_migration::MigratorTrait;
 
     use crate::migration::Migrator;
+
+    async fn rollback_from(db: &DatabaseConnection, migration_name: &str) {
+        let applied = Migrator::get_applied_migrations(db)
+            .await
+            .expect("read applied migration list");
+        let steps = applied
+            .iter()
+            .filter(|migration| migration.name() >= migration_name)
+            .count();
+        assert!(steps > 0, "target migration {migration_name} is applied");
+        Migrator::down(db, Some(steps as u32))
+            .await
+            .unwrap_or_else(|error| panic!("rollback from {migration_name}: {error}"));
+    }
 
     #[test]
     fn migration_registry_has_expected_names_in_order() {
@@ -35,6 +51,7 @@ mod tests {
                 "m20261202_000013_phase2_hardening",
                 "m20261203_000014_phase2_p1",
                 "m20261203_000015_physical_port_faces",
+                "m20261204_000018_phase3_workplans",
             ]
         );
     }
@@ -76,9 +93,7 @@ mod tests {
             .is_some();
         assert!(source_guard, "Up must install source Interface validation");
 
-        Migrator::down(&db, Some(3))
-            .await
-            .expect("revert physical Port faces, P1, and Phase 2 hardening migrations");
+        rollback_from(&db, "m20261202_000013_phase2_hardening").await;
         let has_lease_owner = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -155,9 +170,7 @@ mod tests {
             .is_some();
         assert!(group_guard, "Up must enforce MapGroup target existence");
 
-        Migrator::down(&db, Some(2))
-            .await
-            .expect("revert physical Port faces and the Phase 2 P1 migration");
+        rollback_from(&db, "m20261203_000014_phase2_p1").await;
         for table in ["racks", "rack_mounts", "port_links"] {
             let exists = db
                 .query_one_raw(Statement::from_string(
@@ -227,9 +240,7 @@ mod tests {
         // Downgrade projects an oriented face back into the legacy position
         // field; the next Up must recover it as face rather than free-form
         // position. The disposable integration suite has prior Port fixtures.
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("revert the physical Port face migration");
+        rollback_from(&db, "m20261203_000015_physical_port_faces").await;
         let has_face = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,

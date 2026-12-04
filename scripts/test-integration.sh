@@ -49,6 +49,8 @@ for test_name in \
   discovery_lease_ownership_rejects_expired_workers \
   phase2_hardening_migration_up_down_is_reversible \
   phase2_p1_migration_up_down_is_reversible \
-  physical_port_faces_migration_up_down_is_reversible; do
+  physical_port_faces_migration_up_down_is_reversible \
+  phase3_workplan_migration_up_down_up_is_safe \
+  phase3_workplan_http_api_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done
