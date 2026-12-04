@@ -1,411 +1,228 @@
 # WorkPlan and Maintenance Design
 
-**Document status:** Accepted (domain direction and user-selected policies); detailed schema and integration contracts remain Proposed or Draft where identified below.  
-**Last reviewed:** 2026-12-03  
-**Target implementation baseline:** Phase 2 integration branch, currently under review in [PR #2](https://github.com/Marusoftware/Marron/pull/2).  
-**Scope:** Internal engineering design. This document is not a user guide and does not claim that WorkPlan or Maintenance has been implemented.
+**Document status:** Accepted domain direction; Phase 3.2 implementation specification is Proposed. Remaining decisions are listed as Draft / Open.
+**Last reviewed:** 2026-12-04
+**Implementation baseline:** `main` at `a1a62e4976e43a61443d49176ae58d8253744c45` (Phase 2 integration, 2026-12-03).
+**Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6) is Open / Draft and has not been merged into `main`.
+**Scope:** Internal engineering design. WorkPlan, Maintenance, and multi-owner Protection are not implemented by this baseline.
+
+The detailed Phase 3.2 specification is [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](phase3-workplan-maintenance.md). This document preserves the accepted domain direction and summarizes the recommended design boundary.
 
 ## 1. Status vocabulary
 
-Every design statement uses one of the repository's design states:
+- **Draft** — under discussion; no decision made.
+- **Proposed** — a concrete design recommendation that still needs review.
+- **Accepted** — a policy or direction explicitly accepted by the user; implementation may still be absent.
+- **Implemented** — present in the named code snapshot.
+- **Superseded** — replaced by a later decision.
 
-- **Draft** — under discussion; not yet a proposal.
-- **Proposed** — a concrete proposal that has not been approved.
-- **Accepted** — direction or policy explicitly accepted; not necessarily implemented.
-- **Implemented** — present in the inspected code on the referenced branch. A PR branch is not a merged release.
-- **Superseded** — replaced by a later design.
+Accepted requirements must not be described as implemented functionality.
 
-Where a section contains both accepted requirements and implementation proposals, the distinction is called out explicitly.
+## 2. Accepted domain policies
 
-## 2. Context and discussion history
+| Topic | Accepted direction |
+|---|---|
+| WorkPlan scope | Covers manual and automated work. It is not a Maintenance-only ticket. |
+| Targets | One WorkPlan may cover multiple targets. Future non-Resource targets must remain possible. |
+| Work ownership | Record assignees, responsible person, schedule, Tasks, progress, result, and completion. |
+| Operations boundary | WorkPlan is the parent work record. Actual infrastructure changes use the existing Operations workflow. |
+| Maintenance | A separate entity and lifecycle. A WorkPlan does not imply Maintenance has started. |
+| Start confirmation | Scheduled time alone never activates Maintenance. An authorized person explicitly confirms the start. |
+| Initial Maintenance scope | Resource-level. Recurring Maintenance generation is excluded from the first implementation. |
+| Protection granularity | Protection is applied per Resource. |
+| Protection ownership | A WorkPlan owns only the Protection Requests it creates. Multiple WorkPlans and independent sources may protect one Resource concurrently. |
+| Protection release | Completing a WorkPlan releases only its own requests. Other active requests keep the Resource protected. |
+| Conflict handling | WorkPlan conflicts warn but do not by themselves block creation, editing, or starting. |
+| Observation | Discovery, Observed State, and monitoring continue during Protection where operationally safe. |
+| Change control | Automated mutation and Apply must consult Effective Protection. |
+| Progress | Support Task-derived and manual progress. Hybrid exposes both values separately. |
+| External integrations | Chat / Calendar are future integrations. Marron Core remains the authoritative WorkPlan store and authorization boundary. |
 
-The starting requirement was to extend the existing Resource Protection mechanism into a way to plan and coordinate human work. A maintenance lock alone is insufficient: operators need to describe multi-target work, assign people, schedule it, track tasks and progress, record results, and prevent Marron automation from interfering with work in progress.
+## 3. Current implementation baseline
 
-The discussion established the following direction:
+### 3.1 Operations and Resource Protection
 
-1. WorkPlan covers both manual and automated work. It is not restricted to maintenance windows.
-2. A WorkPlan may cover multiple Resources today and must be extensible to non-Resource managed objects in the future.
-3. A scheduled Maintenance reservation and actual work start are separate. Reaching the scheduled time does not itself activate Maintenance; an assigned person must explicitly confirm the start.
-4. Protection is configured/applied per Resource.
-5. Concurrent or overlapping WorkPlans are permitted. Marron warns about conflicts but does not block creation, editing, or starting solely because of a detected WorkPlan conflict.
-6. Progress supports both Task/checklist-derived progress and manual adjustment.
-7. Completing a WorkPlan releases the Protection requests owned by that WorkPlan as part of the completion operation. This must not remove protection still required by another source.
-8. Recurring maintenance generation is outside the initial implementation.
-9. Chat and calendar integration are part of the intended wider Marron direction. WorkPlan must therefore be designed as a Core-owned domain that external integrations can notify, display, and operate through authenticated Marron actions. Chat/calendar services must not become the authoritative store for WorkPlan state.
+The Phase 2 implementation on `main` contains Operations Plan, Preview, digest-bound Approval, Apply, Verify, Rollback, operation Runs, per-Resource execution locks, Adapter integration, and Resource Protection.
 
-The design was accepted as the basic direction in the conversation on 2026-12-03. The exact database mapping, event contracts, progress aggregation formula, integration protocols, and detailed state-transition guards remain open unless explicitly marked Accepted below.
+Migration `0010_operations.sql` creates `resource_protections`. Each record has a Tenant and Resource, a `human_work` or `maintenance` kind, reason/details, creator and start time, optional expiry, and release attribution. The partial unique index `resource_protections_one_active_per_resource_idx` allows at most one active record per Resource.
 
-## 3. Existing implementation baseline
+The Operations implementation checks Protection during Plan creation and Preview and checks it again while acquiring the run and Resource locks for Apply, Verify, and Rollback. Protection creation locks the Resource and refuses to start while an unexpired Operation run lock exists. Protection creation/release write append-only Audit Events.
 
-**Status: Implemented on `codex/phase2-integration` / PR #2; not merged into `main`.**
+This schema cannot represent independent simultaneous requests from two WorkPlans. It must be evolved before overlapping WorkPlans can independently protect the same Resource. Removing the unique index by itself would be unsafe: Operations needs a well-defined aggregate and transaction boundary.
 
-The inspected branch already contains an Operations module and a Resource Protection mechanism. WorkPlan / Maintenance domain entities and workflows are not present in the inspected implementation.
+### 3.2 Other existing domain models
 
-### 3.1 Existing Operations
+Phase 2 provides tenant-scoped Resource, Interface, Port, Cable, Connection, VLAN, L2Domain, VRF, IPAM Prefix / Address / Assignment, Discovery authorization, Observation / Snapshot, Desired State, and Drift data. These models use explicit same-Tenant foreign keys. They do not share one universal Managed Object identity.
 
-The existing implementation provides:
+The Policy engine is default-deny; explicit deny takes precedence. Policy actions may be scoped to a Resource. Audit Events are append-only. New domain records must use the authenticated Tenant and same-Tenant foreign keys and reuse the existing Policy and Audit mechanisms.
 
-- `operation_plans`, `operation_plan_resources`, and `operation_plan_steps`.
-- Plan Preview, digest-bound approval, Apply, Verify, and Rollback workflows.
-- `operation_runs`, `operation_run_steps`, and per-Resource execution locks.
-- An Adapter bridge; Operations does not independently implement device command execution.
-- Tenant-scoped policy checks and append-only audit events.
+### 3.3 Phase 3.1 Job dependency
 
-The existing Operations Plan is an executable change plan, not a human work ticket. WorkPlan should reference or associate with an Operation Plan where a Task requires a controlled infrastructure change; it must not duplicate the Plan / Preview / Approval / Apply / Verify / Rollback engine.
+PR #6 contains a proposed-to-main but unmerged durable Job / Worker / Outbox foundation. Its reviewed design includes PostgreSQL lease fencing, per-kind retry safety (`idempotent`, `reconcilable`, `non_replayable`), a durable external-effect marker, Indeterminate outcomes/resolution, and transactional event delivery / consumer receipts.
 
-### 3.2 Existing Resource Protection
+The main branch does not contain this Job foundation yet. Phase 3.2 WorkPlan records, Manual Tasks, Maintenance, progress, conflict warnings, and Protection ownership can be designed independently. Automated Task execution must wait for PR #6 to merge and for a safe Job-to-Protection transaction boundary to be implemented. No fallback queue with weaker replay guarantees is acceptable.
 
-Migration `0010_operations.sql` and `src/operations/mod.rs` implement `resource_protections` with:
+## 4. Proposed domain boundaries
 
-- Tenant and Resource identity.
-- `protection_kind` values `human_work` and `maintenance`.
-- Reason and optional details.
-- Starting Principal and timestamp.
-- Optional expiry.
-- Release Principal, timestamp, and release kind (`manual` or `expired`).
+### 4.1 WorkPlan
 
-The API is exposed at:
+WorkPlan is the parent record for one unit of work. It owns purpose, work type, status, priority, creator, current responsible person, assignments, planned and actual times, targets, Tasks, progress, result, and completion history.
 
-- `GET /api/v1/operations/protections`
-- `POST /api/v1/operations/protections`
-- `DELETE /api/v1/operations/protections/{protection_id}`
+Work types should be bounded, validated strings rather than a closed enum so that future work categories can be added without changing the domain concept for every category.
 
-The database currently enforces **at most one active Protection row per Resource** with the partial unique index `resource_protections_one_active_per_resource_idx`. A second active protection for the same Resource conflicts. Creating Protection also checks that no unexpired Operation run lock is active for that Resource. Operations checks active Protection before creating and previewing a Plan and rejects protected targets.
+### 4.2 Work Targets
 
-This is a concrete, narrower mechanism than the future Protection model discussed below. The current implementation does not provide configurable None / Soft / Strict / Custom modes, WorkPlan ownership links, or multiple concurrent protection requests aggregated into an effective policy.
+**Proposed:** begin with a typed Resource target relation. This provides a direct same-Tenant FK and matches the Resource-level Maintenance and Protection boundary.
 
-Protection creation and release write audit events (`operations.resource_protected` and `operations.resource_protection_released`). The existing audit store is append-only. Reuse this security/accountability boundary rather than creating a second security audit system.
+Do not add a free `target_type + target_id` pair. Do not force every existing entity into a universal registry in Phase 3.2. When a non-Resource target is implemented, add a type-specific relation with a same-Tenant FK and expose a tagged union in the API. Reconsider a shared Managed Object Identity only if several domains demonstrate a real need for shared identity behavior.
 
-### 3.3 Existing Discovery and Observed State
+Target role (direct target, impacted, dependency, observer) and Protection are separate concepts. Being listed as an impacted target must not automatically protect it.
 
-The Phase 2 branch includes per-Resource Discovery authorization, bounded polling, Observation / Snapshot / Desired State / Drift records, and scheduler lease fencing. Discovery is not a WorkPlan and does not itself constitute an automatic remediation engine. WorkPlan integration must preserve the distinction between observed facts and administrator-owned managed state.
+### 4.3 Task and Operations Plan
 
-### 3.4 Important compatibility constraint
+Task is the checklist / coordination record for a Manual, Automated, or Verification step. It records assignee, due date, priority, dependencies, result, evidence, confirmation, and optional Operation Plan / Job references.
 
-The accepted WorkPlan policy allows overlapping WorkPlans and says that completion releases only the completing WorkPlan's Protection. The current one-active-row-per-Resource Protection schema cannot represent several independent WorkPlan protection owners at once.
+Operations remains the authority for target pinning, Adapter capability checks, Plan digest, Preview preconditions, Approval, Resource locks, Apply, Verify, and Rollback. Task records the work-level purpose and result and must not reproduce those execution responsibilities.
 
-A future implementation must resolve this mismatch before enabling overlapping WorkPlans to independently protect the same Resource. Do not silently weaken the existing unique constraint or release another WorkPlan's protection. The likely direction is source-owned Protection requests plus an effective-protection calculation, but the exact migration and aggregation contract remain Proposed.
+Task dependencies belong to one WorkPlan. Reject self-edges and any edge that creates a cycle; serialize graph edits by locking the WorkPlan and verify acyclicity transactionally.
 
-## 4. Accepted domain decisions
+### 4.4 Progress
 
-| Decision | Status | Accepted direction |
-| --- | --- | --- |
-| WorkPlan coverage | **Accepted** | Both manual and automated work. |
-| WorkPlan targets | **Accepted** | Multiple targets; target abstraction must support non-Resource objects in the future. |
-| Scheduled Maintenance start | **Accepted** | Reservation becomes confirmation-pending at the scheduled time. An assigned person explicitly confirms before it becomes Active. |
-| Protection granularity | **Accepted** | Protection is applied to each Resource independently. |
-| WorkPlan conflicts | **Accepted** | Warn only. Do not block a WorkPlan solely because another WorkPlan overlaps. |
-| Progress | **Accepted** | Support Task-derived and manually adjusted progress. |
-| Completion and Protection | **Accepted** | WorkPlan completion releases its own Protection request(s) in the same logical completion operation; preserve any other active protection source. |
-| Recurrence | **Accepted** | Recurring maintenance generation is not part of the initial implementation. |
-| External integrations | **Accepted** | Chat and calendar are future integration targets. Marron Core remains authoritative for WorkPlan state and authorization. |
+Keep Task-derived progress and manual progress as separate values. Manual changes record actor, timestamp, old/new value, and reason. In Hybrid mode show both.
 
-## 5. Domain boundaries
+**Proposed:** do not persist or display a single combined Hybrid number in the first release. A 50/50 mean, weighted mean, and maximum were compared in the detailed specification; each implies a policy about evidence quality. If a summary is later required, a 50/50 mean may be considered as display-only and must never drive lifecycle transitions.
 
-**Status: Accepted at the conceptual level.**
+## 5. Proposed WorkPlan lifecycle
 
-### 5.1 WorkPlan
+Proposed states: `draft`, `planned`, `in_progress`, `verification`, `completed`, `failed`, `suspended`, and `cancelled`.
 
-WorkPlan is the parent record for a unit of work. It describes why work is being done, its targets, responsible people, schedule, tasks, progress, status, and outcome.
+- Draft becomes Planned after validating required metadata, at least one Resource target, a responsible assignee, Task references, and an acyclic dependency graph.
+- Planned becomes In Progress only through an explicit authorized start command. Record actual start once and show current conflict warnings.
+- Verification is used only when required Verification Tasks exist.
+- Completion requires required Tasks and verification to finish, Maintenance to be ended/cancelled, no linked Job to remain running/retry-waiting/indeterminate, and a result to be recorded.
+- Exceptions for incomplete required Tasks need an explicit reason, Audit record, and the appropriate existing Policy authorization.
+- Suspended and Failed retain Protection until an explicit resume or close-out action. Failed may be explicitly re-planned. Cancelled and Completed are terminal; create a new WorkPlan for renewed work.
 
-It can represent maintenance, planned configuration work, incident response, physical work, or a combination. Maintenance is not synonymous with WorkPlan.
+WorkPlan status never implies Maintenance status or Effective Protection.
 
-### 5.2 Work Target
+## 6. Proposed Maintenance lifecycle
 
-Work Target represents an object affected by or involved in the work. The accepted requirement is to avoid a Resource-only WorkPlan model.
+Maintenance is a separate Resource-scoped record associated with a WorkPlan. It stores planned and actual times, responsible person/participants, confirmation actor/time, schedule history, status, result, and its own Protection Request association.
 
-The initial implementation may target Resources. The domain contract must nevertheless allow future target kinds such as Interfaces, Ports, Cables, Racks, VLANs, IPAM networks, or cloud objects where those objects have stable Marron identities.
+Proposed states include `scheduled`, `confirmation_pending`, `active`, `interrupted`, `completed`, `cancelled`, and `missed`.
 
-**Proposed persistence direction:** introduce a stable shared managed-object identity or an equivalent referentially sound typed target registry, then reference that identity from WorkPlan targets. Avoid an unconstrained `target_type + target_id` pair with no database-enforced referential integrity. The exact registry shape is not yet accepted and must be reconciled with the existing Resource, Interface, Port, Cable, Rack, VLAN, and IPAM models before migration design.
+At the planned time, a due transition moves the record to confirmation-pending and creates a notification event. It does not start Maintenance or activate its Protection. The notification being delivered/read is not confirmation.
 
-Suggested target roles (Target, Impacted, Dependency, Observer) are **Proposed**, not separately approved policy values. Target role and Protection policy must remain separate: adding an impacted or dependency object must not automatically protect it.
+**Proposed:** one designated responsible assignee confirms. If that person changes before activation, invalidate the pending confirmation and require the newly responsible assignee to confirm. An overdue reservation remains pending until explicitly confirmed, rescheduled, or closed; no automatic expiry window is selected initially. An authorized emergency immediate-start path records a reason and actor and still checks Operation locks. Maintenance may end before its parent WorkPlan completes.
 
-### 5.3 Task and Operations Plan
+## 7. Proposed Protection Request and Effective Protection
 
-Task tracks an individual manual, automated, or verification step. A Task may reference an existing Operations Plan when the step needs controlled infrastructure changes.
+### 7.1 Request ownership and identity
 
-Operations Plan remains responsible for its existing execution lifecycle, approval digest, adapter capability checks, preconditions, run locks, execution results, and rollback. A WorkPlan Task records its relationship and outcome; it must not reimplement those responsibilities.
+A Protection Request is an independently owned request for one Resource, with Tenant, Resource, owner, kind/policy snapshot, reason/details, creator, effective/expiry times, release attribution, state, and timestamps.
 
-**Proposed Task categories:** Manual, Automated, Verification, and (future) Approval. Exact task status values, dependencies, retry behavior, and cancellation semantics remain Proposed.
+**Recommended owner design:** a typed owner registry with explicit nullable FK columns for WorkPlan, Maintenance, and an independent manual-protection source, plus an XOR CHECK that requires exactly one owner and matches the owner kind. Every FK is composite and same-Tenant. Adding Incident / Automation / Plugin owners later requires an explicit migration. This is preferred over repeated owner-specific request tables because it retains one Request model; it is safer than an unconstrained polymorphic FK because PostgreSQL can enforce ownership.
 
-### 5.4 Maintenance
+### 7.2 Effective Protection
 
-Maintenance records the maintenance reservation and actual maintenance lifecycle for a target Resource. It is separate from WorkPlan state: a WorkPlan can exist before Maintenance starts, and a WorkPlan may contain work that does not require Maintenance.
+Effective Protection is a Resource-level projection over all currently active, effective, non-expired Requests. A Request is effective only when its start time has arrived and its expiry has not passed, using PostgreSQL time.
 
-The first implementation is Resource-focused because the existing Protection API and schema are Resource-scoped. Generalizing Maintenance to every future Work Target is not a requirement to implement in the first slice.
+**Proposed aggregation rule:** evaluate each action independently. Any active request that denies an action makes the aggregate deny it; otherwise any warning makes it warn; only when no request restricts the action is it allowed. A less restrictive request cannot weaken another owner's restriction.
 
-### 5.5 Protection
+Do not persist a materialized Effective Protection row in the first release. Read current Requests in the authoritative transaction. Any later cache is advisory for display only; Apply always checks current Requests under the Resource lock.
 
-Protection is an independent safety control that limits Marron-initiated changes to a Resource. It is not a WorkPlan status and not merely a visual maintenance badge.
+Release is owner-scoped. WorkPlan completion releases only its WorkPlan-owned Requests; Maintenance completion releases only its Maintenance-owned Requests; the legacy manual API operates only on independently owned manual requests. Expired Requests stop affecting decisions based on database time even if a sweeper has not recorded the expiry event.
 
-WorkPlan should own the Protection request it creates. Other workflows may also create Protection independently (for example, emergency human work). Releasing one owner must not release another owner's protection.
+### 7.3 Initial action policy recommendation
 
-The exact future policy vocabulary and action matrix remain Proposed. The previously discussed None / Soft / Strict / Custom modes are options for a future policy model, not existing functionality and not an accepted implementation contract. Read-only monitoring and state collection should normally continue; state-changing automation must consult effective Protection before execution.
+The detailed specification records the full action matrix. Key compatibility recommendations are:
 
-## 6. Proposed lifecycle and behavior
+- Continue authorized Discovery, Observation, Snapshot, Monitoring, Health Check, and Drift detection.
+- Desired State update may warn because it changes declared intent without directly applying it.
+- Preserve current denial for Operation Plan creation and Preview while a Resource is protected.
+- Approval may be recorded, but Apply always rechecks and denies while protected.
+- Preserve current denial for Apply, Verify, and Rollback until separately tested action-specific exceptions are accepted.
+- Auto-repair and mutation-capable Job execution are denied while protected. Read-only Jobs follow their own authorization and target policy.
 
-### 6.1 WorkPlan lifecycle
+The `None / Soft / Strict / Custom` vocabulary is not Accepted. Policy snapshots and exact Custom policy semantics remain Proposed.
 
-**Status: Proposed.**
+### 7.4 Concurrency and Operations safety
 
-Candidate states:
+All Protection mutations and Operation Apply acquisition must serialize through the same Resource row lock. Lock multiple Resource rows in stable UUID order. While holding the Resource locks, the transaction validates Tenant scope, checks current Operation locks, evaluates the latest active Requests, and then performs the corresponding request or Operation Run/lease mutation.
 
-- `Draft` — being prepared.
-- `Planned` — plan is ready and scheduled.
-- `In Progress` — work is underway.
-- `Verification` — work is complete but post-work checks remain.
-- `Completed` — work is finished.
-- `Failed` — work did not complete successfully.
-- `Suspended` — temporarily paused.
-- `Cancelled` — cancelled.
+This preserves the current race protection: Protection creation fails while an Operation Run holds an unexpired Resource lock; Apply fails when Protection exists. A separate preflight read is not an authorization decision. Effective Protection must be checked in the same transaction as acquiring the Operation Run lock.
 
-These names are a useful starting point, not a fully approved transition graph. In particular, the conditions for moving from Failed, Suspended, or Cancelled to another state need detailed design.
+## 8. WorkPlan conflict detection
 
-A failed, suspended, or cancelled WorkPlan must not silently release an active Protection. Explicit recovery/close-out behavior is required.
+Conflicts remain warnings rather than safety locks. Detect shared targets, overlapping Maintenance windows, assignee schedule overlap, impacted/dependency relationships, overdue confirmation, existing Protection, and active Operation Run locks.
 
-### 6.2 Maintenance reservation and start confirmation
+**Proposed:** severity levels `info`, `warning`, and `critical_warning`; recalculate when targets, assignees, schedule, dependencies, or relevant execution/protection state changes, and again before WorkPlan/Maintenance start. Store a stable fingerprint, detection time, rule, affected objects, and acknowledgement actor/time. Acknowledgement is informational and never required to start. Operations safety checks remain independent.
 
-**Start-confirmation policy: Accepted. Detailed state names: Proposed.**
+## 9. Events, Policy, Audit, and external integrations
 
-Expected behavior:
+Keep three concepts separate:
+- WorkPlan domain history is the durable business timeline.
+- Existing append-only Audit Events record actor and security-sensitive action.
+- Transactional Outbox events deliver committed changes to consumers.
 
-1. A WorkPlan target receives a Maintenance reservation with planned start/end and one or more responsible assignees.
-2. At the scheduled time, Marron moves the reservation to a confirmation-pending state and notifies the responsible person(s).
-3. An authorized assigned person explicitly confirms the start.
-4. Only then does Maintenance become Active and the associated Protection request become effective.
-5. If nobody confirms, the reservation remains pending and Marron reports that it has not started. It must not silently activate at the scheduled time.
-6. An urgent/manual path may create a WorkPlan and start Maintenance immediately, subject to authorization and the existing Operation run-lock safety check.
+**Proposed:** append the WorkPlan state change, associated Maintenance/Protection changes, Audit records, domain event, and Outbox envelope in the same PostgreSQL transaction. External Chat/Calendar delivery occurs after commit; delivery failure never rolls back WorkPlan state. Consumers must be idempotent. Use PR #6's consumer receipts once its contract is merged.
 
-A notification being delivered or read is not a start confirmation. The actor and timestamp for the explicit confirmation must be recorded.
+Reuse existing default-deny Policy and Resource-scoped actions. Creator, assignee, responsible person, and approver are business attributes, not fixed global roles; assignment does not grant permission. Inbound Plugin / Chat / Calendar actions become authenticated Marron commands and pass the same Tenant and Policy checks. Plugins receive no direct Core database access.
 
-**Still open:** whether any assignee may confirm or only a designated lead; handling multiple assignees; late confirmation limits; rescheduling; and the exact state used when the planned start is missed.
+## 10. Migration and compatibility direction
 
-### 6.3 WorkPlan completion and Protection release
+No migration is approved by this document. Before enabling new WorkPlan protection:
 
-**Completion-linked release: Accepted. Atomic implementation details: Proposed.**
+1. Add new records and typed ownership structures additively.
+2. Backfill every legacy Protection row, preserving UUID, creator, reason, timestamps, expiry, release history, and release kind.
+3. Introduce compatibility-aware Operations reads and an explicit rollout barrier so no old Core can Apply using only the legacy table.
+4. Switch one authoritative Protection read/write path at a time; avoid ongoing dual authoritative writes.
+5. Keep existing `GET/POST/DELETE /api/v1/operations/protections` compatibility for manual independent Requests. Generic DELETE must reject WorkPlan- or Maintenance-owned Requests.
+6. Keep the legacy table as read-only history until its removal has been separately reviewed.
 
-The completion action should, in one transaction or equivalent recoverable domain transition:
+Down migration must refuse to proceed if requests are not representable in the old schema, multiple effective Requests exist for a Resource, or an owner/policy/history would be lost. Never merge owners or silently release Protection to make rollback pass.
 
-1. Validate WorkPlan completion conditions.
-2. Mark the WorkPlan Completed.
-3. End Maintenance periods owned by that WorkPlan that are eligible for completion.
-4. Release only Protection requests owned by that WorkPlan.
-5. Recalculate effective Protection for each affected Resource.
-6. Append domain events and audit records.
-7. Enqueue external notifications through a transactional outbox.
+## 11. Proposed implementation slices
 
-If another active WorkPlan or independent human-work source still protects the same Resource, effective Protection remains active. Completion must not clear that other source.
+| Slice | Scope | Dependency |
+|---|---|---|
+| 3.2-A | WorkPlan core, Resource targets, assignments, Task DAG, lifecycle, progress, history, Policy/Audit, basic API. Automated Tasks remain non-executable. | Current main / Phase 2. |
+| 3.2-B | Protection owner/request schema, legacy backfill and compatibility barrier, Effective Protection service, Operations guard integration, concurrency tests. | 3.2-A; preserve Operations safeguards. |
+| 3.2-C | Maintenance lifecycle, confirmation, emergency start, schedule history, conflict warnings, Protection integration. | 3.2-B. |
+| 3.2-D | Job-backed Automated Tasks, Task-to-Job relation, Outbox projection, Indeterminate handling, atomic Job/Protection start boundary. | PR #6 merged and 3.2-A/B available. |
+| 3.2-E | Chat/Calendar, Plugin connectors, non-Resource target relations, richer evidence. | Relevant Plugin and target contracts. |
 
-**Still open:** whether Verification must be completed before the completion action is enabled, and how incomplete/failed Tasks may be explicitly waived.
+## 12. Open questions
 
-### 6.4 WorkPlan conflict detection
+These remain Proposed or Draft and are not Accepted:
 
-**Status: Accepted policy; detection details Proposed.**
+1. Does a later release need a shared Managed Object Identity after multiple non-Resource target kinds exist?
+2. Which additional owner types (Incident / Automation / Plugin) should be supported in the initial Protection owner registry?
+3. What is the final Protection action vocabulary and who may author custom policy snapshots?
+4. Should a proven read-only Operations Verify path be allowed during Protection? Current behavior denies it.
+5. Should Rollback ever have an emergency override, and what approval/evidence is required?
+6. Does every completion exception require a second approver, or should existing Resource Policy decide?
+7. Should the durable WorkPlan timeline be a dedicated event table or a projection over domain events and Audit?
+8. What warning retention/acknowledgement lifetime is required?
+9. What is the exact Outbox event envelope, retention, ordering, and external provider credential model?
+10. What evidence attachment storage and retention/privacy policy is required?
+11. What scheduler ownership/HA model is needed beyond idempotent PostgreSQL transitions?
+12. Does a future WorkPlan approval add value beyond the existing Operation Plan approval?
 
-Overlapping WorkPlans are permitted. Marron should warn about, but not block solely on:
+## 13. Related documents and code
 
-- The same target Resource appearing in multiple WorkPlans.
-- Overlapping Maintenance windows.
-- Assignee schedule overlaps.
-- Dependency or impacted-target overlap.
-- A Maintenance reservation that is overdue or still awaiting confirmation.
-
-Warnings should be visible when creating/editing a WorkPlan and when starting it. Acknowledging a warning may be useful, but whether acknowledgement is mandatory is not decided.
-
-This warning-only policy does not weaken Protection or Operation execution safety. An Operation Plan must still respect effective Protection and its own resource execution locks.
-
-### 6.5 Progress
-
-**Status: Accepted direction; calculation Proposed.**
-
-Store or derive separate values for:
-
-- Task-derived progress.
-- Manually adjusted progress.
-- Progress mode (Tasks, Manual, Hybrid).
-
-For Hybrid, show both values rather than silently replacing one with the other. If a single summary percentage is later required, its formula and weighting rules must be explicitly decided. Manual changes must record actor, timestamp, prior value, new value, and optional reason.
-
-A weighted Task formula and the rule that Running Tasks do not count as completed were discussed as examples only; neither is an accepted calculation contract.
-
-### 6.6 Discovery, monitoring, and automated changes
-
-**Status: Proposed integration behavior.**
-
-Maintenance should not turn off visibility into the infrastructure. Continue authorized Discovery, Observed State updates, health monitoring, and critical alerting where operationally safe.
-
-Known, expected maintenance effects may be annotated or deduplicated, but unexpected failures must remain visible. Desired State changes, Drift remediation, automatic repair, and other mutations must consult effective Protection and must not bypass it merely because a WorkPlan exists.
-
-The current Phase 2 branch has Discovery / Observation / Snapshot / Desired State / Drift, but a general automatic remediation engine is not established by this design. Do not describe remediation suppression as implemented until the relevant mutation paths exist and are tested.
-
-Post-work verification should compare relevant pre-work and post-work observations. The snapshot scope, retention, and comparison algorithm remain Proposed.
-
-## 7. External chat and calendar integrations
-
-**Status: Accepted integration direction; provider contracts and implementation Proposed.**
-
-WorkPlan is the canonical record in Marron Core. Chat and calendar providers are external interaction surfaces, not alternate sources of truth.
-
-### 7.1 Calendar
-
-Future calendar integration may:
-
-- Publish WorkPlan and Maintenance schedule entries.
-- Link one WorkPlan to multiple external calendar events (for example, preparation and execution windows).
-- Notify assignees of upcoming work and schedule changes.
-- Import external availability as a conflict signal.
-- Reflect approved changes back into Marron through authenticated, authorized actions.
-- Support future recurring WorkPlan generation.
-
-An external calendar edit must not silently overwrite Marron state. Provider changes need source attribution, conflict handling, idempotency, and an explicit synchronization policy. Calendar recurrence is not equivalent to creating WorkPlan instances.
-
-### 7.2 Chat
-
-Future chat integration may:
-
-- Notify on assignment, schedule, confirmation request, progress, warnings, failures, and completion.
-- Provide links to the canonical WorkPlan.
-- Allow authenticated actions such as start confirmation, Task update, and progress update.
-- Potentially create a WorkPlan from a chat interaction.
-
-A message read receipt is not an action. Commands and interactive actions must resolve to an authenticated Marron principal and pass the same Tenant / Policy checks as the Core API. The integration must record the actual actor and action; a bot identity must not be treated as the human assignee.
-
-### 7.3 Integration boundary
-
-**Proposed architecture:**
-
-- Provider-specific Chat and Calendar adapters live behind the Plugin / Integration boundary.
-- WorkPlan domain events are emitted independently of provider APIs.
-- A transactional Outbox (or equivalent durable delivery mechanism) prevents a committed WorkPlan change from being lost if provider delivery fails.
-- Delivery is retryable and idempotent; provider event IDs and Marron object IDs are stored as external references.
-- Inbound provider actions use authenticated Core commands and are authorized by Marron Policy.
-- Tenant isolation, provider credentials, event provenance, and revocation are explicit.
-
-No particular chat provider, calendar provider, protocol, or Plugin packaging contract was selected in this discussion. The Plugin system's own accepted design must be consulted before defining those contracts. No chat/calendar connector is claimed to be implemented by PR #2.
-
-## 8. Data model direction
-
-**Status: Proposed. Names below are logical candidates, not approved migration names.**
-
-Potential initial domain records:
-
-| Logical record | Responsibility |
-| --- | --- |
-| WorkPlan | Work identity, purpose, status, schedule, creator/owner, progress |
-| WorkPlanTarget | Target identity, role, and per-target Protection configuration |
-| WorkPlanAssignment | Principal, responsibility, assignment interval |
-| WorkPlanTask | Ordered work step, type, assignee, status, result, optional Operation Plan reference |
-| MaintenancePeriod | Planned and actual Maintenance interval, confirmation actor/time, lifecycle |
-| WorkPlanEvent | Append-only WorkPlan timeline |
-| ProtectionRequest | Source-owned request to protect a Resource |
-| ExternalObjectReference | Mapping to external calendar/chat objects |
-| IntegrationOutbox | Durable outbound event delivery |
-
-Reuse existing `resources`, `principals`, Policy, Operations Plan / Run, and `audit_events` where appropriate. Do not create a second Principal model, authorization engine, or infrastructure execution engine.
-
-A candidate future Protection schema would associate each request with its source (WorkPlan, independent human work, or another authorized subsystem) and Resource, then derive effective Protection from all active requests. This is the likely way to satisfy overlapping WorkPlans and source-specific release, but the exact table/constraint/policy design is **Proposed** and must be designed as a migration from the current one-active-row schema.
-
-For initial Resource-only Maintenance, a Resource-scoped period record may be sufficient. If a generalized Work Target registry is adopted, the relationship should be revisited so the period references the target identity without losing Resource-specific Protection semantics.
-
-Tenant-scoped foreign keys and database-enforced referential integrity are required. Avoid unconstrained polymorphic foreign keys. Use UTC timestamps and retain the original actor/time for confirmation, release, and status changes.
-
-## 9. Events, audit, and consistency
-
-**Status: Proposed architecture, reusing Implemented audit infrastructure.**
-
-Keep two concepts distinct:
-
-- **WorkPlan timeline events** explain the operational history (created, assigned, scheduled, confirmation requested, started, Task changed, progress changed, verified, completed).
-- **Audit events** provide security/accountability records for who performed a protected action and against which Tenant/Resource/WorkPlan.
-
-The existing append-only `audit_events` mechanism should remain the security audit boundary. WorkPlan-specific timeline storage may be a separate append-only event table or a domain-event projection; the final choice is open.
-
-State transitions that change WorkPlan, Maintenance, Protection, and outbox state must be transactionally consistent. External delivery occurs after commit and must be retryable. Corrections to history should be recorded as new events rather than mutating prior history.
-
-## 10. Availability and multi-Core considerations
-
-**Status: Proposed future constraint; do not infer Core HA is implemented.**
-
-The Core database is the authoritative store for WorkPlan, Maintenance, and Protection. A scheduler may run on multiple Core instances only when state transitions and event creation are idempotent and transactionally fenced. A duplicate scheduler tick must not create duplicate confirmations or notifications.
-
-If Core is unavailable across a scheduled start, recovery must not automatically start Maintenance: the accepted explicit-assignee-confirmation rule still applies. Jam may eventually execute work but does not become the authoritative WorkPlan database.
-
-The Phase 2 branch includes Discovery lease fencing, but this does not by itself implement a WorkPlan scheduler or prove full Core HA.
-
-## 11. Initial implementation boundary and future phases
-
-**Status: Proposed sequencing, subject to repository roadmap review.**
-
-Initial implementation should prioritize the smallest complete human workflow:
-
-1. WorkPlan, Resource targets, assignments, Tasks, state history, and basic progress.
-2. Resource Maintenance reservation and explicit start confirmation.
-3. Integration with the existing Resource Protection API, including a safe migration path for source-owned protection and overlapping WorkPlans.
-4. Warning-only conflict detection and completion-linked release.
-5. Integration with existing Operations Plan references and Discovery / monitoring visibility.
-6. Chat and calendar integration through the established Plugin boundary, after its contracts are available.
-
-Future work, explicitly excluded from the initial implementation:
-
-- Recurring WorkPlan generation and templates.
-- Non-Resource target implementations (while keeping the target abstraction extensible from the start).
-- WorkPlan-level approvals and richer approval workflows.
-- Attachments, photos, and structured reports.
-- Provider-specific chat/calendar connectors.
-- Advanced scheduling and assignee availability synchronization.
-- Generalized Maintenance for non-Resource targets.
-- Multi-Core WorkPlan scheduler / HA behavior beyond the required idempotent data model.
-
-The exact phase numbering and dependencies should be aligned with the overall Marron roadmap before implementation tickets are created.
-
-## 12. Alternatives and non-decisions
-
-This section records what was not selected without implying that every alternative was formally rejected.
-
-| Alternative or shortcut | Outcome | Reason / clarification |
-| --- | --- | --- |
-| Treat Maintenance as the whole WorkPlan | Not selected | WorkPlan must cover manual and automated work that may not require Maintenance. |
-| Make WorkPlan itself a Resource lock | Not selected | WorkPlan is work coordination; Protection remains an independent safety control. |
-| Automatically activate Scheduled Maintenance at the scheduled time | Not selected | Explicit assignee confirmation is required. |
-| Block overlapping WorkPlans | Not selected | The accepted policy is warning-only; Protection still enforces safety independently. |
-| Use only Task checklists for progress | Not selected | Manual progress adjustment is also required. |
-| Release all protection on a Resource when one WorkPlan completes | Not selected | Completion releases only the completing WorkPlan's own request; other protection sources remain. |
-| Implement recurrence in the first release | Deferred | Explicitly excluded from initial implementation; design for later templates/schedules. |
-| Make chat/calendar the authoritative WorkPlan store | Not selected | Marron Core remains canonical for state, identity, and authorization. |
-| Build a second automation execution engine inside WorkPlan | Not selected | Reuse existing Operations Plan / Adapter execution boundaries. |
-| Use arbitrary `target_type + target_id` with no referential integrity | Not recommended | It cannot enforce target existence/tenant integrity at the database boundary. A typed identity registry or equivalent is proposed. |
-| Adopt None / Soft / Strict / Custom Protection modes now | Not decided | Discussed as a possible future policy vocabulary; current implementation has only `human_work` / `maintenance` kinds. |
-| Adopt a specific chat/calendar vendor or protocol | Not decided | Provider choice and Plugin contract were not part of this decision. |
-
-## 13. Open questions before implementation
-
-The following must be resolved against the then-current code and Plugin design before schema/API implementation:
-
-1. **Protection ownership and migration:** how to evolve the current one-active-Protection-per-Resource constraint into independently owned requests and effective Protection without unsafe release gaps.
-2. **Target identity:** whether to introduce a shared managed-object registry or use another typed target registry consistent with Resources, Interfaces, Ports, Cables, Racks, VLANs, and IPAM.
-3. **Maintenance ownership:** whether periods belong to WorkPlanTarget or to a separate Resource Maintenance record, and how multiple Maintenance periods on one Resource are represented.
-4. **Confirmation authority:** which assignee(s) may confirm start, whether a lead is required, and what happens after a missed start.
-5. **Completion guard:** whether Verification is mandatory and how incomplete Tasks may be waived.
-6. **Progress summary:** how Task-derived and manual progress are displayed and whether a single combined percentage is needed.
-7. **Protection policy:** exact operation/action matrix, expiry behavior, emergency override, and treatment of already-running Operation Plans.
-8. **Conflict acknowledgement:** whether users must acknowledge warnings or warnings are informational only.
-9. **Timeline vs audit:** whether WorkPlanEvent is a separate table or a projection over domain events plus audit records.
-10. **Plugin / Outbox contract:** event envelope, provider identity, inbound action authorization, retry, deduplication, and tenant-scoped credentials.
-11. **Calendar synchronization:** conflict resolution when the same schedule is changed in Marron and an external calendar.
-12. **Retention and privacy:** retention of assignee history, comments, attachments, and external provider payloads.
-13. **Scheduling and HA:** scheduler leases, late-start behavior, timezone / DST rules, and duplicate event prevention.
-14. **Approval:** whether WorkPlan-level approval is needed separately from the existing Operation Plan approval.
-
-## 14. Related implementation and design references
-
+- [Phase 3.2 detailed specification](phase3-workplan-maintenance.md)
 - [Architecture decisions](../../ARCHITECTURE.md)
 - [Phase 2 integration status](../phase2/integration-status.md)
-- [Phase 2 network model contract](../phase2/network-model-contract.md)
-- [Operations / Resource Protection implementation](../../src/operations/mod.rs)
+- [Phase 2 Operations / map contract](../phase2/operations-map-contract.md)
+- [Phase 2 Network Model contract](../phase2/network-model-contract.md)
+- [IPAM Provider design](ipam-provider.md)
+- [Plugin System design](../plugin-system.md)
+- [Core HA and Jam P2P design](core-ha-and-jam-p2p.md)
+- [Operations implementation](../../src/operations/mod.rs)
 - [Operations migration](../../migrations/0010_operations.sql)
-- [Operations API routes](../../src/httpapi.rs)
-- [Marron PR #2](https://github.com/Marusoftware/Marron/pull/2)
+- [Phase 3.1 PR #6](https://github.com/Marusoftware/Marron/pull/6) — Job / Worker / Outbox implementation and its detailed design are on the unmerged PR branch.
 
 ---
 
-**Implementation warning:** This document records an accepted future design direction. It does not claim that WorkPlan, Maintenance scheduling, WorkPlan Tasks, Protection ownership/aggregation, chat/calendar integration, recurring maintenance, or a WorkPlan scheduler currently exist in the inspected branch.
+**Implementation warning:** The accepted policies and proposed design do not mean the feature exists. WorkPlan, Task, Maintenance, Protection Request ownership/aggregation, conflict detection, Job handlers, and their APIs remain unimplemented on `main`.
