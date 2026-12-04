@@ -84,9 +84,13 @@ Basic maps are persisted views over shared Resources and Relations, with per-vie
 
 Backup and restore use PostgreSQL logical dumps including schema and migration history. A restore must target a new, empty database and be verified by comparing application-visible data and performing a post-restore write. The recovery-check script has been executed successfully against an isolated PostgreSQL 18 container; repeat the check against the actual deployment database and storage before treating production recovery as validated. HA and multi-instance migration coordination are not part of Phase 1.
 
-## WorkPlan / Maintenance design
+## WorkPlan, Maintenance, and Protection design
 
-WorkPlan and Maintenance have an accepted future domain direction, but are **not implemented** in this branch. The accepted policies and implementation boundaries are recorded in [the internal WorkPlan / Maintenance design](docs/design/workplan-maintenance.md). In particular, the existing Operations Resource Protection is implemented, but its current one-active-protection-per-Resource model is narrower than the future source-owned Protection requests needed for overlapping WorkPlans. Do not treat the design document as a claim of implementation.
+The accepted WorkPlan domain direction and the Phase 3.2 design specification are recorded in [WorkPlan and Maintenance Design](docs/design/workplan-maintenance.md) and [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](docs/design/phase3-workplan-maintenance.md). These are design records; **WorkPlan, Task, Maintenance, Protection Request ownership/aggregation, and their APIs are not implemented on `main`**.
+
+The Phase 2 Operations implementation on `main` provides Plan / Preview / Approval / Apply / Verify / Rollback, Resource execution locks, and Resource Protection. The current `resource_protections` schema permits at most one active Protection row per Resource. Phase 3.2 proposes independently owned Protection Requests and an Effective Protection aggregate so multiple WorkPlans can protect one Resource safely. This requires a reviewed migration and a compatibility rollout; the existing Operations safety checks remain mandatory.
+
+Phase 3.2 can establish WorkPlan, Manual Task, Resource-target, Maintenance, progress, and conflict design independently of the Job foundation. Automated Task execution depends on [PR #6 — Phase 3.1 Job / Worker / Event Foundation](https://github.com/Marusoftware/Marron/pull/6), which is currently Draft and unmerged. Its Job implementation and detailed design are on that PR branch and are not part of `main`. PR #6 does not itself provide WorkPlan handlers or the atomic Job / Effective Protection boundary required before mutation-capable automated Tasks can run.
 
 ## IPAM Provider and external synchronization design
 
