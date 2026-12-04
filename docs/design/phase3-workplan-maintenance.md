@@ -155,6 +155,23 @@ Both WorkPlan and Resource references use same-Tenant composite FKs. A WorkPlan 
 
 Do not add target_type + target_id columns without a real FK. The target list may use a tagged API union, but each accepted kind must resolve through a type-specific relation with a database-enforced FK.
 
+### 3.3.1 Managed Object Identity alternatives
+
+The following options were compared against the current schema. No general Managed Object identity exists on `main`; Resources, network inventory records, and IPAM records currently retain typed identities and Tenant-scoped foreign keys.
+
+| Dimension | 1. Shared Managed Object Identity | 2. Explicit per-kind target relations | 3. Resource first, extend later |
+|---|---|---|---|
+| PostgreSQL referential integrity | Strong only when the registry row is paired with a typed subtype FK or enforceable registry membership. A bare registry ID does not prove that the matching domain row exists. | Strong: each target relation has a concrete FK to its domain table. | Strong for the first slice: direct composite FK to `resources(tenant_id,id)`. |
+| Tenant isolation | Can be strong with composite Tenant keys, but every entity-to-registry binding must enforce the same Tenant. | Strong and explicit in every target relation. | Strong and simple for initial Resource targets. |
+| Existing Entity relationship | Requires an additive identity row and binding for each adopted Resource, Interface, Port, Cable, VLAN, IPAM, and future object family. It must not replace typed domain tables. | Keeps existing UUIDs and typed tables authoritative; each target kind gets one WorkPlan association table. | Uses the already central Resource registry. Other entity families are introduced only when a real WorkPlan use case needs them. |
+| Search / list performance | Uniform target search is convenient, with joins to typed details and careful Tenant indexes. | A cross-kind view needs UNIONs or multiple queries; kind-specific lookups and indexes stay efficient. | Simplest and fastest initially; later multi-kind search cost grows with the number of explicit target relations. |
+| Map integration | Could offer a common key, but existing Map and Relation contracts still need adapters from the registry to topology and layout records. | Uses native IDs and joins to existing Resource / Interface / Port / Cable map contracts. | Resource targets integrate directly with current Map identity; new kinds add explicit map-aware relations later. |
+| Plugin / Resource Type Extension | Attractive as a common extension identity, but plugin-defined subtype existence and FK enforcement need a governed Core registry contract. | A new target kind requires a Core migration / relation and API union update; plugin data cannot introduce an unchecked FK at runtime. | Keeps the initial Core small. Future Plugin target kinds must use an approved typed Core extension point and integrity-preserving relation. |
+| Migration complexity | Highest: registry creation, entity bindings, backfill, uniqueness, and staged cutover across several existing models. | Moderate per target kind; no global conversion, but each feature adds a relation and query path. | Lowest for Phase 3.2. Future migrations are incremental and limited to the new target kind. |
+| API consistency | One uniform identity is appealing, but responses still need typed detail payloads and validation. | A discriminated union such as `{kind, id, role}` maps naturally to typed relations. | Begin with the Resource member of that union; add further members only with their matching FK-backed relation. |
+
+**Recommendation: option 3 for Phase 3.2, with option 2 as the extension mechanism.** This satisfies the immediate Resource Maintenance / Protection model and keeps strong database guarantees. It also avoids a high-risk conversion of existing Network and IPAM entities before there is a demonstrated need for a shared identity. When a second or third non-Resource target is implemented, add its typed relation and API union member in the same feature. Revisit option 1 only if cross-domain identity operations, queries, or Plugin contracts show repeated value that outweighs the registry and migration cost. Do not use an unconstrained `target_type + target_id` pair in any option.
+
 ### 3.4 Task model
 
 Use work_plan_tasks as the business checklist and execution coordination record. Proposed fields:
