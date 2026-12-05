@@ -14,7 +14,7 @@ Every decision in this document uses one of the following states:
 - **Implemented** — verified in the repository revision being described.
 - **Superseded** — replaced by a later decision.
 
-Accepted does not mean implemented. A capability is marked Implemented only where the current code, migrations, tests, or runtime configuration demonstrate it. The implementation snapshot referenced here is the `codex/phase2-integration` branch reviewed on 2026-12-03; see [Phase 2 integration status](../phase2/integration-status.md).
+Accepted does not mean implemented. A capability is marked Implemented only where the current code, migrations, tests, or runtime configuration demonstrate it. The implementation snapshot referenced here is the `codex/phase2-integration` branch reviewed on 2026-12-03, immediately before PR #2 merged that code into `main` later that day. This is historical context, not a current-branch pointer; see [Phase 2 integration status](../phase2/integration-status.md).
 
 This document is an engineering design record in the Marron source repository. It is not a user guide and does not change the user-facing documentation repository.
 
@@ -254,7 +254,7 @@ A DB fencing token cannot retroactively cancel a command already accepted by a d
 
 **Status: Implemented for current narrow scopes; common model Accepted but not implemented.**
 
-The Phase 2 branch currently contains:
+The Phase 2 merge snapshot contains:
 
 - Discovery Authorization scheduling with a lease timestamp and UUID owner token.
 - Transactional row locking and validation of the unexpired owner token when persisting success/failure observations, snapshots, drift, and scheduler state.
@@ -564,7 +564,7 @@ Observation and autonomous journal storage layout, indexes, partitioning, and re
 
 ## 16. Implementation status and compatibility with current code
 
-This section is a point-in-time status for `codex/phase2-integration` as reviewed on 2026-12-03.
+This section is a point-in-time status for `codex/phase2-integration` at head `bd73076bf263d4bfbd0569f7904cc4398703c049`, reviewed on 2026-12-03 before PR #2 merged it into `main`. It documents that historical implementation snapshot, not the current branch or Phase 3 status.
 
 ### 16.1 Implemented
 
@@ -574,7 +574,7 @@ This section is a point-in-time status for `codex/phase2-integration` as reviewe
 - **Jam baseline:** Optional observer-only Jam enrollment, one-time expiring token, agent identity, heartbeat, capability reporting, and revocation.
 - **Discovery coordination:** Per-Authorization lease timestamp and UUID owner token, transactional owner validation for success/failure persistence, and a PostgreSQL stale-owner race test.
 - **Operations coordination:** Resource-level execution locks with lease expiry and 15-minute heartbeat renewal while a run is active; Resource protection prevents conflicting work.
-- **Operations safety:** Plan digest, target authorization fingerprinting, approval checks, and phase-specific revalidation are documented and tested in the Phase 2 branch.
+- **Operations safety:** Plan digest, target authorization fingerprinting, approval checks, and phase-specific revalidation are documented and tested in the Phase 2 merge baseline.
 
 ### 16.2 Not implemented
 
@@ -670,7 +670,7 @@ The following remain **Draft** or **Proposed** and must not be treated as accept
 ## 20. Related source documents
 
 - [Architecture decisions](../../ARCHITECTURE.md) — foundational accepted decisions and links to this future architecture.
-- [Phase 2 integration status](../phase2/integration-status.md) — current implementation boundaries and verification for the Phase 2 branch.
+- [Phase 2 integration status](../phase2/integration-status.md) — implementation boundaries and verification for the Phase 2 merge baseline.
 - [Adapter contract](../phase2/adapter-contract.md) — current adapter boundary and capability behavior.
 - [Network Model contract](../phase2/network-model-contract.md) — current Resource/network identity and network invariants.
 - [Operations and map contract](../phase2/operations-map-contract.md) — current Plan/Preview/Apply/Verify/Rollback, protection, and map behavior.

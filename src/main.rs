@@ -12,6 +12,9 @@ mod ipam_httpapi;
 #[cfg(test)]
 mod ipam_integration_tests;
 mod jam;
+pub mod jobs;
+#[cfg(test)]
+mod jobs_integration_tests;
 mod map_groups;
 pub mod maps;
 mod migration;

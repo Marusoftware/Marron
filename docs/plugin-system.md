@@ -2,7 +2,7 @@
 
 **Status:** Accepted architecture direction; implementation details staged as Proposed / Draft  
 **Reviewed:** 2026-12-03  
-**Baseline:** \`codex/phase2-integration\` at \`bc23a060bbf9a418b01733649f8c67f15eb9a17b\` (PR #2; not merged into \`main\`)
+**Historical Phase 2 baseline:** `codex/phase2-integration` at `bd73076bf263d4bfbd0569f7904cc4398703c049` (PR #2 merged into `main` on 2026-12-03)
 
 This is an internal engineering design record. It distinguishes decisions made during discussion from current implementation and from proposals that still need a separate decision. It is not a claim that every Extension Point or runtime described here exists.
 
@@ -11,7 +11,7 @@ This is an internal engineering design record. It distinguishes decisions made d
 - **Draft** — under discussion; no decision made.
 - **Proposed** — concrete proposal, not accepted as a project decision.
 - **Accepted** — direction explicitly selected; implementation may still be absent.
-- **Implemented** — code exists on the named branch. This does not imply merge, release, or production validation.
+- **Implemented** — code exists in the explicitly identified implementation snapshot. This does not imply production validation.
 - **Superseded** — replaced by a later decision.
 
 Do not infer a Plugin feature from similarly named code. The current Device Adapter Registry is not the Plugin Manager described here.
@@ -22,7 +22,7 @@ Marron is a modular infrastructure-management system with shared Resource / Rela
 
 The initial architecture selected a Rust modular monolith backed by PostgreSQL. Domain modules remain inside Core unless a demonstrated isolation or scaling boundary justifies process separation. Jam is optional; Core must remain useful without a Jam process.
 
-As Network Model, IPAM, Discovery, and Operations were implemented on the Phase 2 branch, the design discussion identified a need to make domain implementations replaceable and to support independently distributed extensions without turning every feature into a microservice.
+As Network Model, IPAM, Discovery, and Operations were implemented in the Phase 2 merge baseline, the design discussion identified a need to make domain implementations replaceable and to support independently distributed extensions without turning every feature into a microservice.
 
 The design separates Core responsibilities, Extension Points, Plugins that supply Extensions, Plugin runtime, and Tenant-specific activation / permissions.
 
@@ -320,11 +320,11 @@ The repository does not implement a general Plugin scheduler, distributed Plugin
 
 A custom archive, Resource-level activation, and a separate marketplace are not part of the accepted baseline and require a new decision if revisited.
 
-## 17. Implementation status on the Phase 2 branch
+## 17. Implementation status at the Phase 2 merge baseline
 
-This table describes the baseline commit at the top of this document. The Phase 2 branch is the head of PR #2 and is not the same as \`main\`.
+This table describes the historical Phase 2 implementation snapshot identified at the top of this document. PR #2 subsequently merged that integration into `main` on 2026-12-03; this table does not claim later Phase 3 work is implemented.
 
-| Area | Status at PR #2 branch | Evidence / boundary |
+| Area | Status at Phase 2 merge baseline | Evidence / boundary |
 |---|---|---|
 | Rust modular-monolith Core | **Implemented** | \`src/main.rs\`, domain modules, Cargo manifest |
 | Tenant-scoped Resource / Relation and policy | **Implemented** | Phase 1 entities, APIs, migrations, policy checks |

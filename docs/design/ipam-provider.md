@@ -1,8 +1,8 @@
 # IPAM Provider and External Synchronization Design
 
-**Document status:** Accepted (provider-selection and synchronization policies); Provider API, persistence mapping, and reconciliation mechanics remain Proposed or Draft as identified below.  
-**Last reviewed:** 2026-12-03  
-**Target implementation baseline:** `codex/phase2-integration`, currently under review in [PR #2](https://github.com/Marusoftware/Marron/pull/2).  
+**Document status:** Accepted (provider-selection and synchronization policies); Provider API, persistence mapping, and reconciliation mechanics remain Proposed or Draft as identified below.
+**Last reviewed:** 2026-12-03
+**Phase 2 implementation baseline:** `codex/phase2-integration` at `bd73076bf263d4bfbd0569f7904cc4398703c049` (PR #2 merged into `main` on 2026-12-03).
 **Scope:** Internal engineering design. This document does not claim that Provider abstraction, external IPAM integration, or external synchronization has been implemented.
 
 ## 1. Status vocabulary
@@ -10,7 +10,7 @@
 - **Draft** — under discussion; not yet a concrete proposal.
 - **Proposed** — a concrete design proposal that has not been approved.
 - **Accepted** — a direction or policy explicitly accepted; it is not necessarily implemented.
-- **Implemented** — present in the inspected code on the referenced branch. A PR branch is not a merged release.
+- **Implemented** — present in the inspected code on the referenced branch. A design baseline is not a claim of production validation.
 - **Superseded** — replaced by a later design.
 
 A section may contain decisions with different statuses. Do not infer that an entire proposed API or schema is Accepted merely because its high-level direction is accepted.
@@ -35,9 +35,9 @@ The selected Provider, sync, matching, outage, and address-space policies were e
 
 ## 3. Existing implementation baseline
 
-**Status: Implemented on `codex/phase2-integration` / PR #2; not merged into `main`.**
+**Status: Built-in IPAM is implemented on the Phase 2 integration commit, which was merged into `main` by PR #2 on 2026-12-03. The Provider abstraction described later remains not implemented.**
 
-The inspected branch already includes built-in IPAM and the shared Network Model. It does **not** include the Provider abstraction described later in this document.
+The Phase 2 merge baseline already includes built-in IPAM and the shared Network Model. It does **not** include the Provider abstraction described later in this document.
 
 ### 3.1 Existing IPAM
 
@@ -84,13 +84,13 @@ The existing Discovery path also consumes IPAM state. `src/device_discovery.rs` 
 
 ### 3.3 Current Tenant limitations
 
-The current application seeds a `default` Tenant. General Tenant provisioning and a complete public multi-organization lifecycle are not implemented in this branch.
+The current application seeds a `default` Tenant. General Tenant provisioning and a complete public multi-organization lifecycle are not implemented in the Phase 2 merge baseline.
 
 This design uses Tenant as the security, data-ownership, and IP address-space isolation boundary. A Tenant may represent an independent customer/organization in a hosted deployment. A separate Organization entity, Organization-to-Tenant cardinality, delegated billing, and cross-organization administration are **not decided** here and must not be introduced as an assumed requirement.
 
 ### 3.4 Implementation gap
 
-The current code has no external IPAM synchronization, Provider health/read-only mode, synchronization cache, conflict queue, webhook receiver, or polling worker. The proposed Provider design is future work and requires a deliberate refactor of the direct IPAM call paths, not just adding a new HTTP client.
+The Phase 2 merge baseline has no external IPAM synchronization, Provider health/read-only mode, synchronization cache, conflict queue, webhook receiver, or polling worker. The proposed Provider design is future work and requires a deliberate refactor of the direct IPAM call paths, not just adding a new HTTP client.
 
 ## 4. Accepted domain and tenancy decisions
 

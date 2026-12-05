@@ -1,8 +1,8 @@
 # WorkPlan and Maintenance Design
 
-**Document status:** Accepted (domain direction and user-selected policies); detailed schema and integration contracts remain Proposed or Draft where identified below.  
-**Last reviewed:** 2026-12-03  
-**Target implementation baseline:** Phase 2 integration branch, currently under review in [PR #2](https://github.com/Marusoftware/Marron/pull/2).  
+**Document status:** Accepted (domain direction and user-selected policies); detailed schema and integration contracts remain Proposed or Draft where identified below.
+**Last reviewed:** 2026-12-03
+**Phase 2 implementation baseline:** `codex/phase2-integration` at `bd73076bf263d4bfbd0569f7904cc4398703c049` (PR #2 merged into `main` on 2026-12-03).
 **Scope:** Internal engineering design. This document is not a user guide and does not claim that WorkPlan or Maintenance has been implemented.
 
 ## 1. Status vocabulary
@@ -12,7 +12,7 @@ Every design statement uses one of the repository's design states:
 - **Draft** — under discussion; not yet a proposal.
 - **Proposed** — a concrete proposal that has not been approved.
 - **Accepted** — direction or policy explicitly accepted; not necessarily implemented.
-- **Implemented** — present in the inspected code on the referenced branch. A PR branch is not a merged release.
+- **Implemented** — present in the inspected code on the referenced branch. A design baseline is not a claim of production validation.
 - **Superseded** — replaced by a later design.
 
 Where a section contains both accepted requirements and implementation proposals, the distinction is called out explicitly.
@@ -37,9 +37,9 @@ The design was accepted as the basic direction in the conversation on 2026-12-03
 
 ## 3. Existing implementation baseline
 
-**Status: Implemented on `codex/phase2-integration` / PR #2; not merged into `main`.**
+**Status: The referenced Operations / Resource Protection implementation is present in the Phase 2 integration commit merged into `main` by PR #2 on 2026-12-03. WorkPlan / Maintenance domain entities and workflows remain not implemented.**
 
-The inspected branch already contains an Operations module and a Resource Protection mechanism. WorkPlan / Maintenance domain entities and workflows are not present in the inspected implementation.
+The Phase 2 merge baseline already contains an Operations module and a Resource Protection mechanism. WorkPlan / Maintenance domain entities and workflows are not present in the Phase 2 merge baseline.
 
 ### 3.1 Existing Operations
 
@@ -78,7 +78,7 @@ Protection creation and release write audit events (`operations.resource_protect
 
 ### 3.3 Existing Discovery and Observed State
 
-The Phase 2 branch includes per-Resource Discovery authorization, bounded polling, Observation / Snapshot / Desired State / Drift records, and scheduler lease fencing. Discovery is not a WorkPlan and does not itself constitute an automatic remediation engine. WorkPlan integration must preserve the distinction between observed facts and administrator-owned managed state.
+The Phase 2 merge baseline includes per-Resource Discovery authorization, bounded polling, Observation / Snapshot / Desired State / Drift records, and scheduler lease fencing. Discovery is not a WorkPlan and does not itself constitute an automatic remediation engine. WorkPlan integration must preserve the distinction between observed facts and administrator-owned managed state.
 
 ### 3.4 Important compatibility constraint
 
@@ -236,7 +236,7 @@ Maintenance should not turn off visibility into the infrastructure. Continue aut
 
 Known, expected maintenance effects may be annotated or deduplicated, but unexpected failures must remain visible. Desired State changes, Drift remediation, automatic repair, and other mutations must consult effective Protection and must not bypass it merely because a WorkPlan exists.
 
-The current Phase 2 branch has Discovery / Observation / Snapshot / Desired State / Drift, but a general automatic remediation engine is not established by this design. Do not describe remediation suppression as implemented until the relevant mutation paths exist and are tested.
+The Phase 2 merge baseline has Discovery / Observation / Snapshot / Desired State / Drift, but a general automatic remediation engine is not established by this design. Do not describe remediation suppression as implemented until the relevant mutation paths exist and are tested.
 
 Post-work verification should compare relevant pre-work and post-work observations. The snapshot scope, retention, and comparison algorithm remain Proposed.
 
@@ -281,7 +281,7 @@ A message read receipt is not an action. Commands and interactive actions must r
 - Inbound provider actions use authenticated Core commands and are authorized by Marron Policy.
 - Tenant isolation, provider credentials, event provenance, and revocation are explicit.
 
-No particular chat provider, calendar provider, protocol, or Plugin packaging contract was selected in this discussion. The Plugin system's own accepted design must be consulted before defining those contracts. No chat/calendar connector is claimed to be implemented by PR #2.
+No particular chat provider, calendar provider, protocol, or Plugin packaging contract was selected in this discussion. The Plugin system's own accepted design must be consulted before defining those contracts. No chat/calendar connector is claimed to be implemented by the Phase 2 merge.
 
 ## 8. Data model direction
 
@@ -330,7 +330,7 @@ The Core database is the authoritative store for WorkPlan, Maintenance, and Prot
 
 If Core is unavailable across a scheduled start, recovery must not automatically start Maintenance: the accepted explicit-assignee-confirmation rule still applies. Jam may eventually execute work but does not become the authoritative WorkPlan database.
 
-The Phase 2 branch includes Discovery lease fencing, but this does not by itself implement a WorkPlan scheduler or prove full Core HA.
+The Phase 2 merge baseline includes Discovery lease fencing, but this does not by itself implement a WorkPlan scheduler or prove full Core HA.
 
 ## 11. Initial implementation boundary and future phases
 
@@ -408,4 +408,4 @@ The following must be resolved against the then-current code and Plugin design b
 
 ---
 
-**Implementation warning:** This document records an accepted future design direction. It does not claim that WorkPlan, Maintenance scheduling, WorkPlan Tasks, Protection ownership/aggregation, chat/calendar integration, recurring maintenance, or a WorkPlan scheduler currently exist in the inspected branch.
+**Implementation warning:** This document records an accepted future design direction. It does not claim that WorkPlan, Maintenance scheduling, WorkPlan Tasks, Protection ownership/aggregation, chat/calendar integration, recurring maintenance, or a WorkPlan scheduler currently exist in the Phase 2 merge baseline.
