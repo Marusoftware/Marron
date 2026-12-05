@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::{auth, operations::adapter::*};
+use crate::{auth, operations::adapter::*, protection};
 
 const MAX_PLAN_RESOURCES: usize = 100;
 const MAX_PLAN_STEPS: usize = 500;
@@ -88,6 +88,12 @@ pub struct ResourceProtection {
     pub released_by_principal_id: Option<Uuid>,
     pub released_at: Option<DateTime<Utc>>,
     pub release_kind: String,
+    pub owner_kind: String,
+    pub status: String,
+    pub release_reason: Option<String>,
+    pub policy_key: String,
+    pub policy_version: i32,
+    pub version: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,10 +332,10 @@ pub async fn create_protection(
     let tx = db.begin().await?;
     ensure_resources(&tx, tenant_id, &[input.resource_id]).await?;
     lock_resources(&tx, tenant_id, &[input.resource_id]).await?;
-    release_expired_protections(&tx, tenant_id, input.resource_id).await?;
+    protection::expire_due_for_resources(&tx, tenant_id, &[input.resource_id]).await?;
     let running: Option<RunLock> = fetch_one(
         &tx,
-        "SELECT run_id FROM operation_resource_locks WHERE tenant_id = $1 AND resource_id = $2 AND lease_expires_at > now()",
+        "SELECT run_id FROM operation_resource_locks WHERE tenant_id = $1 AND resource_id = $2 AND lease_expires_at > clock_timestamp()",
         vec![tenant_id.into(), input.resource_id.into()],
     )
     .await?;
@@ -340,39 +346,77 @@ pub async fn create_protection(
         ));
     }
     let id = Uuid::new_v4();
-    let result = execute(
+    let owner_id = Uuid::new_v4();
+    let source_id = Uuid::new_v4();
+    execute(
         &tx,
-        "INSERT INTO resource_protections \
-         (id, tenant_id, resource_id, protection_kind, reason, details, \
-          started_by_principal_id, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO manual_protection_sources (id, tenant_id, created_by_principal_id, reason) \
+         VALUES ($1, $2, $3, $4)",
         vec![
-            id.into(),
+            source_id.into(),
             tenant_id.into(),
-            input.resource_id.into(),
-            input.protection_kind.clone().into(),
-            input.reason.clone().into(),
-            input.details.into(),
             principal_id.into(),
-            input.expires_at.into(),
+            input.reason.clone().into(),
         ],
     )
-    .await;
-    if let Err(error) = result {
-        if is_unique_violation(&error) {
-            return Err(OperationsError::Conflict(
-                "the resource already has an active work or maintenance protection",
-            ));
-        }
-        return Err(OperationsError::Database(error));
-    }
+    .await?;
+    execute(
+        &tx,
+        "INSERT INTO protection_request_owners \
+         (id, tenant_id, protection_request_id, owner_kind, manual_protection_source_id) \
+         VALUES ($1, $2, $3, 'manual', $4)",
+        vec![
+            owner_id.into(),
+            tenant_id.into(),
+            id.into(),
+            source_id.into(),
+        ],
+    )
+    .await?;
+    execute(
+        &tx,
+        "INSERT INTO protection_requests \
+         (id, tenant_id, resource_id, protection_owner_id, protection_kind, \
+          policy_key, policy_version, policy_snapshot, reason, details, \
+          created_by_principal_id, effective_from, expires_at, status) \
+         SELECT $1, $2, $3, $4, $5, t.policy_key, t.version, t.policy_snapshot, \
+                $6, $7, $8, clock_timestamp(), $9, 'active' \
+         FROM protection_policy_templates t WHERE t.policy_key = 'protection.default' AND t.is_current",
+        vec![
+            id.into(), tenant_id.into(), input.resource_id.into(), owner_id.into(),
+            input.protection_kind.clone().into(), input.reason.clone().into(),
+            input.details.clone().into(), principal_id.into(), input.expires_at.into(),
+        ],
+    )
+    .await?;
+    execute(
+        &tx,
+        "INSERT INTO protection_legacy_mappings \
+         (tenant_id, legacy_protection_id, protection_request_id, protection_owner_id, manual_protection_source_id) \
+         VALUES ($1, $2, $2, $3, $4)",
+        vec![tenant_id.into(), id.into(), owner_id.into(), source_id.into()],
+    )
+    .await?;
+    // Keep the old DTO / old Core read path usable during a rolling upgrade.
+    // The mapping exists first, so the legacy import trigger recognizes this as
+    // a projection of the canonical Request and does not create a second owner.
+    execute(
+        &tx,
+        "INSERT INTO resource_protections \
+         (id, tenant_id, resource_id, protection_kind, reason, details, started_by_principal_id, started_at, expires_at) \
+         SELECT r.id, r.tenant_id, r.resource_id, r.protection_kind, r.reason, r.details, \
+                r.created_by_principal_id, r.effective_from, r.expires_at \
+         FROM protection_requests r WHERE r.tenant_id=$2 AND r.id=$1",
+        vec![id.into(), tenant_id.into()],
+    )
+    .await?;
     auth::append_audit(
         &tx,
         tenant_id,
         Some(principal_id),
         Some(input.resource_id),
         "operations.resource_protected",
-        json!({ "protection_id": id, "kind": input.protection_kind, "reason": input.reason }),
+        json!({ "protection_id": id, "owner_kind": "manual", "kind": input.protection_kind, "reason": input.reason }),
     )
     .await?;
     tx.commit().await?;
@@ -388,18 +432,26 @@ pub async fn list_protections(
     limit: u64,
 ) -> Result<Vec<ResourceProtection>, OperationsError> {
     let sql = if include_released {
-        "SELECT id, resource_id, protection_kind, reason, details, \
-                started_by_principal_id, started_at, expires_at, \
-                released_by_principal_id, released_at, release_kind \
-         FROM resource_protections WHERE tenant_id = $1 \
-         ORDER BY started_at DESC, id DESC LIMIT $2"
+        "SELECT r.id, r.resource_id, r.protection_kind, r.reason, r.details, \
+                r.created_by_principal_id AS started_by_principal_id, r.effective_from AS started_at, r.expires_at, \
+                r.released_by_principal_id, r.released_at, \
+                CASE WHEN r.status = 'expired' THEN 'expired' ELSE 'manual' END AS release_kind, \
+                o.owner_kind, r.status, r.release_reason, r.policy_key, r.policy_version, r.version \
+         FROM protection_requests r JOIN protection_request_owners o \
+           ON o.tenant_id = r.tenant_id AND o.id = r.protection_owner_id \
+         WHERE r.tenant_id = $1 ORDER BY r.created_at DESC, r.id DESC LIMIT $2"
     } else {
-        "SELECT id, resource_id, protection_kind, reason, details, \
-                started_by_principal_id, started_at, expires_at, \
-                released_by_principal_id, released_at, release_kind \
-         FROM resource_protections WHERE tenant_id = $1 AND released_at IS NULL \
-           AND (expires_at IS NULL OR expires_at > now()) \
-         ORDER BY started_at DESC, id DESC LIMIT $2"
+        "SELECT r.id, r.resource_id, r.protection_kind, r.reason, r.details, \
+                r.created_by_principal_id AS started_by_principal_id, r.effective_from AS started_at, r.expires_at, \
+                r.released_by_principal_id, r.released_at, \
+                CASE WHEN r.status = 'expired' THEN 'expired' ELSE 'manual' END AS release_kind, \
+                o.owner_kind, r.status, r.release_reason, r.policy_key, r.policy_version, r.version \
+         FROM protection_requests r JOIN protection_request_owners o \
+           ON o.tenant_id = r.tenant_id AND o.id = r.protection_owner_id \
+         WHERE r.tenant_id = $1 AND r.status = 'active' \
+           AND r.effective_from <= clock_timestamp() \
+           AND (r.expires_at IS NULL OR r.expires_at > clock_timestamp()) \
+         ORDER BY r.created_at DESC, r.id DESC LIMIT $2"
     };
     fetch_all(
         db,
@@ -416,24 +468,62 @@ pub async fn release_protection(
     principal_id: Uuid,
     protection_id: Uuid,
 ) -> Result<bool, OperationsError> {
+    let preview = get_protection(db, tenant_id, protection_id)
+        .await?
+        .ok_or(OperationsError::NotFound)?;
+    if preview.owner_kind != "manual" {
+        return Err(OperationsError::Conflict(
+            "only independent manual Protection Requests can be released through this endpoint",
+        ));
+    }
     let tx = db.begin().await?;
+    lock_resources(&tx, tenant_id, &[preview.resource_id]).await?;
+    protection::expire_due_for_resources(&tx, tenant_id, &[preview.resource_id]).await?;
     let current: Option<ProtectionOwner> = fetch_one(
         &tx,
-        "SELECT resource_id, released_at FROM resource_protections \
-         WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT r.resource_id, r.status, o.owner_kind, o.manual_protection_source_id \
+         FROM protection_requests r JOIN protection_request_owners o \
+           ON o.tenant_id = r.tenant_id AND o.id = r.protection_owner_id \
+         WHERE r.tenant_id = $1 AND r.id = $2 FOR UPDATE OF r",
         vec![tenant_id.into(), protection_id.into()],
     )
     .await?;
     let Some(current) = current else {
         return Err(OperationsError::NotFound);
     };
-    if current.released_at.is_some() {
+    if current.owner_kind != "manual" {
+        return Err(OperationsError::Conflict(
+            "only independent manual Protection Requests can be released through this endpoint",
+        ));
+    }
+    if !matches!(current.status.as_str(), "active" | "pending_activation") {
         tx.rollback().await?;
         return Ok(false);
     }
     execute(
         &tx,
-        "UPDATE resource_protections SET released_by_principal_id = $3, released_at = now() \
+        "UPDATE protection_requests SET status = 'released', released_by_principal_id = $3, \
+                released_at = clock_timestamp(), release_reason = 'manual API release', \
+                version = version + 1, updated_at = clock_timestamp() \
+         WHERE tenant_id = $1 AND id = $2 AND status IN ('active', 'pending_activation')",
+        vec![tenant_id.into(), protection_id.into(), principal_id.into()],
+    )
+    .await?;
+    execute(
+        &tx,
+        "UPDATE manual_protection_sources s SET closed_at = clock_timestamp(), \
+                closed_by_principal_id = $3, close_reason = 'manual API release' \
+         WHERE s.tenant_id = $1 AND s.id = $2 AND s.closed_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM protection_request_owners o \
+               JOIN protection_requests r ON r.tenant_id = o.tenant_id AND r.protection_owner_id = o.id \
+               WHERE o.tenant_id = s.tenant_id AND o.manual_protection_source_id = s.id \
+                 AND r.status IN ('active', 'pending_activation'))",
+        vec![tenant_id.into(), current.manual_protection_source_id.into(), principal_id.into()],
+    )
+    .await?;
+    execute(
+        &tx,
+        "UPDATE resource_protections SET released_by_principal_id = $3, released_at = clock_timestamp(), release_kind = 'manual' \
          WHERE tenant_id = $1 AND id = $2 AND released_at IS NULL",
         vec![tenant_id.into(), protection_id.into(), principal_id.into()],
     )
@@ -444,7 +534,7 @@ pub async fn release_protection(
         Some(principal_id),
         Some(current.resource_id),
         "operations.resource_protection_released",
-        json!({ "protection_id": protection_id }),
+        json!({ "protection_id": protection_id, "owner_kind": "manual" }),
     )
     .await?;
     tx.commit().await?;
@@ -454,7 +544,9 @@ pub async fn release_protection(
 #[derive(FromQueryResult)]
 struct ProtectionOwner {
     resource_id: Uuid,
-    released_at: Option<DateTime<Utc>>,
+    status: String,
+    owner_kind: String,
+    manual_protection_source_id: Uuid,
 }
 
 pub async fn get_protection(
@@ -464,10 +556,14 @@ pub async fn get_protection(
 ) -> Result<Option<ResourceProtection>, DbErr> {
     fetch_one(
         db,
-        "SELECT id, resource_id, protection_kind, reason, details, \
-                started_by_principal_id, started_at, expires_at, \
-                released_by_principal_id, released_at, release_kind \
-         FROM resource_protections WHERE tenant_id = $1 AND id = $2",
+        "SELECT r.id, r.resource_id, r.protection_kind, r.reason, r.details, \
+                r.created_by_principal_id AS started_by_principal_id, r.effective_from AS started_at, r.expires_at, \
+                r.released_by_principal_id, r.released_at, \
+                CASE WHEN r.status = 'expired' THEN 'expired' ELSE 'manual' END AS release_kind, \
+                o.owner_kind, r.status, r.release_reason, r.policy_key, r.policy_version, r.version \
+         FROM protection_requests r JOIN protection_request_owners o \
+           ON o.tenant_id = r.tenant_id AND o.id = r.protection_owner_id \
+         WHERE r.tenant_id = $1 AND r.id = $2",
         vec![tenant_id.into(), id.into()],
     )
     .await
@@ -482,7 +578,7 @@ pub async fn create_plan(
     let input = validate_create_plan(input)?;
     let tx = db.begin().await?;
     ensure_resources(&tx, tenant_id, &input.resource_ids).await?;
-    ensure_unprotected(&tx, tenant_id, &input.resource_ids).await?;
+    ensure_protection_action(&tx, tenant_id, &input.resource_ids, "operations:plan").await?;
     let id = Uuid::new_v4();
     execute(
         &tx,
@@ -552,7 +648,7 @@ pub async fn preview_plan(
             "this plan cannot be previewed while an operation is running or after it has completed",
         ));
     }
-    ensure_unprotected(db, tenant_id, &details.resource_ids).await?;
+    ensure_protection_action(db, tenant_id, &details.resource_ids, "operations:preview").await?;
 
     let capability_report = registry
         .get_capabilities(
@@ -722,7 +818,7 @@ pub async fn preview_plan(
         ));
     }
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
-    ensure_unprotected(&tx, tenant_id, &details.resource_ids).await?;
+    ensure_protection_action(&tx, tenant_id, &details.resource_ids, "operations:preview").await?;
     execute(
         &tx,
         "DELETE FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2",
@@ -1455,7 +1551,17 @@ async fn start_run(
             ));
         }
     }
-    ensure_unprotected(&tx, tenant_id, &details.resource_ids).await?;
+    let protection_action = match phase {
+        "apply" => "operations:apply",
+        "verify" => "operations:verify",
+        "rollback" => "operations:rollback",
+        _ => {
+            return Err(OperationsError::Invalid(
+                "unknown Operations execution phase",
+            ));
+        }
+    };
+    ensure_protection_action(&tx, tenant_id, &details.resource_ids, protection_action).await?;
     let adapter_plan: AdapterPlan = serde_json::from_value(details.plan.adapter_preview.clone())
         .map_err(|_| OperationsError::Conflict("the saved adapter preview is invalid"))?;
     let authorization_ids: BTreeMap<Uuid, Uuid> =
@@ -1513,7 +1619,8 @@ async fn start_run(
 
     let run_id = Uuid::new_v4();
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
-    ensure_unprotected(&tx, tenant_id, &details.resource_ids).await?;
+    protection::expire_due_for_resources(&tx, tenant_id, &details.resource_ids).await?;
+    ensure_protection_action(&tx, tenant_id, &details.resource_ids, protection_action).await?;
     execute(
         &tx,
         "INSERT INTO operation_runs (id, tenant_id, plan_id, phase, started_by_principal_id) \
@@ -1979,49 +2086,26 @@ fn start_lock_heartbeat(
     }))
 }
 
-async fn ensure_unprotected(
+async fn ensure_protection_action(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     resource_ids: &[Uuid],
+    action: &str,
 ) -> Result<(), OperationsError> {
     for resource_id in resource_ids {
-        let protection: Option<ActiveProtection> = fetch_one(
-            db,
-            "SELECT protection_kind, reason FROM resource_protections \
-             WHERE tenant_id = $1 AND resource_id = $2 AND released_at IS NULL \
-               AND (expires_at IS NULL OR expires_at > now()) LIMIT 1",
-            vec![tenant_id.into(), (*resource_id).into()],
-        )
-        .await?;
-        if let Some(protection) = protection {
+        let decision = protection::evaluate(db, tenant_id, *resource_id, action).await?;
+        if decision.effect == "deny" {
+            let summary = protection::denial_summary(&decision);
             return Err(OperationsError::Protected(
                 *resource_id,
-                format!("{}: {}", protection.protection_kind, protection.reason),
+                if summary.is_empty() {
+                    format!("Effective Protection denies {action}")
+                } else {
+                    summary
+                },
             ));
         }
     }
-    Ok(())
-}
-
-#[derive(FromQueryResult)]
-struct ActiveProtection {
-    protection_kind: String,
-    reason: String,
-}
-
-async fn release_expired_protections(
-    db: &impl ConnectionTrait,
-    tenant_id: Uuid,
-    resource_id: Uuid,
-) -> Result<(), DbErr> {
-    execute(
-        db,
-        "UPDATE resource_protections SET release_kind = 'expired', released_at = expires_at \
-         WHERE tenant_id = $1 AND resource_id = $2 \
-           AND released_at IS NULL AND expires_at IS NOT NULL AND expires_at <= now()",
-        vec![tenant_id.into(), resource_id.into()],
-    )
-    .await?;
     Ok(())
 }
 
@@ -2088,10 +2172,6 @@ fn validate_digest(value: &str) -> Result<String, OperationsError> {
         ));
     }
     Ok(digest)
-}
-
-fn is_unique_violation(error: &DbErr) -> bool {
-    matches!(error, DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error)) | DbErr::Query(sea_orm::RuntimeErr::SqlxError(error)) if error.as_database_error().and_then(|error| error.code()).as_deref() == Some("23505"))
 }
 
 fn statement(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {

@@ -13,7 +13,7 @@ use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{auth, auth::AuthContext};
+use crate::{auth, auth::AuthContext, protection};
 
 const MAX_PAGE_SIZE: u64 = 500;
 
@@ -344,6 +344,25 @@ pub struct GrantCompletionExceptions {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateWorkPlanProtectionRequest {
+    pub expected_version: i64,
+    pub resource_id: Uuid,
+    pub protection_kind: String,
+    pub reason: String,
+    pub details: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPlanProtectionCommand {
+    pub expected_version: i64,
+    pub expected_request_version: i64,
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkPlanDetails {
     #[serde(flatten)]
@@ -353,6 +372,7 @@ pub struct WorkPlanDetails {
     pub tasks: Vec<WorkPlanTaskDetails>,
     pub task_page: WorkPlanTaskPage,
     pub progress: WorkPlanProgress,
+    pub protection_requests: Vec<protection::ProtectionRequest>,
     pub history: Vec<WorkPlanEvent>,
 }
 
@@ -555,6 +575,8 @@ pub async fn get_work_plan(
         "SELECT CASE WHEN sum(progress_weight) FILTER (WHERE required) IS NULL OR sum(progress_weight) FILTER (WHERE required)=0 THEN NULL ELSE round(100.0 * sum(progress_weight) FILTER (WHERE required AND status='succeeded') / sum(progress_weight) FILTER (WHERE required))::integer END AS task_progress, (SELECT manual_progress FROM work_plans WHERE tenant_id=$1 AND id=$2) AS manual_progress FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2",
         vec![tenant_id.into(), work_plan_id.into()],
     ).await?.unwrap_or(WorkPlanProgress { task_progress: None, manual_progress: work_plan.manual_progress });
+    let protection_requests =
+        protection::list_requests_for_work_plan(db, tenant_id, work_plan_id).await?;
     Ok(WorkPlanDetails {
         work_plan,
         assignments,
@@ -565,6 +587,7 @@ pub async fn get_work_plan(
             offset: task_offset.min(i64::MAX as u64),
         },
         progress,
+        protection_requests,
         history,
     })
 }
@@ -586,6 +609,410 @@ pub async fn list_resource_target_ids(
     )
     .await?;
     Ok(rows.into_iter().map(|row| row.resource_id).collect())
+}
+
+#[derive(FromQueryResult)]
+struct ProtectionResource {
+    resource_id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct LockedProtectionResource {
+    #[allow(dead_code)]
+    id: Uuid,
+}
+
+async fn lock_protection_resources(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_ids: &[Uuid],
+) -> Result<(), WorkPlanError> {
+    let mut ids = resource_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    for resource_id in ids {
+        let found: Option<LockedProtectionResource> = fetch_one(
+            db,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![tenant_id.into(), resource_id.into()],
+        )
+        .await?;
+        if found.is_none() {
+            return Err(WorkPlanError::NotFound);
+        }
+    }
+    Ok(())
+}
+
+fn validate_protection_input(
+    mut input: CreateWorkPlanProtectionRequest,
+) -> Result<CreateWorkPlanProtectionRequest, WorkPlanError> {
+    input.protection_kind = input.protection_kind.trim().to_ascii_lowercase();
+    input.reason = validate_text(
+        &input.reason,
+        500,
+        "Protection Request reason is required (up to 500 characters)",
+    )?;
+    input.details = validate_optional_text(
+        input.details,
+        4000,
+        "Protection Request details are too long",
+    )?;
+    if !matches!(input.protection_kind.as_str(), "human_work" | "maintenance") {
+        return Err(WorkPlanError::Invalid(
+            "protection_kind must be human_work or maintenance",
+        ));
+    }
+    if input.expected_version < 1 {
+        return Err(WorkPlanError::Invalid("expected_version must be positive"));
+    }
+    if input.expires_at.is_some_and(|value| value <= Utc::now()) {
+        return Err(WorkPlanError::Invalid("expires_at must be in the future"));
+    }
+    Ok(input)
+}
+
+pub async fn create_work_plan_protection_request(
+    db: &DatabaseConnection,
+    context: &AuthContext,
+    work_plan_id: Uuid,
+    input: CreateWorkPlanProtectionRequest,
+) -> Result<protection::ProtectionRequest, WorkPlanError> {
+    let input = validate_protection_input(input)?;
+    let tx = db.begin().await?;
+    let work_plan = lock_work_plan(&tx, context.tenant_id, work_plan_id).await?;
+    check_version(work_plan.version, input.expected_version)?;
+    if matches!(work_plan.status.as_str(), "completed" | "cancelled") {
+        return Err(WorkPlanError::Conflict(
+            "Protection Requests cannot be added to a completed or cancelled WorkPlan",
+        ));
+    }
+    let target: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT EXISTS(SELECT 1 FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 AND resource_id=$3) AS exists",
+        vec![context.tenant_id.into(), work_plan_id.into(), input.resource_id.into()],
+    )
+    .await?;
+    if !target.is_some_and(|row| row.exists) {
+        return Err(WorkPlanError::Conflict(
+            "Protection Request Resource must be a target of this WorkPlan",
+        ));
+    }
+    lock_protection_resources(&tx, context.tenant_id, &[input.resource_id]).await?;
+    protection::expire_due_for_resources(&tx, context.tenant_id, &[input.resource_id]).await?;
+
+    let request_id = Uuid::new_v4();
+    let owner_id = Uuid::new_v4();
+    execute(
+        &tx,
+        "INSERT INTO protection_request_owners \
+         (id, tenant_id, protection_request_id, owner_kind, work_plan_id) \
+         VALUES ($1, $2, $3, 'work_plan', $4)",
+        vec![
+            owner_id.into(),
+            context.tenant_id.into(),
+            request_id.into(),
+            work_plan_id.into(),
+        ],
+    )
+    .await?;
+    execute(
+        &tx,
+        "INSERT INTO protection_requests \
+         (id, tenant_id, resource_id, protection_owner_id, protection_kind, expires_at, \
+          policy_key, policy_version, policy_snapshot, reason, details, \
+          created_by_principal_id, status) \
+         SELECT $1, $2, $3, $4, $5, $6, t.policy_key, t.version, t.policy_snapshot, \
+                $7, $8, $9, 'pending_activation' \
+         FROM protection_policy_templates t WHERE t.policy_key='protection.default' AND t.is_current",
+        vec![
+            request_id.into(), context.tenant_id.into(), input.resource_id.into(), owner_id.into(),
+            input.protection_kind.clone().into(), input.expires_at.into(), input.reason.clone().into(), input.details.into(),
+            context.principal_id.into(),
+        ],
+    )
+    .await?;
+    execute(
+        &tx,
+        "UPDATE work_plans SET version=version+1, updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![context.tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    append_event(
+        &tx,
+        context.tenant_id,
+        work_plan_id,
+        context.principal_id,
+        "protection_request_created",
+        "protection_request",
+        Some(request_id),
+        json!({ "resource_id": input.resource_id, "status": "pending_activation", "reason": input.reason }),
+    )
+    .await?;
+    auth::append_audit(
+        &tx,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(input.resource_id),
+        "operations.protection_request_created",
+        json!({ "request_id": request_id, "owner_kind": "work_plan", "work_plan_id": work_plan_id, "protection_kind": input.protection_kind, "reason": input.reason }),
+    )
+    .await?;
+    tx.commit().await?;
+    protection::get_request(db, context.tenant_id, request_id)
+        .await?
+        .ok_or(WorkPlanError::NotFound)
+}
+
+#[derive(FromQueryResult)]
+struct WorkPlanOwnedRequest {
+    resource_id: Uuid,
+    status: String,
+    version: i64,
+}
+
+async fn lock_work_plan_owned_request(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+    request_id: Uuid,
+) -> Result<WorkPlanOwnedRequest, WorkPlanError> {
+    fetch_one(
+        db,
+        "SELECT r.resource_id, r.status, r.version \
+         FROM protection_requests r JOIN protection_request_owners o \
+           ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id \
+         WHERE r.tenant_id=$1 AND r.id=$2 AND o.owner_kind='work_plan' AND o.work_plan_id=$3 \
+         ",
+        vec![tenant_id.into(), request_id.into(), work_plan_id.into()],
+    )
+    .await?
+    .ok_or(WorkPlanError::NotFound)
+}
+
+async fn ensure_no_operation_run(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_id: Uuid,
+) -> Result<(), WorkPlanError> {
+    let running: Option<Exists> = fetch_one(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM operation_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at > clock_timestamp()) AS exists",
+        vec![tenant_id.into(), resource_id.into()],
+    )
+    .await?;
+    if running.is_some_and(|row| row.exists) {
+        return Err(WorkPlanError::Conflict(
+            "an Operation Run currently holds this Resource; Protection can be activated after it finishes",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn activate_work_plan_protection_request(
+    db: &DatabaseConnection,
+    context: &AuthContext,
+    work_plan_id: Uuid,
+    request_id: Uuid,
+    input: WorkPlanProtectionCommand,
+) -> Result<protection::ProtectionRequest, WorkPlanError> {
+    if input.expected_request_version < 1 {
+        return Err(WorkPlanError::Invalid(
+            "expected_request_version must be positive",
+        ));
+    }
+    let tx = db.begin().await?;
+    let work_plan = lock_work_plan(&tx, context.tenant_id, work_plan_id).await?;
+    check_version(work_plan.version, input.expected_version)?;
+    if matches!(work_plan.status.as_str(), "completed" | "cancelled") {
+        return Err(WorkPlanError::Conflict(
+            "Protection Requests cannot be activated for a completed or cancelled WorkPlan",
+        ));
+    }
+    let preview =
+        lock_work_plan_owned_request(&tx, context.tenant_id, work_plan_id, request_id).await?;
+    lock_protection_resources(&tx, context.tenant_id, &[preview.resource_id]).await?;
+    protection::expire_due_for_resources(&tx, context.tenant_id, &[preview.resource_id]).await?;
+    ensure_no_operation_run(&tx, context.tenant_id, preview.resource_id).await?;
+    let current =
+        lock_work_plan_owned_request(&tx, context.tenant_id, work_plan_id, request_id).await?;
+    check_version(current.version, input.expected_request_version)?;
+    if current.status != "pending_activation" {
+        return Err(WorkPlanError::Conflict(
+            "only pending Protection Requests can be activated",
+        ));
+    }
+    execute(
+        &tx,
+        "UPDATE protection_requests SET status='active', effective_from=clock_timestamp(), version=version+1, updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status='pending_activation'",
+        vec![context.tenant_id.into(), request_id.into()],
+    )
+    .await?;
+    execute(
+        &tx,
+        "UPDATE work_plans SET version=version+1, updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![context.tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    append_event(
+        &tx,
+        context.tenant_id,
+        work_plan_id,
+        context.principal_id,
+        "protection_request_activated",
+        "protection_request",
+        Some(request_id),
+        json!({ "resource_id": preview.resource_id }),
+    )
+    .await?;
+    auth::append_audit(
+        &tx,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(preview.resource_id),
+        "operations.protection_request_activated",
+        json!({ "request_id": request_id, "owner_kind": "work_plan", "work_plan_id": work_plan_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    protection::get_request(db, context.tenant_id, request_id)
+        .await?
+        .ok_or(WorkPlanError::NotFound)
+}
+
+pub async fn release_work_plan_protection_request(
+    db: &DatabaseConnection,
+    context: &AuthContext,
+    work_plan_id: Uuid,
+    request_id: Uuid,
+    input: WorkPlanProtectionCommand,
+) -> Result<protection::ProtectionRequest, WorkPlanError> {
+    let reason = validate_text(
+        input.reason.as_deref().unwrap_or(""),
+        1000,
+        "Protection Request release reason is required",
+    )?;
+    if input.expected_request_version < 1 {
+        return Err(WorkPlanError::Invalid(
+            "expected_request_version must be positive",
+        ));
+    }
+    let tx = db.begin().await?;
+    let work_plan = lock_work_plan(&tx, context.tenant_id, work_plan_id).await?;
+    check_version(work_plan.version, input.expected_version)?;
+    let preview =
+        lock_work_plan_owned_request(&tx, context.tenant_id, work_plan_id, request_id).await?;
+    lock_protection_resources(&tx, context.tenant_id, &[preview.resource_id]).await?;
+    protection::expire_due_for_resources(&tx, context.tenant_id, &[preview.resource_id]).await?;
+    let current =
+        lock_work_plan_owned_request(&tx, context.tenant_id, work_plan_id, request_id).await?;
+    check_version(current.version, input.expected_request_version)?;
+    if !matches!(current.status.as_str(), "active" | "pending_activation") {
+        return Err(WorkPlanError::Conflict(
+            "only active or pending Protection Requests can be released",
+        ));
+    }
+    execute(
+        &tx,
+        "UPDATE protection_requests SET status='released', released_by_principal_id=$3, released_at=clock_timestamp(), release_reason=$4, version=version+1, updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN ('active','pending_activation')",
+        vec![context.tenant_id.into(), request_id.into(), context.principal_id.into(), reason.clone().into()],
+    )
+    .await?;
+    execute(
+        &tx,
+        "UPDATE work_plans SET version=version+1, updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![context.tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    append_event(
+        &tx,
+        context.tenant_id,
+        work_plan_id,
+        context.principal_id,
+        "protection_request_released",
+        "protection_request",
+        Some(request_id),
+        json!({ "resource_id": preview.resource_id, "reason": reason }),
+    )
+    .await?;
+    auth::append_audit(
+        &tx,
+        context.tenant_id,
+        Some(context.principal_id),
+        Some(preview.resource_id),
+        "operations.protection_request_released",
+        json!({ "request_id": request_id, "owner_kind": "work_plan", "work_plan_id": work_plan_id, "reason": reason }),
+    )
+    .await?;
+    tx.commit().await?;
+    protection::get_request(db, context.tenant_id, request_id)
+        .await?
+        .ok_or(WorkPlanError::NotFound)
+}
+
+async fn close_out_work_plan_protection_requests(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+    actor_id: Uuid,
+    reason: &str,
+) -> Result<(), WorkPlanError> {
+    let resources: Vec<ProtectionResource> = fetch_all(
+        db,
+        "SELECT DISTINCT r.resource_id FROM protection_requests r \
+         JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id \
+         WHERE r.tenant_id=$1 AND o.owner_kind='work_plan' AND o.work_plan_id=$2 \
+           AND r.status IN ('active','pending_activation') ORDER BY r.resource_id",
+        vec![tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    let resource_ids: Vec<Uuid> = resources.into_iter().map(|item| item.resource_id).collect();
+    lock_protection_resources(db, tenant_id, &resource_ids).await?;
+    protection::expire_due_for_resources(db, tenant_id, &resource_ids).await?;
+    let requests: Vec<OwnedRequestId> = fetch_all(
+        db,
+        "SELECT r.id, r.resource_id FROM protection_requests r \
+         JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id \
+         WHERE r.tenant_id=$1 AND o.owner_kind='work_plan' AND o.work_plan_id=$2 \
+           AND r.status IN ('active','pending_activation') ORDER BY r.resource_id, r.id",
+        vec![tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    for request in requests {
+        execute(
+            db,
+            "UPDATE protection_requests SET status='released', released_by_principal_id=$3, released_at=clock_timestamp(), release_reason=$4, version=version+1, updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN ('active','pending_activation')",
+            vec![tenant_id.into(), request.id.into(), actor_id.into(), reason.to_owned().into()],
+        )
+        .await?;
+        auth::append_audit(
+            db,
+            tenant_id,
+            Some(actor_id),
+            Some(request.resource_id),
+            "operations.protection_request_released",
+            json!({ "request_id": request.id, "owner_kind": "work_plan", "work_plan_id": work_plan_id, "reason": reason }),
+        )
+        .await?;
+        append_event(
+            db,
+            tenant_id,
+            work_plan_id,
+            actor_id,
+            "protection_request_closed_out",
+            "protection_request",
+            Some(request.id),
+            json!({ "resource_id": request.resource_id, "reason": reason }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(FromQueryResult)]
+struct OwnedRequestId {
+    id: Uuid,
+    resource_id: Uuid,
 }
 
 pub async fn get_work_plan_record(
@@ -2102,6 +2529,14 @@ pub async fn transition_work_plan(
                     "running or Indeterminate Tasks must be resolved before cancelling the WorkPlan",
                 ));
             }
+            close_out_work_plan_protection_requests(
+                &tx,
+                context.tenant_id,
+                work_plan_id,
+                context.principal_id,
+                reason.as_deref().unwrap_or("WorkPlan cancelled"),
+            )
+            .await?;
             execute(&tx,"UPDATE work_plan_tasks SET status='cancelled',version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND work_plan_id=$2 AND status='pending'",vec![context.tenant_id.into(),work_plan_id.into()]).await?;
             ("cancelled", false)
         }
@@ -2226,6 +2661,14 @@ pub async fn complete_work_plan(
             "all Verification Tasks must succeed before WorkPlan completion",
         ));
     }
+    close_out_work_plan_protection_requests(
+        &tx,
+        context.tenant_id,
+        work_plan_id,
+        context.principal_id,
+        "WorkPlan completed",
+    )
+    .await?;
     execute(&tx,"UPDATE work_plans SET status='completed',actual_completed_at=clock_timestamp(),result_summary=$3,completion_notes=$4,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),work_plan_id.into(),result.into(),notes.into()]).await?;
     append_event(
         &tx,

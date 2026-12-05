@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{self, AuthContext},
+    protection,
     workplans::{self, *},
 };
 
@@ -97,6 +98,18 @@ pub fn router(db: DatabaseConnection) -> Router {
         .route(
             "/api/v1/work-plans/{work_plan_id}/targets",
             post(add_resource_target),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests",
+            post(create_protection_request),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests/{request_id}/activate",
+            post(activate_protection_request),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests/{request_id}/release",
+            post(release_protection_request),
         )
         .route(
             "/api/v1/work-plans/{work_plan_id}/tasks",
@@ -525,6 +538,70 @@ async fn add_resource_target(
         .await
         .map_err(workplan_api_error)?;
     Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn create_protection_request(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(work_plan_id): Path<Uuid>,
+    Json(input): Json<CreateWorkPlanProtectionRequest>,
+) -> Result<(StatusCode, Json<protection::ProtectionRequest>), ApiError> {
+    require_work_plan_action(&state, &context, "workplans:write", work_plan_id).await?;
+    let item =
+        workplans::create_work_plan_protection_request(&state.db, &context, work_plan_id, input)
+            .await
+            .map_err(workplan_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn activate_protection_request(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((work_plan_id, request_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<WorkPlanProtectionCommand>,
+) -> Result<Json<protection::ProtectionRequest>, ApiError> {
+    require_work_plan_action(
+        &state,
+        &context,
+        "workplans:protection_activate",
+        work_plan_id,
+    )
+    .await?;
+    workplans::activate_work_plan_protection_request(
+        &state.db,
+        &context,
+        work_plan_id,
+        request_id,
+        input,
+    )
+    .await
+    .map(Json)
+    .map_err(workplan_api_error)
+}
+
+async fn release_protection_request(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((work_plan_id, request_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<WorkPlanProtectionCommand>,
+) -> Result<Json<protection::ProtectionRequest>, ApiError> {
+    require_work_plan_action(
+        &state,
+        &context,
+        "workplans:protection_close_out",
+        work_plan_id,
+    )
+    .await?;
+    workplans::release_work_plan_protection_request(
+        &state.db,
+        &context,
+        work_plan_id,
+        request_id,
+        input,
+    )
+    .await
+    .map(Json)
+    .map_err(workplan_api_error)
 }
 
 async fn list_tasks(

@@ -2923,7 +2923,7 @@ async fn release_resource_protection(
     require_action(
         &state.db,
         &context,
-        "operations:protect",
+        "operations:protection_release",
         Some(protection.resource_id),
     )
     .await?;

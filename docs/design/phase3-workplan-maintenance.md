@@ -1,17 +1,20 @@
 # Phase 3.2 — WorkPlan, Maintenance, and Protection Design
 
-**Document status:** Proposed implementation specification built on Accepted product policies. The Phase 3.2-A WorkPlan / Manual Task contract is resolved for implementation; follow-on Protection and Maintenance contracts remain Proposed. No Phase 3.2 code or migration is included in this design PR.
-**Reviewed:** 2026-12-04
+**Document status:** Phase 3.2-A is merged through PR #8. Phase 3.2-B Protection Multi-owner Registry is implemented in this branch, including migration `0019`, the shared Effective Protection evaluator, Operations / WorkPlan integration, and PostgreSQL compatibility guards. Phase 3.2-C Maintenance and Phase 3.2-D Job integration remain unimplemented.
+**Reviewed:** 2026-12-05
 **Main baseline:** `a1a62e4976e43a61443d49176ae58d8253744c45` (2026-12-03 Phase 2 integration).
-**Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6), head `78a70181ca58959042147b474fb3f8ffe70e333e`, is Open / Draft and not merged.
-**Scope:** Internal Core design specification. This document is not a user guide and does not claim that WorkPlan, Maintenance, or multi-owner Protection exists in the implementation.
+**Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6) merged into `main` on 2026-12-05.
+**Phase 3.2 design:** PR [#7](https://github.com/Marusoftware/Marron/pull/7) merged into `main` on 2026-12-05.
+**Phase 3.2-A implementation:** PR [#8](https://github.com/Marusoftware/Marron/pull/8) merged into `main` on 2026-12-05. This implementation branch retains its exact merged parent commit `c4bf40ede2f7dd260e999e4146760437f85a9234`.
+**Phase 3.2-B implementation branch:** `codex/phase3-protection-multi-owner`, based on the merged PR #8 head `c4bf40ede2f7dd260e999e4146760437f85a9234`.
+**Scope:** Internal Core design and implementation status. This is not a user guide. WorkPlan Core is supplied by the parent branch; Protection Multi-owner is implemented in this branch; Maintenance Lifecycle and Job integration remain future slices.
 
 ## 1. Status vocabulary and decision summary
 
 - **Accepted** — a user-selected domain policy. It is not a claim of implementation.
 - **Proposed** — the concrete recommendation in this specification. It needs review before implementation.
 - **Draft** — unresolved alternatives or details.
-- **Implemented** — verified in the explicitly named repository snapshot.
+- **Implemented** — present in the explicitly named implementation branch and covered by the checks recorded below.
 - **Not implemented** — absent from the named implementation baseline.
 
 ### 1.1 Accepted policies
@@ -47,7 +50,7 @@ The following are carried forward without changing their meaning:
 | Hybrid progress | Display Task progress and Manual progress side by side. Do not persist a combined value initially. | Avoids an arbitrary formula becoming an apparent source of truth. |
 | Maintenance confirmation | One designated responsible assignee confirms; the actor and time are immutable history. | Makes accountability clear without adding a fixed authorization role. |
 | Late confirmation | Keep an overdue reservation in confirmation-pending until explicitly rescheduled, cancelled, or started with authorization. | A timer must never silently activate or discard a maintenance window. |
-| Automated Task execution | Add a narrow WorkPlan-to-Job adapter after PR #6 merges. | Job retry and external-effect safety must remain owned by the Job foundation. |
+| Automated Task execution | Add a narrow WorkPlan-to-Job adapter in Phase 3.2-D. | Job retry and external-effect safety must remain owned by the merged Job foundation. |
 
 ## 2. Existing implementation baseline
 
@@ -90,7 +93,7 @@ Audit Events are append-only. Use auth::append_audit within the same transaction
 
 ### 2.4 Phase 3.1 Job / Worker dependency
 
-PR #6 is Open / Draft and has not been merged into main. Its head includes:
+PR #6 was merged into `main` on 2026-12-05. Its merged changes include:
 
 - Migrations 0016 and 0017 for Jobs, Attempts, Outbox, retry safety, external-start markers, Indeterminate state, resolution history, and consumer receipts.
 - src/jobs.rs with enqueue, Worker claim/lease, retry policy, begin_external_operation, Indeterminate resolution, and transactional Outbox primitives.
@@ -98,7 +101,7 @@ PR #6 is Open / Draft and has not been merged into main. Its head includes:
 
 The PR #6 contract includes PostgreSQL-authoritative time, owner UUID and generation fencing, explicit per-kind retry safety (idempotent, reconcilable, non_replayable), a durable external-effect marker before a side effect, and audited resolution of uncertain outcomes. It explicitly does not implement WorkPlan handlers, a Reconciliation Engine, a public Job API, a Plugin Runtime, Core HA, or Jam P2P.
 
-Phase 3.2 domain tables and manual WorkPlan flows must be designable and implementable independently of PR #6. Any Job foreign key or Job-backed Task execution migration is a later migration that depends on PR #6 being merged. Until then, automated Tasks remain unavailable or visibly waiting for an executor; there must be no fallback queue that has weaker retry guarantees.
+Phase 3.2 domain tables and manual WorkPlan flows were designed independently of PR #6. The merged Job foundation is now available for Phase 3.2-D, but no Job foreign key or Job-backed Task execution is introduced by Phase 3.2-B. Automated Tasks remain non-executable until the separate atomic Protection / Resource lock integration is implemented.
 
 ## 3. Domain boundaries and proposed relational model
 
@@ -404,7 +407,7 @@ Evidence in Phase 3.2-A is reference-only. Each Evidence record belongs to one A
 
 Automated Task does not execute code itself. It references a Task kind and a validated payload accepted by a registered handler.
 
-After PR #6 merges, use a WorkPlan Job adapter that:
+With PR #6 merged, use a WorkPlan Job adapter in Phase 3.2-D that:
 
 1. verifies the current WorkPlan / Task / Tenant / target mapping and the actor's permission;
 2. creates or reuses the stable tenant-scoped Job idempotency key for that Task execution;
@@ -419,14 +422,14 @@ The Job is the source of truth for Attempt, retry, cancellation, lease, external
 
 ### 5.3 PR #6 dependency boundary
 
-Before PR #6 merges:
+Before PR #6 merged (historical prerequisite):
 
 - WorkPlan, Manual Task, Maintenance, progress, conflicts, and Protection design can be implemented without Job tables.
 - Automated Task records may be saved as planned, but cannot be executed.
 - No local retry loop, ad hoc worker table, or weaker in-process queue may be introduced as a substitute.
 - Do not reference the jobs table in the initial Phase 3.2 migration.
 
-After PR #6 merges:
+After PR #6 merged (current baseline):
 
 - Add the Task-to-Job FK/junction in a later migration.
 - Use enqueue_job_in when the Task and Job creation must commit atomically.
@@ -437,7 +440,7 @@ After PR #6 merges:
 
 ### 5.4 Required Job / Protection atomicity gap
 
-The current PR #6 `begin_external_operation` validates and fences a Job lease and persists the external-start marker in its Job transaction, but it does not yet atomically coordinate target Resource locking and Effective Protection evaluation. PR #6 is still Open / Draft and unmerged; this gap remains an explicit future implementation requirement.
+The merged PR #6 `begin_external_operation` validates and fences a Job lease and persists the external-start marker in its Job transaction, but it does not yet atomically coordinate target Resource locking and Effective Protection evaluation. This gap remains an explicit Phase 3.2-D implementation requirement.
 
 A future handler must not perform a separate Protection preflight followed by `begin_external_operation`. Another owner could add or activate a Protection Request between those operations.
 
@@ -464,7 +467,7 @@ The atomic transaction is an implementation prerequisite, not a feature that PR 
 - An Indeterminate Job blocks Task dependents and WorkPlan close-out until it is resolved. Confirmed success projects to succeeded; confirmed non-application may permit a new execution after an explicit restart decision; unresolved or risk-acknowledged replay does not erase prior attempts.
 - Completion confirmation, work notes, and evidence references are immutable history entries or append-only events; do not rewrite previous evidence.
 
-The Phase 3.2-A migration reserves the Attempt / Evidence structure without a Job FK. Its numbered migration is `0018` so the unmerged PR #6 migrations `0016` and `0017` remain available when that PR is later merged. Phase 3.2-A does not add Outbox tables or notification workers: no external delivery is needed for this manual-only slice. WorkPlan Domain History and the existing Audit Event are written in the same transaction. A later Outbox integration must append its envelope in the same transaction as the state change and deliver only after commit.
+The Phase 3.2-A migration reserves the Attempt / Evidence structure without a Job FK. Its numbered migration is `0018`; merged PR #6 owns migrations `0016` and `0017`. Phase 3.2-A does not add Outbox tables or notification workers: no external delivery is needed for this manual-only slice. WorkPlan Domain History and the existing Audit Event are written in the same transaction. A later Outbox integration must append its envelope in the same transaction as the state change and deliver only after commit.
 
 ## 6. Maintenance model and lifecycle
 
@@ -599,7 +602,9 @@ Use one `protection_request_owners` row for each `protection_requests` row. The 
 
 The reciprocal existence invariant is fixed as a database invariant: both tables carry a non-null, unique, same-Tenant composite FK to the other (`protection_requests.protection_owner_id` and `protection_request_owners.protection_request_id`), and both FKs are `DEFERRABLE INITIALLY DEFERRED`. A deferred constraint trigger on each table additionally validates reciprocal identity and Request / Owner Resource parity at commit. This allows the pair to be inserted in either order in one transaction while rejecting a half-pair at commit. The two unique constraints enforce one-to-one cardinality in both directions. This is the chosen Phase 3.2-B schema contract; the exact trigger SQL is implemented and tested in that slice.
 
-The initial Owner Registry root set is closed to `work_plan`, `maintenance`, and `manual`. A manual source is a durable grouping root; a migration backfill creates one source per legacy row unless an explicit same-Tenant grouping can be proven from durable data. The old `human_work` / `maintenance` kind is not proof of a WorkPlan or Maintenance owner. Additional owner kinds require a Core migration and new typed FK / CHECK branch.
+The product-level owner catalogue is `work_plan`, `maintenance`, and `manual`. Phase 3.2-B implements `work_plan` and `manual`. It reserves the nullable `maintenance_id` column but deliberately does not create a Maintenance table or accept `owner_kind='maintenance'`; the Phase 3.2-B XOR CHECK rejects that discriminator. Phase 3.2-C adds the composite Maintenance FK and the Maintenance XOR branch in a separate additive migration. Existing Phase 3.2-B rows need no rewrite because they have `maintenance_id IS NULL`; no polymorphic reference or weakened CHECK is required between the slices.
+
+A manual source is a durable grouping root. The schema allows one source to group multiple Resource Requests, each with its own Owner Registry row. The existing one-Resource manual API currently creates one source per Request. Backfill creates one source per legacy row. The old `human_work` / `maintenance` kind is not proof of a WorkPlan or Maintenance owner. Additional owner kinds require a Core migration and a new typed FK / CHECK branch.
 
 Normal lifecycle operations never physically delete Owner Registry or Request records. WorkPlan archive, Principal disablement, release, expiry, and revocation do not cascade-delete them. The system has no default hard-delete retention period. A future tenant retention / legal-erasure process must export or otherwise preserve required audit evidence, confirm there are no active Requests or unresolved owner obligations, and delete the reciprocal pair in one separately authorized transaction. A deferred parity trigger rejects deletion of only one side. The existing Audit Event remains append-only.
 
@@ -634,7 +639,7 @@ CHECK (
 
 The FK columns each use a composite same-Tenant FK, for example `(tenant_id, work_plan_id) REFERENCES work_plans(tenant_id,id) ON DELETE RESTRICT`; do the equivalent for Maintenance and the manual source. Also require the parent IDs to be unique on `(tenant_id,id)` so PostgreSQL can enforce the composite FKs. This prevents cross-Tenant references even when UUIDs are known.
 
-The Owner Registry row must be created together with its Request in one transaction. Owner kind is a closed Core discriminator for the implemented kinds (`work_plan`, `maintenance`, `manual`); adding Incident, Automation, or Plugin ownership requires a reviewed migration adding a typed FK and CHECK branch. Never accept a free `owner_type + owner_id` pair, and never allow Plugins to invent owner kinds at runtime.
+The Owner Registry row must be created together with its Request in one transaction. In migration `0019`, the accepted discriminator values are the implemented kinds (`work_plan`, `manual`); `maintenance` is reserved until Phase 3.2-C adds its typed same-Tenant FK and CHECK branch. Adding Incident, Automation, or Plugin ownership requires a reviewed migration adding a typed FK and CHECK branch. Never accept a free `owner_type + owner_id` pair, and never allow Plugins to invent owner kinds at runtime.
 
 `manual_protection_sources` is a durable typed root for the existing independent manual Protection API. It records Tenant, creator, reason, created_at, and optional close-out. One manual source may group multiple Resource Requests, but each Request receives its own Owner Registry row.
 
@@ -642,26 +647,26 @@ The Owner Registry row must be created together with its Request in one transact
 
 Effective Protection is a Resource-level projection over current active Requests. It is not stored as the authoritative state of any one owner.
 
-For Resource R and action A:
+For Resource R and action A, the shared Core evaluator and PostgreSQL guard:
 
-- Consider requests with the same Tenant and Resource, status=active, effective_from <= now(), and no expiry or expires_at > now().
+- Consider requests with the same Tenant and Resource, status=`active`, `effective_from <= clock_timestamp()`, and no expiry or `expires_at > clock_timestamp()`.
 - If any applicable Request denies A, Effective Protection denies A.
 - Otherwise, if one or more Requests warn on A, Effective Protection warns on A.
 - Otherwise A is allowed by Protection.
 - A permissive Request can never override a denial from another Request.
 - Different actions are aggregated independently.
 
-The request stores a versioned policy snapshot so historical interpretation does not change when a built-in policy template is updated. The initial snapshot is generated by Core when the Request is created and is immutable. A pending Request whose policy template version has become stale cannot be activated; the owner must explicitly create a replacement Request with the current template. Custom policies remain Proposed and must be validated against a closed action vocabulary.
+The request stores a versioned policy snapshot so historical interpretation does not change when a built-in policy template is updated. Migration `0019` installs `protection.default` version `1`; Core copies the current template into each new Request and the database prevents changes to that snapshot. Policy template versions are append-only; only the `is_current` flag may change. A pending Request whose policy template version has become stale cannot be activated; the database guard rejects activation and the owner must create a replacement Request with the current template. Custom policies are not implemented; every accepted key and effect is validated against a closed Core action vocabulary.
 
-The initial action identifiers use the existing `namespace:verb` Policy syntax: `discovery:read`, `discovery:ingest`, `devices:backup`, `devices:verify`, `devices:config`, `operations:plan`, `operations:preview`, `operations:approve`, `operations:apply`, `operations:verify`, `operations:rollback`, `operations:manual_change`, `operations:auto_repair`, and `jobs:execute`. The built-in snapshot is versioned (initial key `protection.default`, version `1`) and stores a bounded JSON object mapping every supported action to `allow`, `warn`, or `deny`. An action absent from an older snapshot is treated as `deny` until the Request is explicitly replaced with a current snapshot. A future Custom Policy may only select from the Core action catalogue and these three effects; it cannot execute expressions or user code.
+The implemented action identifiers use the existing `namespace:verb` Policy syntax: `discovery:read`, `discovery:ingest`, `devices:backup`, `devices:verify`, `devices:config`, `operations:plan`, `operations:preview`, `operations:approve`, `operations:apply`, `operations:verify`, `operations:rollback`, `operations:manual_change`, `operations:auto_repair`, `jobs:execute`, `desired_state:update`, `monitoring:read`, `health:read`, and `drift:detect`. The built-in snapshot is versioned (initial key `protection.default`, version `1`) and stores a bounded JSON object mapping every supported action to `allow`, `warn`, or `deny`. An action absent from an older snapshot, or any unrecognized action, is treated as `deny`. A future Custom Policy may only select from the Core action catalogue and these three effects; it cannot execute expressions or user code.
 
 At minimum, Protection actions include Discovery, Observation, Snapshot, Monitoring, HealthCheck, DesiredStateUpdate, DriftDetection, PlanCreate, Preview, Approval, Apply, Rollback, Verify, ManualChange, AutoRepair, and JobExecute.
 
-### 7.4 Proposed initial action matrix
+### 7.4 Implemented initial action matrix
 
-The matrix below is Proposed. It preserves the current Operations block where the current code already rejects protected targets.
+The matrix below is the built-in `protection.default` version 1 snapshot installed by migration `0019`. It preserves the existing Operations restrictions.
 
-| Action | Proposed behavior during Effective Protection | Rationale / compatibility |
+| Action | Implemented behavior during Effective Protection | Rationale / compatibility |
 |---|---|---|
 | Discovery | Allow | Authorized read collection continues. |
 | Observation / Snapshot | Allow | Preserve visibility and history. |
@@ -678,19 +683,19 @@ The matrix below is Proposed. It preserves the current Operations block where th
 | AutoRepair | Deny | Automated repair must never bypass Protection. |
 | JobExecute | Per-handler action | Read-only Jobs may run; any Job that can mutate a protected Resource must be blocked at the transactional external-effect boundary. |
 
-This matrix does not authorize an operation merely because an operator has a WorkPlan. Policy and Operations approval checks remain independent.
+This matrix does not authorize an operation merely because an operator has a WorkPlan. Policy and Operations approval checks remain independent. `monitoring:read`, `health:read`, and `drift:detect` are also explicitly `allow` in the snapshot; `devices:verify` remains `deny` pending capability proof for any read-only exception.
 
 The effective action decision is computed by one shared evaluator used by UI / query surfaces and the final Operations guard: `deny` wins over `warn`, which wins over `allow`; any one active Request may restrict an action, and no Request can grant an exception to another owner's denial. Missing or unrecognized action entries fail closed. The display surface may explain the reason and owner contributing to the decision, but Apply must call the same evaluator after acquiring the Resource row lock and must not trust a cached display result.
 
 ### 7.5 Request expiry, release, deletion, and cache
 
 - An expired Request is immediately excluded from Effective Protection using database time.
-- The expiry worker may update status to expired and append an event; duplicate expiry processing must be idempotent.
+- The Core expiry worker runs every 30 seconds on each instance. It may update status to expired and append an Audit Event; duplicate processing is idempotent. Effective Protection excludes an expired Request immediately using PostgreSQL time even if every sweeper is stopped.
 - Manual release is owner-scoped. A generic Protection endpoint may release independent manual requests; it cannot release a WorkPlan- or Maintenance-owned request behind its owner lifecycle.
 - WorkPlan completion releases only Requests whose Owner Registry row references that WorkPlan.
 - Maintenance completion releases only Requests owned by that Maintenance.
 - Archiving a WorkPlan or deleting a Principal does not cascade-delete Requests or history. Use RESTRICT and explicit close-out.
-- Do not cache Effective Protection in the first implementation. A view or indexed aggregate query is sufficient until measurements show a performance issue.
+- Effective Protection is evaluated from indexed Request rows for every query; no materialized or process-local decision cache is used.
 - If a cache is introduced later, it is advisory for UI only. Apply and any external side effect must read the latest active Requests under the Resource transaction lock.
 - Never use a stale cache to authorize Apply.
 
@@ -710,7 +715,7 @@ The required flow for a Protection mutation is:
 4. Check existing unexpired Operation Resource locks, validate owner scope / status / expiry and Policy, and mutate only the selected Request.
 5. Append domain history, Audit, and Outbox in the same transaction; commit.
 
-The inspected Phase 2 code has an important distinction between preflight and execution. Plan creation calls `ensure_unprotected` before inserting the Plan but does not lock Resource rows. Preview performs a Protection preflight and invokes the Adapter's read / planning calls without holding Resource row locks; it later locks only the Operation Plan while saving the preview. These checks are useful for early feedback, but they are not the concurrency boundary and a concurrent Protection change may make a saved Plan / Preview stale. Apply, Verify, and Rollback are authoritative and must:
+The Phase 3.2-B Rust Operations path calls the shared Effective Protection evaluator for Plan, Preview, Apply, Verify, and Rollback. Plan and Preview remain early checks; the database triggers are also installed on the Plan Resource and Preview Step writes so a legacy Core instance cannot bypass a new Request. Apply, Verify, and Rollback are authoritative and:
 
 1. Lock the Operation Plan row(s) in ascending UUID order.
 2. Revalidate Plan status, digest, approval, and other current preconditions.
@@ -733,9 +738,9 @@ Task-backed mutation Jobs lock WorkPlan -> Task -> Operation Plan (if used) -> J
 8. Operation Run and persisted Operations Resource-lock rows.
 9. Append-only domain history, Audit, and Outbox inserts.
 
-The current Phase 2 Operations paths do not lock WorkPlan / Task rows. A WorkPlan completion / cancellation transaction must not lock an Operations Plan row after it has locked a Resource; it only inspects the operation-lock projection while holding the Resource gate. This avoids a reverse Plan / Resource ordering. The current `release_protection` locks the legacy Protection row but not the Resource row; Phase 3.2-B must change owner-scoped Request activation / release / expiry to acquire the Resource row first. When a transaction participates in multiple domains, it must acquire earlier categories before later ones and must not acquire an earlier category after a later category.
+Phase 3.2-B WorkPlan Request creation, activation, release, and close-out lock the WorkPlan first, then all affected Resource rows in ascending UUID order, then mutate the Request rows. Manual Protection create / release and expiry use the same Resource gate. The database also enforces the Resource gate and checks live Operation leases when an active Request is inserted or a Pending Request is activated. The legacy `resource_protections` ingress uses that same trigger, so an old Core cannot create a Protection during a live Operation. Existing Operations execution locks Resource rows and evaluates Effective Protection before inserting the Run / persisted Resource locks. Every path checks active Operation Resource locks after acquiring the Resource gate. No transaction acquires an earlier lock category after a later one.
 
-The current Phase 2 Apply vs legacy Protection creation paths are linearized as follows:
+The Phase 3.2-B Apply vs Protection create / activate / release paths are linearized as follows:
 
 - If the Protection transaction obtains the Resource row first, Apply waits. After the Protection commit, Apply obtains the Resource row and reads the newly active Request in a fresh statement snapshot, so Apply is denied.
 - If Apply obtains the Resource row first, it evaluates the current Request set and creates the Operation Run / persisted Resource lock before commit. A concurrent Protection create / activation waits; after Apply commits, the Protection transaction sees the unexpired Operation Resource lock and fails with a conflict. It cannot create a gap between a preflight check and the external operation.
@@ -744,16 +749,18 @@ The current Phase 2 Apply vs legacy Protection creation paths are linearized as 
 
 No external API, Adapter, device call, Chat / Calendar delivery, or other network side effect may occur inside a DB transaction. Commit the Operation Run / Resource lock / external-start marker first, call the external system after commit, then persist outcome in a separately fenced transaction. On uncertain outcome, use Indeterminate rather than blind replay.
 
-The code currently uses `DatabaseConnection::begin()` without an explicit `SET TRANSACTION`; its PostgreSQL behavior therefore relies on the server's default `READ COMMITTED` isolation. The current Apply path performs an early `ensure_unprotected`, then locks Resource rows, then calls `ensure_unprotected` again before inserting `operation_runs` and `operation_resource_locks` in the same transaction. The Adapter call starts only after `start_run` commits. Protection creation locks the Resource row before checking the persisted Operation Resource lock. Plan creation and Preview do not lock Resource rows, so their checks are preflight only; a stale Plan / Preview is still blocked by the final Apply / Verify / Rollback guard. This is the safety invariant Phase 3.2-B must preserve and extend to the shared Effective Protection evaluator.
+The service uses PostgreSQL's default `READ COMMITTED` isolation. The Phase 3.2-B Operations paths call the shared Effective Protection evaluator for Plan, Preview, Apply, Verify, and Rollback. Apply / Verify / Rollback lock the Operation Plan, then all target Resource rows in ascending UUID order, expire due Requests, and re-evaluate the action before inserting the Operation Run and persisted Resource leases in the same transaction. The Adapter call begins only after that transaction commits.
 
-For SQLSTATE `40P01` (deadlock) or `40001` (serialization failure), roll back and retry the entire transaction at most three times with bounded jitter, retaining the same idempotency key. Retry only while no external-start marker or external side effect has been committed. After an external start, do not replay the action as a transaction retry; reconcile through the Job / Operation outcome protocol.
+The database compatibility triggers are also authoritative for old Core instances: Plan Resource INSERT / UPDATE locks and evaluates its Resource; Preview Step INSERT / UPDATE locks and evaluates all Plan Resources in ascending UUID order; Operation Run INSERT or phase UPDATE locks and evaluates all Plan Resources in the same order. A legacy Core cannot bypass the canonical Protection state by using a stale Rust implementation. The migration table barrier prevents an in-flight legacy writer from crossing the backfill / trigger installation boundary. The Manual Protection API uses the same Resource lock before creation / release and checks persisted Operation Resource leases. Plan / Preview checks remain early feedback; database guards and Apply rechecks enforce the action policy at persistence boundaries.
+
+For SQLSTATE `40P01` (deadlock) or `40001` (serialization failure), the current service returns the database error; bounded automatic retry is a future cross-domain hardening item. No transaction retries after an external side effect. After an external start, reconcile through the existing Operation outcome protocol.
 
 ### 7.7 Lock ownership and scheduler safety
 
 - A database row lock is a short transaction-scoped serialization gate. An Operations Resource lock is a durable, expiring execution lease that remains after the transaction commits while an Adapter operation is in progress.
 - A Job Lease is a Worker ownership / generation fence. It does not reserve a Resource, make Protection ineffective, or replace an Operations Resource lock.
 - A WorkPlan / Maintenance / Protection transition must check persisted Operation Resource locks after locking the Resource. Apply must check Protection after locking the same Resource. This is the shared race boundary across all Core instances.
-- Multi-Core schedulers use PostgreSQL predicates and row locks (for example, `FOR UPDATE SKIP LOCKED`) plus a unique idempotency key for due transitions / Outbox events. A process-local mutex or one designated scheduler process is not an authority. Duplicate schedulers must converge on one transition and one event.
+- Every Core instance runs the same PostgreSQL-time expiry sweep. The Resource row lock, Request row lock, and conditional status update make duplicate sweepers converge on one transition and one Audit Event. A process-local mutex or one designated scheduler process is not an authority.
 - The current design does not claim multi-Core HA, distributed fencing outside PostgreSQL, or protection against an external device that ignores operation fencing.
 
 ### 7.8 Protection visibility and unresolved close-out
@@ -810,21 +817,24 @@ WorkPlan conflicts are not Operations preconditions. Effective Protection, Polic
 - **Audit Events** record who performed a security-sensitive action and against which Tenant / Resource / WorkPlan. Reuse the existing append-only audit_events table and auth::append_audit.
 - **Outbox events** publish committed domain changes to asynchronous consumers and external integrations. They are delivery envelopes, not the only permanent activity history.
 
-A dedicated append-only work_plan_events table is Proposed for a durable UI timeline, because Outbox retention and delivery state are not a long-term business history contract. If a future design proves that Audit metadata alone is enough, this can be simplified before migration.
+The append-only `work_plan_events` table is implemented by migration `0018`. Phase 3.2-B extends its `object_kind` CHECK to include `protection_request`. WorkPlan-owned Request create / activation / release and expiry append WorkPlan events and Audit Events in the same transaction. Protection changes do not yet emit Outbox events; asynchronous notification delivery remains a later integration.
 
 ### 9.2 Transaction contracts
 
 | Operation | One transaction must contain |
 |---|---|
-| Create / update / transition WorkPlan | WorkPlan row + version + domain event + Audit Event + Outbox envelope. |
+| Create / update / transition WorkPlan | WorkPlan row + version + domain event + Audit Event. Outbox delivery remains a future integration. |
 | Assign / reassign | Assignment history + current responsibility projection + WorkPlan event + Audit + Outbox. |
 | Manual progress change | Current manual progress + immutable change history + WorkPlan event + Audit + Outbox. |
 | Maintenance start | Maintenance lock/state + confirmer/time + actual start + activate Maintenance-owned Requests + Resource Effective Protection query + WorkPlan event + Audit + Outbox. |
 | Maintenance end | Maintenance lock/state + actual end + release only its owned Requests + Effective Protection query + history + Audit + Outbox. |
 | WorkPlan completion | WorkPlan lock/state + completion exceptions + end eligible WorkPlan-owned Maintenance only when explicitly permitted + release only WorkPlan-owned Requests + per-Resource Effective Protection recomputation/query + domain events + Audit + Outbox. |
+| WorkPlan-owned Protection create / activate / release | WorkPlan lock + Resource lock + typed Owner / Request mutation + WorkPlan version + WorkPlan event + Audit Event. |
+| Manual Protection create / release | Resource lock + Manual Source / Owner / Request mutation + legacy compatibility projection + Audit Event. |
+| Protection expiry | Resource lock + conditional Request expiry + legacy projection / Manual Source close-out when applicable + WorkPlan timeline event for a WorkPlan-owned Request + Audit Event. |
 | Job outcome projection | Consumer receipt + Task projection + Task / WorkPlan event + Audit if the transition is policy-significant + any follow-up Outbox event. |
 
-The Outbox append must share the transaction with the state change. Delivery occurs after commit. An unavailable Chat, Calendar, or webhook target cannot roll back a committed WorkPlan transition.
+Where an Outbox event is introduced by a later integration, the append must share the transaction with the state change. Delivery occurs after commit. An unavailable Chat, Calendar, or webhook target cannot roll back a committed WorkPlan transition.
 
 ### 9.3 Idempotency
 
@@ -844,7 +854,7 @@ Reuse the existing default-deny Policy engine. Candidate action names include:
 
 For Phase 3.2-A, the implemented action set is limited to `workplans:read`, `workplans:write`, `workplans:assign`, `workplans:plan`, `workplans:start`, `workplans:suspend`, `workplans:resume`, `workplans:fail`, `workplans:cancel`, `workplans:complete`, `workplans:complete_override`, `workplans:task_start`, `workplans:task_complete`, `workplans:task_verify`, `workplans:task_skip`, `workplans:task_skip_required`, `workplans:task_skip_required_approve`, `workplans:task_reopen`, `workplans:task_resolve`, and `workplans:progress`. These are Policy action strings, not roles. WorkPlan assignments never grant any of these permissions. Requests derive Tenant / Principal only from `AuthContext`; bodies cannot supply authority-bearing identity fields.
 
-These are Proposed action identifiers, not fixed roles. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
+These are Policy action identifiers, not fixed roles. Phase 3.2-B uses `workplans:write` for Protection Request creation, `workplans:protection_activate` for activation, `workplans:protection_close_out` for owner-scoped release, `operations:protect` for manual creation, and `operations:protection_release` for manual release. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
 
 **Phase 3.2-A multi-Resource authorization contract:** a WorkPlan action on a WorkPlan with Resource targets is evaluated against every target Resource. Every target must authorize the action; a missing Allow on any target is default-deny. Tenant-wide Allows apply to each target, but a Deny scoped to any one target (or a Tenant-wide Deny) denies the whole operation and cannot be overridden by another Allow. A WorkPlan with no Resource targets is evaluated at Tenant scope. Adding a target checks the requested action against all existing targets and the new Resource before the target is persisted. Collection operations such as `GET /api/v1/work-plans`, which have no single WorkPlan / Resource context and may disclose multiple plans, require the Tenant-scoped action. Individual WorkPlan operations and Task / Attempt / Evidence routes resolve their parent WorkPlan and evaluate against all of its Resource targets.
 
@@ -872,7 +882,7 @@ Audit metadata should contain stable object IDs, action, old/new state, reason, 
 
 ## 11. API outline
 
-The paths below mix the implemented Phase 3.2-A API and Proposed later routes. Phase 3.2-A list endpoints use `limit` (default `100`, maximum `500`) and `offset` (default `0`). WorkPlan, Task, Attempt, and Evidence collection responses return `{items, limit, offset}`. `GET /api/v1/work-plans/{id}` also paginates its embedded `tasks` array and returns the applied values in `task_page`; other WorkPlan detail fields remain independent of that Task page.
+The table distinguishes the Phase 3.2-A parent API, implemented Phase 3.2-B Protection routes, and later Proposed routes. Phase 3.2-A list endpoints use `limit` (default `100`, maximum `500`) and `offset` (default `0`). WorkPlan, Task, Attempt, and Evidence collection responses return `{items, limit, offset}`. `GET /api/v1/work-plans/{id}` also paginates its embedded `tasks` array and returns the applied values in `task_page`; WorkPlan-owned `protection_requests` are returned as a separate field.
 
 | Method and path | Purpose |
 |---|---|
@@ -885,13 +895,13 @@ The paths below mix the implemented Phase 3.2-A API and Proposed later routes. P
 | POST /api/v1/work-plans/{id}/suspend | Pause with reason. |
 | POST /api/v1/work-plans/{id}/resume | Resume after blockers are resolved. |
 | POST /api/v1/work-plans/{id}/fail | Record known terminal failure. |
-| POST /api/v1/work-plans/{id}/cancel | Cancel with Task cancellation checks; Protection is retained. |
-| POST /api/v1/work-plans/{id}/close-out | Explicitly release or retain each WorkPlan-owned Request after Maintenance / Task / Job close-out. |
+| POST /api/v1/work-plans/{id}/cancel | Cancel with Task cancellation checks; close out only active / pending Requests owned by this WorkPlan. |
 | POST /api/v1/work-plans/{id}/complete | Complete with guard checks and optional authorized exception records. |
 | POST /api/v1/work-plans/{id}/assignments | Add or change assignment. |
 | POST /api/v1/work-plans/{id}/targets | Add typed Resource target. |
-| POST /api/v1/work-plans/{id}/protection-requests | Create a WorkPlan-owned pending Protection Request for one Resource. |
-| POST /api/v1/work-plans/{id}/protection-requests/{request_id}/activate | Explicitly activate a pending WorkPlan-owned Request under Resource serialization. |
+| POST /api/v1/work-plans/{id}/protection-requests | Implemented: create a WorkPlan-owned pending Protection Request for one Resource. |
+| POST /api/v1/work-plans/{id}/protection-requests/{request_id}/activate | Implemented: explicitly activate a pending WorkPlan-owned Request under Resource serialization. |
+| POST /api/v1/work-plans/{id}/protection-requests/{request_id}/release | Implemented: release only the Request owned by this WorkPlan, with a reason and expected versions. |
 | POST /api/v1/work-plans/{id}/tasks | Add Task and dependency edges. |
 | POST /api/v1/work-plans/{id}/tasks/{task_id}/skip | Skip an optional Task or submit the separately authorized / approved required-Task waiver. Verification Tasks cannot be skipped. |
 | PATCH /api/v1/work-plans/{id}/tasks/{task_id} | Edit Task details allowed by Task state. |
@@ -909,77 +919,78 @@ The paths below mix the implemented Phase 3.2-A API and Proposed later routes. P
 | POST /api/v1/maintenances/{id}/handover | Request responsible-person change with Policy authorization. |
 | POST /api/v1/maintenances/{id}/accept-handover | New responsible assignee accepts accountability. |
 | POST /api/v1/maintenances/{id}/end | End Maintenance and release only its requests. |
-| GET /api/v1/protection-requests | Tenant-scoped Request search, including unresolved WorkPlan / Maintenance close-out and owner / Resource filters. |
-| GET /api/v1/operations/protections | Preserve the existing route and response compatibility. |
-| POST /api/v1/operations/protections | Preserve the existing manual-protection request shape, mapped to a typed independent owner. |
-| DELETE /api/v1/operations/protections/{id} | Release only independent/manual requests; source-owned requests require their owner lifecycle or an explicit override. |
+| GET /api/v1/protection-requests | Proposed: tenant-scoped Request search and unresolved owner close-out. |
+| GET /api/v1/operations/protections | Implemented compatibility route; maps canonical Requests to the legacy response fields and adds owner / status / policy metadata. |
+| POST /api/v1/operations/protections | Implemented compatibility route; keeps the legacy request shape and creates a typed independent Manual owner / Request. |
+| DELETE /api/v1/operations/protections/{id} | Implemented compatibility route; releases only independent Manual Requests and returns a conflict for WorkPlan-owned Requests. |
 
 All routes are authenticated. Tenant identity comes from AuthContext. Read and write actions require Policy checks. Resource-specific operations require corresponding Resource-scoped grants.
 
 ## 12. Migration and API compatibility strategy
 
-No SQL is written in this design PR. The following is a Proposed staged migration plan.
+Phase 3.2-B implements the Protection portion in migration `0019_protection_multi_owner.sql`, registered as `m20261205_000019_protection_multi_owner`. Migration `0018` remains the WorkPlan Core boundary supplied by the parent branch. The following records the implemented rollout behavior and the remaining Phase 3.2-C / 3.2-D steps.
 
 ### 12.1 Expand and backfill
 
-1. Add work_plans, assignments, Resource targets, Tasks, Task dependency edges and append-only Task attempts, progress history, Maintenance, schedule / handover history, typed Protection Owner Registry and Request records, and domain history.
-2. Define the Owner Registry / Request 1:1 using the non-null same-Tenant FK plus `UNIQUE (tenant_id, protection_owner_id)`; add the discriminator / FK CHECK and a deferred invariant trigger that rejects an Owner Registry row without its Request. Do not rely only on application validation.
-3. Add indexes for Tenant + status + updated time, Resource target lookup, assignee/time overlap, Task ordering/dependencies, and active Protection lookup.
-4. Backfill every resource_protections row, including released history, into the new Protection Request model. Preserve the original UUID where possible and copy original creator, timestamps, reason/details, expiry, release actor/time/kind. Unless a durable same-Tenant WorkPlan / Maintenance owner can be proven, migrate a legacy row to an independent manual owner; never infer ownership from the legacy `kind` label alone.
-5. Add a unique legacy_protection_id mapping or equivalent so each legacy row can be imported only once.
-6. During a rolling upgrade, use an additive compatibility trigger or a controlled deployment barrier so legacy application instances cannot create a Protection row that the new Operations guard does not see.
+1. Migration `0018` supplies WorkPlans, Resource targets, Tasks, Task history, Policy integration, Audit, and WorkPlan domain history. It does not create Maintenance or a Job FK.
+2. Migration `0019` creates Manual Sources, policy templates, Protection Requests, typed Owner Registry rows, and legacy mappings. Request / Owner links are same-Tenant composite FKs, unique in both directions, deferrable, and checked by deferred parity triggers. Owner / Request records are retained; DELETE is rejected.
+3. Migration `0019` locks `resource_protections`, `operation_plan_resources`, `operation_plan_steps`, `operation_runs`, and `operation_resource_locks` in `SHARE ROW EXCLUSIVE` mode before backfill. Existing writes finish first; new legacy and Operations writes wait until the compatibility triggers are committed. It aborts without changing the schema if an active legacy Protection overlaps a live Operation Resource lease on the same Resource; the Operation must finish before retrying the migration. This closes the write gap between the legacy snapshot and trigger activation across all Core instances.
+4. Backfill includes active and released legacy rows. Request IDs retain legacy UUIDs. Creator, `created_at`, legacy `started_at` as `effective_from`, reason / details, expiry, release actor / time, and release status are copied. The original legacy `release_kind` remains in the legacy row. Every imported record gets a distinct Manual Source / Owner row; `human_work` and `maintenance` values are not treated as proof of ownership.
+5. `protection_legacy_mappings` uniquely maps each legacy row to one Request, Owner, and Manual Source. The legacy table remains as a compatibility ingress / projection during the transition. New Core Protection writes are canonical in `protection_requests` and write a legacy projection for old readers; an existing mapping makes the import trigger idempotent. This is one authoritative Request model, not two authoritative Protection records.
+6. The migration installs database guards on Plan Resource changes, Preview Step changes, and Operation Run insertion. It installs the Active Request Resource / Operation lease guard after the legacy backfill, so a new Apply already waiting at the Operation Run table cannot deadlock with a backfill row lock. After commit, the guards acquire the corresponding Resource rows and apply `protection_effective_decision`; the Active Request guard also rejects activation while a live Operation lease exists.
 
 ### 12.2 Switch authority safely
 
-Use a staged deployment barrier:
+The database is the compatibility barrier for a multi-Core deployment:
 
-- First deploy the additive schema while old code remains authoritative.
-- Deploy a compatibility-aware Core version whose Operations Protection reads the legacy and new request sources through one shared Effective Protection evaluator and whose old API routes retain their current request/response shape.
-- Wait until all Core instances run the compatibility-aware version. Do not enable WorkPlan Protection creation while an old instance can still Apply using only resource_protections.
-- Switch the Protection service to the new request model. The existing API becomes a compatibility facade over independent/manual Protection owners.
-- After old application instances are drained, stop legacy writes and retain the old table as a read-only history/archive until a separately approved contract migration.
+- Existing in-flight writes to the locked legacy / Operations tables complete before migration `0019` obtains its table locks.
+- While the migration holds those locks, old Core writes wait. At commit, the new Protection tables, the complete legacy backfill, and all compatibility triggers become visible together.
+- An old Core inserting or releasing a `resource_protections` row is imported / synchronized by the legacy triggers. An old Core inserting or updating Plan Resources / Preview Steps or inserting an Operation Run is checked by the database against the canonical Request model. This applies to every Core instance connected to the same PostgreSQL database; it does not rely on a process-local mutex or a single designated instance.
+- The new Core uses the same Effective Protection function from the Rust service and keeps the existing manual API paths / request fields. WorkPlan Protection endpoints are served only by the new Core, while old Core Apply is still stopped by the database barrier.
+- Keep the legacy table writable as the compatibility ingress / projection while any old Core instance may still call the legacy API. After the deployment has drained all old instances, a later reviewed migration may stop legacy writes and retain the table as read-only history / archive.
 
-Do not continuously dual-write one request into two authoritative rows. Use one stable mapping key and one authority at each rollout stage. The compatibility trigger is transitional and must be idempotent.
+The deployment system does not automatically discover or drain Core versions. The database barrier provides the safety invariant during rolling deployment; old-instance drain remains an operator rollout step before the legacy ingress is disabled.
 
 ### 12.3 Existing API compatibility
 
-Keep GET /api/v1/operations/protections, POST, and DELETE paths and existing fields during the first compatibility release.
+Keep GET /api/v1/operations/protections, POST, and DELETE paths and the existing request / response fields during the compatibility release. The new response adds owner / status / policy metadata.
 
-- GET maps the new Protection Request rows to the legacy DTO. Additive owner metadata may be exposed only as optional fields.
-- POST creates an independent manual owner and Request.
-- DELETE may release a manual/independent Request. It must reject a WorkPlan- or Maintenance-owned Request with a conflict and direct the caller to the owning lifecycle.
-- Operations reads Effective Protection from the same authoritative evaluator used by Protection APIs, Preview / Run preconditions, and Apply after the compatibility barrier. No UI or preflight-only calculation may be treated as the final decision.
+- GET queries canonical Protection Requests and maps them to the legacy DTO (`started_at` maps to `effective_from`, and `release_kind` is projected from the Request state). Owner kind, status, and policy version are additive metadata.
+- POST creates a Manual Source, Manual Owner, and Request, then writes the legacy projection under the same transaction. Existing clients retain the legacy body shape.
+- DELETE may release a Manual Request only. It rejects a WorkPlan-owned Request with a conflict and directs the caller to the owner-scoped WorkPlan API. Maintenance-specific release will be added with Phase 3.2-C.
+- New Operations Plan / Preview / Apply / Verify / Rollback paths call the shared Effective Protection evaluator. The database compatibility triggers enforce the same action check on legacy Core writes. Apply rechecks under Resource locks in the transaction that inserts the Operation Run and persisted Resource leases.
 - Existing clients should not be able to release a WorkPlan Request by guessing its UUID.
 
 ### 12.4 Down migration
 
-A Down migration must refuse to run unless all of the following are true:
+A Down migration `0019_protection_multi_owner_down.sql` refuses to run unless all of the following are true:
 
 - every new request is representable in the legacy schema and has a legacy mapping;
-- no active Resource has more than one effective Request;
+- no Resource has more than one Request whose persisted status is `active` (this is intentionally stricter than checking effective expiry only);
 - no owner kind other than a representable independent manual request exists;
 - no custom action policy or policy snapshot would be lost;
-- WorkPlan / Maintenance rows that reference new Requests have been closed and archived safely.
+- no WorkPlan / Maintenance owner exists; Maintenance owner is not yet accepted by the 3.2-B discriminator, and every new WorkPlan Request is rejected by the owner-kind / mapping checks.
 
 If any check fails, raise an explicit migration error and leave the new schema and data intact. Never choose one Request arbitrarily, silently merge owners, or release protection as part of Down.
 
-For the Phase 3.2-A WorkPlan migration, Down is stricter: it refuses while any WorkPlan, assignment, target, Task, Attempt, Evidence, skip decision, Completion Exception, progress change, or Domain History row exists. It may drop the empty Phase 3.2-A schema only when all of those tables are empty. This makes ordinary rollback non-destructive; data export / retention is a separate reviewed recovery procedure. Migration `0018` is reserved for WorkPlan Core because PR #6 owns the unmerged `0016` / `0017` migration numbers. The WorkPlan migration contains no Job FK and no dependency on Job entities.
+The data-preservation Down check was verified in PostgreSQL: it rejects unrepresentable / pending Request data and leaves the schema intact. An empty Down / Up round-trip test is present but was not executed because the local tool's safety review blocked that test invocation. The Phase 3.2-A WorkPlan Down remains stricter: it refuses while WorkPlan / Task / history data exists. Migration `0018` is reserved for WorkPlan Core because merged PR #6 owns the earlier `0016` / `0017` migration numbers. Migration `0019` adds no Job FK and has no dependency on Job entities.
 
 ### 12.5 Job FK migration
 
-Do not add a jobs FK to the initial Phase 3.2 migration. After PR #6 is merged, add the Task-to-Job link in a later migration that declares the exact Phase 3.1 table and unique-key dependencies. Down migration must not delete Tasks or Jobs; it may be blocked while active or Indeterminate Task Jobs exist.
+Do not add a jobs FK to migration `0019`. With PR #6 merged, add the Task-to-Job link in Phase 3.2-D using a later migration that declares the exact Phase 3.1 table and unique-key dependencies. Down migration must not delete Tasks or Jobs; it may be blocked while active or Indeterminate Task Jobs exist.
 
-## 13. Test strategy
+## 13. Test strategy and current evidence
 
-No tests are executed by this design-only PR. The following test plan is required for implementation.
+The new PostgreSQL integration tests are in `src/protection_integration_tests.rs`. They run against a disposable PostgreSQL database and are marked ignored so the normal unit test suite does not require a database. The current checks cover the following Phase 3.2-B invariants:
 
 ### 13.1 Database and Tenant integrity
 
-- Up / Down / re-Up migration against a disposable PostgreSQL database.
-- Cross-Tenant WorkPlan / Resource / Principal / Task / Maintenance / Protection owner references rejected by FK.
-- Resource target uniqueness and valid Tenant indexes.
-- Protection owner XOR CHECK and same-Tenant FK behavior.
-- WorkPlan and Task terminal-history constraints.
+- Up migration against a fresh disposable PostgreSQL database. Empty Down / Up round-trip has a dedicated test but was not run because its invocation was blocked by local safety review.
+- Cross-Tenant Manual Source / Principal reference rejected by composite FK.
+- Protection owner discriminator CHECK rejects the Maintenance kind until its typed FK exists in Phase 3.2-C.
+- Reciprocal Request / Owner FKs are verified as deferred; an Owner without its Request is rejected at COMMIT.
+- WorkPlan Owner / Request commit requires its Resource to be one of that WorkPlan's typed targets.
+- WorkPlan and Task terminal-history constraints remain covered by the parent branch's existing tests.
 - Down migration refuses non-representable Protection data.
 
 ### 13.2 Lifecycle and concurrency
@@ -995,16 +1006,17 @@ No tests are executed by this design-only PR. The following test plan is require
 
 ### 13.3 Protection and Operations safety
 
-- Two WorkPlans can create independent active Requests for one Resource.
-- Completing or cancelling one WorkPlan cannot release another owner's Request.
-- Expired Request becomes ineffective immediately under database time.
-- Deny dominates warning/allow across policy snapshots.
-- Concurrent Protection creation and Apply serialize on the same Resource row.
-- Apply rechecks Effective Protection under lock immediately before acquiring the operation Run lock.
-- An active Operation Run prevents new Maintenance/Protection activation.
-- Read-only Discovery and monitoring remain available.
-- Existing Operations Plan / Preview / Apply / Verify / Rollback behavior is regression-tested against the action matrix.
-- Generic legacy DELETE cannot release a source-owned Request.
+- Multiple Manual Requests on one Resource are aggregated by deny-overrides-warning; unknown actions default to deny.
+- One WorkPlan creates a distinct Owner / Request per Resource; owner-scoped release leaves the sibling Request active.
+- Generic manual DELETE rejects a WorkPlan-owned Request.
+- Expired Request becomes ineffective immediately under PostgreSQL time before the sweeper runs; the sweeper then marks it expired and closes the Manual Source / legacy projection.
+- The legacy Operation Run insert guard rejects an old-Core Apply while an active Request denies the action; the legacy Protection INSERT trigger rejects an old-Core create while an Operation lease is live.
+- Legacy `resource_protections` INSERT imports a Manual owner while preserving UUID, creator, creation / effective timestamps, and release lifecycle; legacy release updates the canonical Request.
+- A Pending Request cannot activate after its Policy template version is retired.
+- Down refuses unrepresentable / pending data without dropping schema. Empty Down / Up behavior has a dedicated integration test that has not been executed.
+- Migration Up refuses a legacy active Protection / live Operation lease overlap, retaining the legacy table and row without creating a partial Protection schema.
+
+The current integration test forces both Resource lock acquisition orders for concurrent Apply vs Protection creation: Protection-first blocks Apply and causes it to be denied after commit; Apply-first blocks Protection creation and causes a conflict after the operation lease commits. It exercises WorkPlan Request create / pending activation / owner-scoped release and WorkPlan expiry timeline events through the service APIs, plus legacy Protection INSERT rejection during an Operation lease and migration refusal for a pre-existing legacy Protection / active Operation overlap. HTTP-level compatibility tests and a table-driven assertion for every Action Matrix row remain additional coverage before treating the full Phase 3.2-B surface as exhaustive.
 
 ### 13.4 Job, Outbox, and Automation
 
@@ -1044,19 +1056,19 @@ The following sequence is Proposed. It is not a committed release schedule.
 
 | Slice | Scope | Dependency |
 |---|---|---|
-| 3.2-A — WorkPlan core | WorkPlan, Resource targets, assignments, Tasks, Task DAG, lifecycle, manual progress, history, Policy, Audit, basic API. Automated Tasks are not executable. | Main / Phase 2. |
-| 3.2-B — Protection migration | Typed owners, multiple Protection Requests, Effective Protection service, legacy API compatibility barrier, Operations guard migration and concurrency tests. | 3.2-A schema boundary; preserve existing Operations safety. |
-| 3.2-C — Maintenance | Resource Maintenance, due-to-confirmation transition, responsible-person confirmation, emergency start, schedule history, Protection integration, conflict warnings. | 3.2-B. |
-| 3.2-D — Job integration | Task-to-Job link, typed WorkPlan Job adapter, Outbox Task projection, retry/Indeterminate handling, atomic Resource Protection check at external-start boundary. | PR #6 merged and 3.2-A/B available. |
+| 3.2-A — WorkPlan core | WorkPlan, Resource targets, assignments, Tasks, Task DAG, lifecycle, manual progress, history, Policy, Audit, basic API. Automated Tasks are not executable. | Implemented in parent branch `codex/phase3-workplan-core` (`c4bf40e`). |
+| 3.2-B — Protection migration | Typed manual / WorkPlan owners, multiple Protection Requests, Effective Protection evaluator, legacy API compatibility barrier, Operations guards, owner-scoped WorkPlan APIs, expiry sweep, migration Up / Down. | Implemented in this branch; PostgreSQL integration evidence above. |
+| 3.2-C — Maintenance | Resource Maintenance, due-to-confirmation transition, responsible-person confirmation, emergency start, schedule history, Maintenance Owner FK / CHECK, Protection integration, conflict warnings. | Not implemented; extends reserved `maintenance_id` in migration `0019`. |
+| 3.2-D — Job integration | Task-to-Job link, typed WorkPlan Job adapter, Outbox Task projection, retry / Indeterminate handling, atomic Resource Protection check at external-start boundary. | Not implemented; builds on the merged PR #6 Job foundation. |
 | 3.2-E — External extensions | Chat/Calendar connectors, notification delivery, Plugin integration, richer evidence attachments, non-Resource targets. | Plugin contracts and the relevant target/provider designs. |
 
-The WorkPlan core and manual workflows do not require Job tables. Automated Task execution is explicitly gated on PR #6 and the atomic Protection/Job boundary defined in Section 5.4.
+The WorkPlan core and manual workflows do not require Job tables. Automated Task execution is explicitly gated on the atomic Protection / Job boundary defined in Section 5.4.
 
 ### 14.1 Cross-domain consistency review
 
 - **Desired / Observed / Drift:** WorkPlan is a record of intended human / automated work, not a replacement for Desired State, Observed State, or Drift. Discovery continues to append provenance-bearing observations; WorkPlan never rewrites Observed State. Desired State updates remain distinct from device mutation and may warn while Protection blocks Apply. Drift detection may continue; automated remediation remains denied while protected.
 - **Operations / Job / Worker / Outbox:** Operations remains authoritative for Plan, Preview, digest, Approval, Apply, Verify, Rollback, Operation Runs, and persisted Resource locks. Job remains authoritative for Worker lease, generation, retries, external-start marker, and Indeterminate resolution. Task is a business projection with immutable attempts; Outbox publishes committed state after commit. No duplicate execution engine or weaker fallback queue is introduced.
-- **Tenant / Policy / Audit:** Every WorkPlan, Maintenance, Task, Owner Registry, Request, Principal, Resource, and link uses same-Tenant composite FKs. Existing default-deny Policy remains authoritative; assignment is not permission. Domain history, append-only Audit, and Outbox remain distinct and state changes / Audit / Outbox append atomically.
+- **Tenant / Policy / Audit:** Implemented WorkPlan, Manual Source, Owner Registry, Request, Principal, and Resource links use same-Tenant composite FKs. The future Maintenance FK is added in 3.2-C. Existing default-deny Policy remains authoritative; assignment is not permission. Domain history and append-only Audit remain distinct; Phase 3.2-B state changes and Audit append atomically. Protection Outbox events remain future work.
 - **Idempotency:** Client commands use idempotency keys or optimistic version checks. Task execution numbers, Job idempotency keys, Maintenance due transitions, expiry processing, and Outbox consumer receipts prevent duplicate effects. A retry never rewrites prior Task or Job evidence.
 - **Migration Up / Down:** Legacy Protection backfill preserves IDs and release history; unprovable legacy ownership is mapped to an independent manual owner. Rollout must prevent an old Core from applying without seeing new Requests. Down refuses lossy multi-owner / custom-policy / active-owner states; it never selects one owner or silently releases Protection.
 - **Multiple Core schedulers:** PostgreSQL row predicates / locks and unique event keys make due transitions idempotent across Core instances. This is not a claim of full Core HA or external-device fencing.
@@ -1084,10 +1096,10 @@ No persistent invariant required by Phase 3.2-A remains open. The implementation
 
 ### B. Must be implemented / tested in the corresponding follow-on slice
 
-1. Phase 3.2-B implements the reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, history retention, and the shared Effective Protection evaluator described in Section 7.
-2. Phase 3.2-B implements the versioned immutable action snapshot, deny-monotonic aggregation, owner-scoped release, legacy backfill, compatibility deployment barrier, and non-lossy Down refusal. The design decisions and closed owner / action catalogues are fixed above; exact SQL, rollout tooling, and race tests belong to 3.2-B.
+1. Phase 3.2-B implementation is present in this branch: reciprocal deferred Owner Registry / Request FKs and parity triggers, typed WorkPlan / Manual owner checks, retained history, and the shared Effective Protection evaluator described in Section 7.
+2. Phase 3.2-B implementation is present in this branch: versioned immutable action snapshots, deny-monotonic aggregation, owner-scoped release, legacy backfill / synchronization, PostgreSQL compatibility barrier, and non-lossy Down refusal. Forced concurrency-race coverage remains pending; see Section 13.
 3. Phase 3.2-C implements Maintenance and handover history with explicit new-assignee acceptance, emergency handover / end behavior, and the Policy action mapping in Section 6.
-4. Phase 3.2-D adds Job links only after PR #6 merges and closes the atomic Job Lease / Resource lock / Effective Protection / external-start boundary before enabling mutation-capable Automated Tasks.
+4. Phase 3.2-D adds Job links against the merged PR #6 schema and closes the atomic Job Lease / Resource lock / Effective Protection / external-start boundary before enabling mutation-capable Automated Tasks.
 
 ### C. May be decided during implementation or deferred to a future extension
 
@@ -1119,11 +1131,11 @@ Future extensions include:
 - [IPAM Provider design](ipam-provider.md)
 - [Plugin System design](../plugin-system.md)
 - [Core HA and Jam P2P design](core-ha-and-jam-p2p.md)
-- [Phase 3.1 Job / Worker / Event Foundation design](https://github.com/Marusoftware/Marron/blob/codex/phase3-job-worker-foundation/docs/design/phase3-execution-foundation.md) — exists on PR #6's head and becomes part of main only when PR #6 is merged.
+- [Phase 3.1 Job / Worker / Event Foundation design](https://github.com/Marusoftware/Marron/blob/main/docs/design/phase3-execution-foundation.md) — merged into `main` by PR #6 on 2026-12-05.
 - [Current Operations implementation](../../src/operations/mod.rs)
 - [Current Operations migration](../../migrations/0010_operations.sql)
 - [PR #6](https://github.com/Marusoftware/Marron/pull/6)
 
 ---
 
-**Implementation warning:** This document is a design specification only. It adds no Entity, migration, API, frontend, Job handler, or Operations behavior. All Phase 3.2 designs remain unimplemented until separately delivered and merged.
+**Implementation status:** Phase 3.1 Job foundation (PR #6), Phase 3.2 design (PR #7), and Phase 3.2-A WorkPlan Core (PR #8) are merged into `main` on 2026-12-05. Phase 3.2-B source, migration, compatibility triggers, APIs, and PostgreSQL integration tests are implemented in `codex/phase3-protection-multi-owner`; this branch is not yet merged. Phase 3.2-C Maintenance, Phase 3.2-D Job integration, frontend work, Protection Outbox delivery, HTTP-level compatibility tests, exhaustive action-matrix coverage, and execution of the empty Down / Up test remain outstanding.

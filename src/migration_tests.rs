@@ -55,6 +55,7 @@ mod tests {
                 "m20261204_000016_jobs_worker_outbox",
                 "m20261204_000017_jobs_retry_safety_indeterminate",
                 "m20261204_000018_phase3_workplans",
+                "m20261205_000019_protection_multi_owner",
             ]
         );
     }
