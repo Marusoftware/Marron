@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 use crate::{
     auth::{self, AuthContext},
+    operations::OperationsError,
+    protection::{self, CloseOutWorkPlanProtections, CreateWorkPlanProtection, ReleaseRequest},
     workplans::{self, *},
 };
 
@@ -97,6 +99,22 @@ pub fn router(db: DatabaseConnection) -> Router {
         .route(
             "/api/v1/work-plans/{work_plan_id}/targets",
             post(add_resource_target),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests",
+            get(list_work_plan_protection_requests).post(create_work_plan_protection_request),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests/close-out",
+            post(close_out_work_plan_protection_requests),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests/{request_id}/activate",
+            post(activate_work_plan_protection_request),
+        )
+        .route(
+            "/api/v1/work-plans/{work_plan_id}/protection-requests/{request_id}/release",
+            post(release_work_plan_protection_request),
         )
         .route(
             "/api/v1/work-plans/{work_plan_id}/tasks",
@@ -303,6 +321,146 @@ fn database_api_error(error: DbErr) -> ApiError {
     };
     error!(%error, "WorkPlan database operation failed");
     ApiError(status, "WorkPlan operation failed".into())
+}
+
+fn protection_api_error(error: OperationsError) -> ApiError {
+    match error {
+        OperationsError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        OperationsError::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "Protection Request not found in this Tenant or WorkPlan".into(),
+        ),
+        OperationsError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        OperationsError::Protected(resource_id, reason) => ApiError(
+            StatusCode::CONFLICT,
+            format!("Resource {resource_id} is protected: {reason}"),
+        ),
+        OperationsError::MissingCapability(capability) => ApiError(
+            StatusCode::CONFLICT,
+            format!("required capability is unavailable: {capability}"),
+        ),
+        OperationsError::Adapter(error) => ApiError(StatusCode::BAD_GATEWAY, error.to_string()),
+        OperationsError::Database(error) => database_api_error(error),
+    }
+}
+
+async fn list_work_plan_protection_requests(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(work_plan_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_work_plan_action(&state, &context, "workplans:read", work_plan_id).await?;
+    let items = protection::list_work_plan_requests(&state.db, context.tenant_id, work_plan_id)
+        .await
+        .map_err(database_api_error)?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn create_work_plan_protection_request(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(work_plan_id): Path<Uuid>,
+    Json(input): Json<CreateWorkPlanProtection>,
+) -> Result<(StatusCode, Json<protection::ProtectionRequestSummary>), ApiError> {
+    require_work_plan_action(&state, &context, "workplans:protection", work_plan_id).await?;
+    require_action_for_resources(&state, &context, "operations:protect", &[input.resource_id])
+        .await?;
+    let item = protection::create_work_plan_request(&state.db, &context, work_plan_id, input)
+        .await
+        .map_err(protection_api_error)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn activate_work_plan_protection_request(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((work_plan_id, request_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<protection::ProtectionRequestSummary>, ApiError> {
+    require_work_plan_action(&state, &context, "workplans:protection", work_plan_id).await?;
+    let request =
+        protection::get_work_plan_request(&state.db, context.tenant_id, work_plan_id, request_id)
+            .await
+            .map_err(database_api_error)?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "Protection Request not found in this WorkPlan".into(),
+                )
+            })?;
+    require_action_for_resources(
+        &state,
+        &context,
+        "operations:protect",
+        &[request.resource_id],
+    )
+    .await?;
+    protection::activate_work_plan_request(&state.db, &context, work_plan_id, request_id)
+        .await
+        .map(Json)
+        .map_err(protection_api_error)
+}
+
+async fn release_work_plan_protection_request(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((work_plan_id, request_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<ReleaseRequest>,
+) -> Result<StatusCode, ApiError> {
+    require_work_plan_action(&state, &context, "workplans:protection", work_plan_id).await?;
+    let request =
+        protection::get_work_plan_request(&state.db, context.tenant_id, work_plan_id, request_id)
+            .await
+            .map_err(database_api_error)?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "Protection Request not found in this WorkPlan".into(),
+                )
+            })?;
+    require_action_for_resources(
+        &state,
+        &context,
+        "operations:protect",
+        &[request.resource_id],
+    )
+    .await?;
+    let changed = protection::release_work_plan_request(
+        &state.db,
+        &context,
+        work_plan_id,
+        request_id,
+        input.reason,
+    )
+    .await
+    .map_err(protection_api_error)?;
+    if !changed {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "Protection Request is already closed or expired".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn close_out_work_plan_protection_requests(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(work_plan_id): Path<Uuid>,
+    Json(input): Json<CloseOutWorkPlanProtections>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_work_plan_action(&state, &context, "workplans:protection", work_plan_id).await?;
+    let resource_ids = protection::list_work_plan_protection_resource_ids(
+        &state.db,
+        context.tenant_id,
+        work_plan_id,
+    )
+    .await
+    .map_err(database_api_error)?;
+    require_action_for_resources(&state, &context, "operations:protect", &resource_ids).await?;
+    let count = protection::close_out_work_plan_requests(&state.db, &context, work_plan_id, input)
+        .await
+        .map_err(protection_api_error)?;
+    Ok(Json(serde_json::json!({"closed_out": count})))
 }
 
 fn parse_page(query: &ListQuery) -> Result<(u64, u64), ApiError> {
