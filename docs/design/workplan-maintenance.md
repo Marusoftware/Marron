@@ -215,7 +215,7 @@ The Phase 3.2-A technical contract is described in Sections 4–5 and the detail
 
 ### C. May be decided during implementation or deferred to a future extension
 
-- API envelope, pagination, field names, OpenAPI details, and unresolved-Protection search presentation.
+- Exact OpenAPI schemas and unresolved-Protection search presentation. Phase 3.2-A pagination is implemented with `limit` (default 100, maximum 500) and `offset` (default 0) for WorkPlan, Task, Attempt, and Evidence lists; WorkPlan detail returns paginated embedded Tasks with `task_page` metadata.
 - UI labels / grouping / filters and conflict-warning display.
 - Outbox envelope and notification provider details, warning retention, and acknowledgement expiry.
 - Timeline storage choice between dedicated WorkPlan events and an Audit-backed projection, provided immutable business history is preserved.

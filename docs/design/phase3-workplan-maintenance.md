@@ -844,6 +844,8 @@ For Phase 3.2-A, the implemented action set is limited to `workplans:read`, `wor
 
 These are Proposed action identifiers, not fixed roles. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
 
+**Phase 3.2-A multi-Resource authorization contract:** a WorkPlan action on a WorkPlan with Resource targets is evaluated against every target Resource. Every target must authorize the action; a missing Allow on any target is default-deny. Tenant-wide Allows apply to each target, but a Deny scoped to any one target (or a Tenant-wide Deny) denies the whole operation and cannot be overridden by another Allow. A WorkPlan with no Resource targets is evaluated at Tenant scope. Adding a target checks the requested action against all existing targets and the new Resource before the target is persisted. Collection operations such as `GET /api/v1/work-plans`, which have no single WorkPlan / Resource context and may disclose multiple plans, require the Tenant-scoped action. Individual WorkPlan operations and Task / Attempt / Evidence routes resolve their parent WorkPlan and evaluate against all of its Resource targets.
+
 ### 10.2 Target and Tenant checks
 
 - Resolve each target by a same-Tenant query and composite FK.
@@ -868,7 +870,7 @@ Audit metadata should contain stable object IDs, action, old/new state, reason, 
 
 ## 11. API outline
 
-The paths below are a Proposed outline. Exact response envelopes, pagination, and OpenAPI schemas are finalized during implementation.
+The paths below mix the implemented Phase 3.2-A API and Proposed later routes. Phase 3.2-A list endpoints use `limit` (default `100`, maximum `500`) and `offset` (default `0`). WorkPlan, Task, Attempt, and Evidence collection responses return `{items, limit, offset}`. `GET /api/v1/work-plans/{id}` also paginates its embedded `tasks` array and returns the applied values in `task_page`; other WorkPlan detail fields remain independent of that Task page.
 
 | Method and path | Purpose |
 |---|---|

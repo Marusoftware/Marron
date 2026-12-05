@@ -351,8 +351,15 @@ pub struct WorkPlanDetails {
     pub assignments: Vec<WorkPlanAssignment>,
     pub targets: Vec<WorkPlanTarget>,
     pub tasks: Vec<WorkPlanTaskDetails>,
+    pub task_page: WorkPlanTaskPage,
     pub progress: WorkPlanProgress,
     pub history: Vec<WorkPlanEvent>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkPlanTaskPage {
+    pub limit: u64,
+    pub offset: u64,
 }
 
 fn statement(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Statement {
@@ -522,6 +529,8 @@ pub async fn get_work_plan(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     work_plan_id: Uuid,
+    task_limit: u64,
+    task_offset: u64,
 ) -> Result<WorkPlanDetails, WorkPlanError> {
     let work_plan = get_work_plan_record(db, tenant_id, work_plan_id).await?;
     let assignments = fetch_all(
@@ -534,7 +543,7 @@ pub async fn get_work_plan(
         "SELECT id,resource_id,target_role,created_by_principal_id,created_at FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id,id",
         vec![tenant_id.into(), work_plan_id.into()],
     ).await?;
-    let tasks = list_task_details(db, tenant_id, work_plan_id).await?;
+    let tasks = list_task_details(db, tenant_id, work_plan_id, task_limit, task_offset).await?;
     let history = fetch_all(
         db,
         "SELECT id,actor_principal_id,event_type,object_kind,object_id,metadata,created_at FROM work_plan_events WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY created_at,id",
@@ -551,9 +560,32 @@ pub async fn get_work_plan(
         assignments,
         targets,
         tasks,
+        task_page: WorkPlanTaskPage {
+            limit: task_limit.clamp(1, MAX_PAGE_SIZE),
+            offset: task_offset.min(i64::MAX as u64),
+        },
         progress,
         history,
     })
+}
+
+pub async fn list_resource_target_ids(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+) -> Result<Vec<Uuid>, WorkPlanError> {
+    #[derive(FromQueryResult)]
+    struct ResourceTargetId {
+        resource_id: Uuid,
+    }
+
+    let rows: Vec<ResourceTargetId> = fetch_all(
+        db,
+        "SELECT resource_id FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id",
+        vec![tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    Ok(rows.into_iter().map(|row| row.resource_id).collect())
 }
 
 pub async fn get_work_plan_record(
@@ -572,12 +604,14 @@ pub async fn list_tasks(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     work_plan_id: Uuid,
+    limit: u64,
+    offset: u64,
 ) -> Result<Vec<WorkPlanTask>, WorkPlanError> {
     let _ = get_work_plan_record(db, tenant_id, work_plan_id).await?;
     Ok(fetch_all(
         db,
-        "SELECT id,work_plan_id,task_type,task_kind,title,description,ordinal,priority,required,progress_weight,status,assignee_principal_id,due_at,task_payload,result_summary,result,version,created_at,updated_at FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY ordinal,id",
-        vec![tenant_id.into(), work_plan_id.into()],
+        "SELECT id,work_plan_id,task_type,task_kind,title,description,ordinal,priority,required,progress_weight,status,assignee_principal_id,due_at,task_payload,result_summary,result,version,created_at,updated_at FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY ordinal,id LIMIT $3 OFFSET $4",
+        vec![tenant_id.into(), work_plan_id.into(), (limit.clamp(1, MAX_PAGE_SIZE) as i64).into(), (offset.min(i64::MAX as u64) as i64).into()],
     ).await?)
 }
 
@@ -585,12 +619,14 @@ pub async fn list_task_details(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     work_plan_id: Uuid,
+    limit: u64,
+    offset: u64,
 ) -> Result<Vec<WorkPlanTaskDetails>, WorkPlanError> {
-    let tasks = list_tasks(db, tenant_id, work_plan_id).await?;
+    let tasks = list_tasks(db, tenant_id, work_plan_id, limit, offset).await?;
     let blocked: Vec<TaskId> = fetch_all(
         db,
-        "SELECT DISTINCT d.successor_task_id AS id FROM work_plan_task_dependencies d JOIN work_plan_tasks p ON p.tenant_id=d.tenant_id AND p.work_plan_id=d.work_plan_id AND p.id=d.predecessor_task_id WHERE d.tenant_id=$1 AND d.work_plan_id=$2 AND NOT (p.status='succeeded' OR (p.status='skipped' AND NOT p.required AND d.allow_skipped_predecessor))",
-        vec![tenant_id.into(), work_plan_id.into()],
+        "SELECT DISTINCT d.successor_task_id AS id FROM work_plan_task_dependencies d JOIN work_plan_tasks p ON p.tenant_id=d.tenant_id AND p.work_plan_id=d.work_plan_id AND p.id=d.predecessor_task_id WHERE d.tenant_id=$1 AND d.work_plan_id=$2 AND d.successor_task_id IN (SELECT id FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY ordinal,id LIMIT $3 OFFSET $4) AND NOT (p.status='succeeded' OR (p.status='skipped' AND NOT p.required AND d.allow_skipped_predecessor))",
+        vec![tenant_id.into(), work_plan_id.into(), (limit.clamp(1, MAX_PAGE_SIZE) as i64).into(), (offset.min(i64::MAX as u64) as i64).into()],
     )
     .await?;
     let blocked_ids: std::collections::HashSet<Uuid> =
@@ -1477,9 +1513,11 @@ pub async fn list_attempts(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     task_id: Uuid,
+    limit: u64,
+    offset: u64,
 ) -> Result<Vec<TaskAttempt>, WorkPlanError> {
     let _ = get_task(db, tenant_id, task_id).await?;
-    Ok(fetch_all(db,"SELECT id,attempt_number,status,started_by_principal_id,started_at,finished_at,result_summary,result FROM work_plan_task_attempts WHERE tenant_id=$1 AND task_id=$2 ORDER BY attempt_number",vec![tenant_id.into(),task_id.into()]).await?)
+    Ok(fetch_all(db,"SELECT id,attempt_number,status,started_by_principal_id,started_at,finished_at,result_summary,result FROM work_plan_task_attempts WHERE tenant_id=$1 AND task_id=$2 ORDER BY attempt_number,id LIMIT $3 OFFSET $4",vec![tenant_id.into(),task_id.into(),(limit.clamp(1, MAX_PAGE_SIZE) as i64).into(),(offset.min(i64::MAX as u64) as i64).into()]).await?)
 }
 
 pub async fn list_evidence(
@@ -1487,6 +1525,8 @@ pub async fn list_evidence(
     tenant_id: Uuid,
     task_id: Uuid,
     attempt_id: Uuid,
+    limit: u64,
+    offset: u64,
 ) -> Result<Vec<TaskEvidence>, WorkPlanError> {
     let _task = get_task(db, tenant_id, task_id).await?;
     let attempt_exists: Option<Exists> = fetch_one(
@@ -1498,7 +1538,7 @@ pub async fn list_evidence(
     if !attempt_exists.is_some_and(|row| row.exists) {
         return Err(WorkPlanError::NotFound);
     }
-    Ok(fetch_all(db,"SELECT id,attempt_id,evidence_kind,operation_run_id,external_uri,label,created_by_principal_id,created_at FROM work_plan_task_evidence WHERE tenant_id=$1 AND task_id=$2 AND attempt_id=$3 ORDER BY created_at,id",vec![tenant_id.into(),task_id.into(),attempt_id.into()]).await?)
+    Ok(fetch_all(db,"SELECT id,attempt_id,evidence_kind,operation_run_id,external_uri,label,created_by_principal_id,created_at FROM work_plan_task_evidence WHERE tenant_id=$1 AND task_id=$2 AND attempt_id=$3 ORDER BY created_at,id LIMIT $4 OFFSET $5",vec![tenant_id.into(),task_id.into(),attempt_id.into(),(limit.clamp(1, MAX_PAGE_SIZE) as i64).into(),(offset.min(i64::MAX as u64) as i64).into()]).await?)
 }
 
 pub async fn skip_optional_task(
@@ -1643,6 +1683,19 @@ pub async fn decide_required_task_skip(
     {
         return Err(WorkPlanError::Conflict(
             "Task is no longer eligible for a Required skip decision",
+        ));
+    }
+    if decision == "approved"
+        && task_is_blocked(
+            &tx,
+            context.tenant_id,
+            request.work_plan_id,
+            request.task_id,
+        )
+        .await?
+    {
+        return Err(WorkPlanError::Conflict(
+            "blocked Tasks cannot be skipped before their dependencies are resolved",
         ));
     }
     let id = Uuid::new_v4();

@@ -424,6 +424,19 @@ async fn phase3_workplan_http_api_integration() {
             .unwrap()["blocked"],
         true
     );
+    let listed_page = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks?limit=2&offset=1"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(listed_page.status(), StatusCode::OK);
+    let listed_page = json_body(listed_page).await;
+    assert_eq!(listed_page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(listed_page["limit"], 2);
+    assert_eq!(listed_page["offset"], 1);
 
     let stale_version = request(
         &app,
@@ -515,6 +528,30 @@ async fn phase3_workplan_http_api_integration() {
     assert_eq!(evidence.status(), StatusCode::CREATED);
     let evidence = json_body(evidence).await;
     assert_eq!(evidence["evidence_kind"], "external_uri");
+    let second_evidence = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_a_id}/attempts/{attempt_a_id}/evidence"),
+        Some(&owner.token),
+        Some(json!({"evidence_kind":"external_uri","external_uri":"https://example.invalid/proof-2","label":"post-change evidence"})),
+    )
+    .await;
+    assert_eq!(second_evidence.status(), StatusCode::CREATED);
+    let evidence_page = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/work-plan-tasks/{task_a_id}/attempts/{attempt_a_id}/evidence?limit=1&offset=1"
+        ),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(evidence_page.status(), StatusCode::OK);
+    let evidence_page = json_body(evidence_page).await;
+    assert_eq!(evidence_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(evidence_page["limit"], 1);
+    assert_eq!(evidence_page["offset"], 1);
     let wrong_task_evidence = request(
         &app,
         Method::GET,
@@ -594,6 +631,18 @@ async fn phase3_workplan_http_api_integration() {
     assert_eq!(attempts_d["items"].as_array().unwrap().len(), 2);
     assert_eq!(attempts_d["items"][0]["status"], "failed");
     assert_eq!(attempts_d["items"][1]["status"], "succeeded");
+    let attempts_page = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{task_d_id}/attempts?limit=1&offset=1"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(attempts_page.status(), StatusCode::OK);
+    let attempts_page = json_body(attempts_page).await;
+    assert_eq!(attempts_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(attempts_page["items"][0]["status"], "succeeded");
 
     let start_e = request(
         &app,
@@ -678,12 +727,15 @@ async fn phase3_workplan_http_api_integration() {
     let work_plan = request(
         &app,
         Method::GET,
-        &format!("/api/v1/work-plans/{work_plan_id}"),
+        &format!("/api/v1/work-plans/{work_plan_id}?limit=2&offset=1"),
         Some(&owner.token),
         None,
     )
     .await;
     let work_plan = json_body(work_plan).await;
+    assert_eq!(work_plan["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(work_plan["task_page"]["limit"], 2);
+    assert_eq!(work_plan["task_page"]["offset"], 1);
     assert_eq!(work_plan["status"], "verification");
     assert_eq!(work_plan["progress"]["task_progress"], 80);
     assert_eq!(work_plan["progress"]["manual_progress"], 35);
@@ -879,6 +931,28 @@ async fn phase3_workplan_http_api_integration() {
     assert_eq!(skip_request.status(), StatusCode::CREATED);
     let skip_request = json_body(skip_request).await;
     let skip_request_id = Uuid::parse_str(skip_request["id"].as_str().unwrap()).unwrap();
+    let prerequisite_task = create_task(
+        &app,
+        &owner.token,
+        skip_plan_id,
+        7,
+        "resolve required skip prerequisite",
+        "manual",
+    )
+    .await;
+    let prerequisite_task_id = Uuid::parse_str(prerequisite_task["id"].as_str().unwrap()).unwrap();
+    let add_skip_dependency = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{required_task_id}/dependencies"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":8,
+            "predecessor_task_id":prerequisite_task_id
+        })),
+    )
+    .await;
+    assert_eq!(add_skip_dependency.status(), StatusCode::NO_CONTENT);
     let self_approval = request(
         &app,
         Method::POST,
@@ -888,24 +962,22 @@ async fn phase3_workplan_http_api_integration() {
     )
     .await;
     assert_eq!(self_approval.status(), StatusCode::CONFLICT);
-    let approved = request(
+    let blocked_approval = request(
         &app,
         Method::POST,
         &format!("/api/v1/work-plan-skip-requests/{skip_request_id}/decision"),
         Some(&approver.token),
-        Some(json!({"decision":"approved","reason":"approved by a separate Principal"})),
+        Some(json!({"decision":"approved","reason":"must wait for prerequisite"})),
     )
     .await;
-    assert_eq!(approved.status(), StatusCode::CREATED);
-    let approved = json_body(approved).await;
-    assert_eq!(approved["decision"], "approved");
+    assert_eq!(blocked_approval.status(), StatusCode::CONFLICT);
 
     let plan_skip = request(
         &app,
         Method::POST,
         &format!("/api/v1/work-plans/{skip_plan_id}/plan"),
         Some(&owner.token),
-        Some(json!({"expected_version":8})),
+        Some(json!({"expected_version":9})),
     )
     .await;
     assert_eq!(plan_skip.status(), StatusCode::OK);
@@ -919,14 +991,60 @@ async fn phase3_workplan_http_api_integration() {
     )
     .await;
     assert_eq!(start_skip.status(), StatusCode::OK);
-    let start_skip = json_body(start_skip).await;
+
+    let start_prerequisite = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{prerequisite_task_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(start_prerequisite.status(), StatusCode::CREATED);
+    let complete_prerequisite = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{prerequisite_task_id}/complete"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":2,
+            "outcome":"succeeded",
+            "result_summary":"prerequisite resolved",
+            "result":{}
+        })),
+    )
+    .await;
+    assert_eq!(complete_prerequisite.status(), StatusCode::OK);
+
+    let approved = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-skip-requests/{skip_request_id}/decision"),
+        Some(&approver.token),
+        Some(json!({"decision":"approved","reason":"approved after prerequisite completion"})),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::CREATED);
+    let approved = json_body(approved).await;
+    assert_eq!(approved["decision"], "approved");
+
+    let current_skip_plan = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{skip_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(current_skip_plan.status(), StatusCode::OK);
+    let current_skip_plan = json_body(current_skip_plan).await;
     let exception = request(
         &app,
         Method::POST,
         &format!("/api/v1/work-plans/{skip_plan_id}/completion-exceptions"),
         Some(&approver.token),
         Some(json!({
-            "expected_version":start_skip["version"],
+            "expected_version":current_skip_plan["version"],
             "task_ids":[required_task_id],
             "reason":"approved waiver for this plan"
         })),
@@ -1010,6 +1128,9 @@ async fn phase3_workplan_http_api_integration() {
     .await;
     assert_eq!(started_cancel.status(), StatusCode::OK);
     let started_cancel = json_body(started_cancel).await;
+    let started_cancel_version = started_cancel["version"]
+        .as_i64()
+        .expect("started WorkPlan version is an integer");
     let started_cancel_task = request(
         &app,
         Method::POST,
@@ -1024,7 +1145,7 @@ async fn phase3_workplan_http_api_integration() {
         Method::POST,
         &format!("/api/v1/work-plans/{cancel_plan_id}/cancel"),
         Some(&owner.token),
-        Some(json!({"expected_version":started_cancel["version"] + 1})),
+        Some(json!({"expected_version":started_cancel_version + 1})),
     )
     .await;
     assert_eq!(running_cancel.status(), StatusCode::CONFLICT);
@@ -1042,11 +1163,164 @@ async fn phase3_workplan_http_api_integration() {
         Method::POST,
         &format!("/api/v1/work-plans/{cancel_plan_id}/cancel"),
         Some(&owner.token),
-        Some(json!({"expected_version":started_cancel["version"] + 2})),
+        Some(json!({"expected_version":started_cancel_version + 2})),
     )
     .await;
     assert_eq!(cancelled.status(), StatusCode::OK);
     assert_eq!(json_body(cancelled).await["status"], "cancelled");
+
+    // Resource-scoped Policy is conjunctive across every WorkPlan target.
+    // A scoped Allow on one target must not authorize access to another.
+    let second_resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','workplan-test-resource-2')",
+        vec![second_resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create second WorkPlan test Resource");
+    let scoped_plan_response = request(
+        &app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Multi-resource Policy check"})),
+    )
+    .await;
+    assert_eq!(scoped_plan_response.status(), StatusCode::CREATED);
+    let scoped_plan = json_body(scoped_plan_response).await;
+    let scoped_plan_id = Uuid::parse_str(scoped_plan["id"].as_str().unwrap()).unwrap();
+    let first_target = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"resource_id":resource_id})),
+    )
+    .await;
+    assert_eq!(first_target.status(), StatusCode::CREATED);
+
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: same_tenant_without_policy.principal_id,
+            resource_id: Some(resource_id),
+            action: "workplans:write".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant target-scoped WorkPlan write on the first Resource");
+    let denied_target = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_plan_id}/targets"),
+        Some(&same_tenant_without_policy.token),
+        Some(json!({"expected_version":2,"resource_id":second_resource_id})),
+    )
+    .await;
+    assert_eq!(denied_target.status(), StatusCode::FORBIDDEN);
+
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: same_tenant_without_policy.principal_id,
+            resource_id: Some(second_resource_id),
+            action: "workplans:write".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant target-scoped WorkPlan write on the second Resource");
+    let second_target = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_plan_id}/targets"),
+        Some(&same_tenant_without_policy.token),
+        Some(json!({"expected_version":2,"resource_id":second_resource_id})),
+    )
+    .await;
+    assert_eq!(second_target.status(), StatusCode::CREATED);
+
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: same_tenant_without_policy.principal_id,
+            resource_id: Some(resource_id),
+            action: "workplans:read".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant target-scoped WorkPlan read on the first Resource");
+    let partial_read = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{scoped_plan_id}"),
+        Some(&same_tenant_without_policy.token),
+        None,
+    )
+    .await;
+    assert_eq!(partial_read.status(), StatusCode::FORBIDDEN);
+
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: same_tenant_without_policy.principal_id,
+            resource_id: Some(second_resource_id),
+            action: "workplans:read".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant target-scoped WorkPlan read on the second Resource");
+    let both_reads = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{scoped_plan_id}"),
+        Some(&same_tenant_without_policy.token),
+        None,
+    )
+    .await;
+    assert_eq!(both_reads.status(), StatusCode::OK);
+
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: same_tenant_without_policy.principal_id,
+            resource_id: Some(second_resource_id),
+            action: "workplans:read".into(),
+            effect: "deny".into(),
+        },
+    )
+    .await
+    .expect("deny WorkPlan read on the second Resource");
+    let denied_by_one_target = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{scoped_plan_id}"),
+        Some(&same_tenant_without_policy.token),
+        None,
+    )
+    .await;
+    assert_eq!(denied_by_one_target.status(), StatusCode::FORBIDDEN);
+    let tenant_collection_without_tenant_policy = request(
+        &app,
+        Method::GET,
+        "/api/v1/work-plans",
+        Some(&same_tenant_without_policy.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        tenant_collection_without_tenant_policy.status(),
+        StatusCode::FORBIDDEN
+    );
 
     let audit_count = db
         .query_one_raw(Statement::from_sql_and_values(

@@ -202,6 +202,70 @@ async fn require_action(
     }
 }
 
+async fn require_action_for_resources(
+    state: &WorkPlansState,
+    context: &AuthContext,
+    action: &str,
+    resource_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    if resource_ids.is_empty() {
+        return require_action(state, context, action).await;
+    }
+    for resource_id in resource_ids {
+        match auth::authorize(&state.db, context, action, Some(*resource_id)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ApiError(StatusCode::FORBIDDEN, "permission denied".into()));
+            }
+            Err(database_error) => {
+                error!(%database_error, %action, %resource_id, "WorkPlan Resource Policy evaluation failed");
+                return Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not evaluate Policy".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_work_plan_action(
+    state: &WorkPlansState,
+    context: &AuthContext,
+    action: &str,
+    work_plan_id: Uuid,
+) -> Result<(), ApiError> {
+    let resource_ids =
+        workplans::list_resource_target_ids(&state.db, context.tenant_id, work_plan_id)
+            .await
+            .map_err(workplan_api_error)?;
+    require_action_for_resources(state, context, action, &resource_ids).await
+}
+
+async fn require_task_action(
+    state: &WorkPlansState,
+    context: &AuthContext,
+    action: &str,
+    task_id: Uuid,
+) -> Result<(), ApiError> {
+    let task = workplans::get_task(&state.db, context.tenant_id, task_id)
+        .await
+        .map_err(workplan_api_error)?;
+    require_work_plan_action(state, context, action, task.work_plan_id).await
+}
+
+async fn require_skip_request_action(
+    state: &WorkPlansState,
+    context: &AuthContext,
+    action: &str,
+    request_id: Uuid,
+) -> Result<(), ApiError> {
+    let request = workplans::get_skip_request(&state.db, context.tenant_id, request_id)
+        .await
+        .map_err(workplan_api_error)?;
+    require_work_plan_action(state, context, action, request.work_plan_id).await
+}
+
 fn workplan_api_error(error: WorkPlanError) -> ApiError {
     match error {
         WorkPlanError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
@@ -290,9 +354,11 @@ async fn get_work_plan(
     State(state): State<WorkPlansState>,
     Extension(context): Extension<AuthContext>,
     Path(work_plan_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<WorkPlanDetails>, ApiError> {
-    require_action(&state, &context, "workplans:read").await?;
-    workplans::get_work_plan(&state.db, context.tenant_id, work_plan_id)
+    require_work_plan_action(&state, &context, "workplans:read", work_plan_id).await?;
+    let (limit, offset) = parse_page(&query)?;
+    workplans::get_work_plan(&state.db, context.tenant_id, work_plan_id, limit, offset)
         .await
         .map(Json)
         .map_err(workplan_api_error)
@@ -304,7 +370,7 @@ async fn update_work_plan(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<UpdateWorkPlan>,
 ) -> Result<Json<WorkPlan>, ApiError> {
-    require_action(&state, &context, "workplans:write").await?;
+    require_work_plan_action(&state, &context, "workplans:write", work_plan_id).await?;
     workplans::update_work_plan(&state.db, &context, work_plan_id, input)
         .await
         .map(Json)
@@ -332,7 +398,7 @@ async fn transition(
             ));
         }
     };
-    require_action(state, context, policy_action).await?;
+    require_work_plan_action(state, context, policy_action, work_plan_id).await?;
     workplans::transition_work_plan(
         &state.db,
         context,
@@ -371,7 +437,7 @@ async fn complete_work_plan(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<CompleteWorkPlan>,
 ) -> Result<Json<WorkPlan>, ApiError> {
-    require_action(&state, &context, "workplans:complete").await?;
+    require_work_plan_action(&state, &context, "workplans:complete", work_plan_id).await?;
     workplans::complete_work_plan(&state.db, &context, work_plan_id, input, None, None)
         .await
         .map(Json)
@@ -384,7 +450,13 @@ async fn complete_work_plan_override(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<CompleteWorkPlanOverride>,
 ) -> Result<Json<WorkPlan>, ApiError> {
-    require_action(&state, &context, "workplans:complete_override").await?;
+    require_work_plan_action(
+        &state,
+        &context,
+        "workplans:complete_override",
+        work_plan_id,
+    )
+    .await?;
     let base = CompleteWorkPlan {
         expected_version: input.expected_version,
         result_summary: input.result_summary,
@@ -409,7 +481,13 @@ async fn grant_completion_exceptions(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<GrantCompletionExceptions>,
 ) -> Result<Json<WorkPlan>, ApiError> {
-    require_action(&state, &context, "workplans:complete_override").await?;
+    require_work_plan_action(
+        &state,
+        &context,
+        "workplans:complete_override",
+        work_plan_id,
+    )
+    .await?;
     workplans::grant_completion_exceptions(&state.db, &context, work_plan_id, input)
         .await
         .map(Json)
@@ -422,7 +500,7 @@ async fn assign_work_plan(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<AssignWorkPlan>,
 ) -> Result<(StatusCode, Json<WorkPlanAssignment>), ApiError> {
-    require_action(&state, &context, "workplans:assign").await?;
+    require_work_plan_action(&state, &context, "workplans:assign", work_plan_id).await?;
     let item = workplans::assign_work_plan(&state.db, &context, work_plan_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -435,7 +513,14 @@ async fn add_resource_target(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<AddResourceTarget>,
 ) -> Result<(StatusCode, Json<WorkPlanTarget>), ApiError> {
-    require_action(&state, &context, "workplans:write").await?;
+    let mut resource_ids =
+        workplans::list_resource_target_ids(&state.db, context.tenant_id, work_plan_id)
+            .await
+            .map_err(workplan_api_error)?;
+    resource_ids.push(input.resource_id);
+    resource_ids.sort_unstable();
+    resource_ids.dedup();
+    require_action_for_resources(&state, &context, "workplans:write", &resource_ids).await?;
     let item = workplans::add_resource_target(&state.db, &context, work_plan_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -446,12 +531,17 @@ async fn list_tasks(
     State(state): State<WorkPlansState>,
     Extension(context): Extension<AuthContext>,
     Path(work_plan_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_action(&state, &context, "workplans:read").await?;
-    let items = workplans::list_task_details(&state.db, context.tenant_id, work_plan_id)
-        .await
-        .map_err(workplan_api_error)?;
-    Ok(Json(serde_json::json!({"items":items})))
+    require_work_plan_action(&state, &context, "workplans:read", work_plan_id).await?;
+    let (limit, offset) = parse_page(&query)?;
+    let items =
+        workplans::list_task_details(&state.db, context.tenant_id, work_plan_id, limit, offset)
+            .await
+            .map_err(workplan_api_error)?;
+    Ok(Json(
+        serde_json::json!({"items":items,"limit":limit,"offset":offset}),
+    ))
 }
 
 async fn create_task(
@@ -460,7 +550,7 @@ async fn create_task(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<CreateTask>,
 ) -> Result<(StatusCode, Json<WorkPlanTask>), ApiError> {
-    require_action(&state, &context, "workplans:write").await?;
+    require_work_plan_action(&state, &context, "workplans:write", work_plan_id).await?;
     let item = workplans::create_task(&state.db, &context, work_plan_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -472,7 +562,7 @@ async fn get_task(
     Extension(context): Extension<AuthContext>,
     Path(task_id): Path<Uuid>,
 ) -> Result<Json<WorkPlanTaskDetails>, ApiError> {
-    require_action(&state, &context, "workplans:read").await?;
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
     workplans::get_task_details(&state.db, context.tenant_id, task_id)
         .await
         .map(Json)
@@ -485,7 +575,7 @@ async fn update_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<UpdateTask>,
 ) -> Result<Json<WorkPlanTask>, ApiError> {
-    require_action(&state, &context, "workplans:write").await?;
+    require_task_action(&state, &context, "workplans:write", task_id).await?;
     workplans::update_task(&state.db, &context, task_id, input)
         .await
         .map(Json)
@@ -498,7 +588,7 @@ async fn add_task_dependency(
     Path(task_id): Path<Uuid>,
     Json(input): Json<AddTaskDependency>,
 ) -> Result<StatusCode, ApiError> {
-    require_action(&state, &context, "workplans:write").await?;
+    require_task_action(&state, &context, "workplans:write", task_id).await?;
     let task = workplans::get_task(&state.db, context.tenant_id, task_id)
         .await
         .map_err(workplan_api_error)?;
@@ -514,7 +604,7 @@ async fn start_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<ExpectedVersion>,
 ) -> Result<(StatusCode, Json<TaskAttempt>), ApiError> {
-    require_action(&state, &context, "workplans:task_start").await?;
+    require_task_action(&state, &context, "workplans:task_start", task_id).await?;
     let item = workplans::start_task(&state.db, &context, task_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -527,7 +617,7 @@ async fn complete_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<CompleteTask>,
 ) -> Result<Json<WorkPlanTask>, ApiError> {
-    require_action(&state, &context, "workplans:task_complete").await?;
+    require_task_action(&state, &context, "workplans:task_complete", task_id).await?;
     workplans::complete_task(&state.db, &context, task_id, input, false)
         .await
         .map(Json)
@@ -540,7 +630,7 @@ async fn verify_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<CompleteTask>,
 ) -> Result<Json<WorkPlanTask>, ApiError> {
-    require_action(&state, &context, "workplans:task_verify").await?;
+    require_task_action(&state, &context, "workplans:task_verify", task_id).await?;
     workplans::complete_task(&state.db, &context, task_id, input, true)
         .await
         .map(Json)
@@ -553,7 +643,7 @@ async fn skip_optional_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<SkipTask>,
 ) -> Result<Json<WorkPlanTask>, ApiError> {
-    require_action(&state, &context, "workplans:task_skip").await?;
+    require_task_action(&state, &context, "workplans:task_skip", task_id).await?;
     workplans::skip_optional_task(&state.db, &context, task_id, input)
         .await
         .map(Json)
@@ -566,7 +656,7 @@ async fn request_required_task_skip(
     Path(task_id): Path<Uuid>,
     Json(input): Json<SkipTask>,
 ) -> Result<(StatusCode, Json<TaskSkipRequest>), ApiError> {
-    require_action(&state, &context, "workplans:task_skip_required").await?;
+    require_task_action(&state, &context, "workplans:task_skip_required", task_id).await?;
     let item = workplans::request_required_task_skip(&state.db, &context, task_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -579,7 +669,13 @@ async fn decide_required_task_skip(
     Path(request_id): Path<Uuid>,
     Json(input): Json<DecideSkip>,
 ) -> Result<(StatusCode, Json<TaskSkipDecision>), ApiError> {
-    require_action(&state, &context, "workplans:task_skip_required_approve").await?;
+    require_skip_request_action(
+        &state,
+        &context,
+        "workplans:task_skip_required_approve",
+        request_id,
+    )
+    .await?;
     let item = workplans::decide_required_task_skip(&state.db, &context, request_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -592,7 +688,7 @@ async fn reopen_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<ExpectedVersion>,
 ) -> Result<Json<WorkPlanTask>, ApiError> {
-    require_action(&state, &context, "workplans:task_reopen").await?;
+    require_task_action(&state, &context, "workplans:task_reopen", task_id).await?;
     workplans::reopen_task(&state.db, &context, task_id, input)
         .await
         .map(Json)
@@ -605,7 +701,7 @@ async fn resolve_task(
     Path(task_id): Path<Uuid>,
     Json(input): Json<ResolveTask>,
 ) -> Result<Json<WorkPlanTask>, ApiError> {
-    require_action(&state, &context, "workplans:task_resolve").await?;
+    require_task_action(&state, &context, "workplans:task_resolve", task_id).await?;
     workplans::resolve_task(&state.db, &context, task_id, input)
         .await
         .map(Json)
@@ -616,12 +712,16 @@ async fn list_attempts(
     State(state): State<WorkPlansState>,
     Extension(context): Extension<AuthContext>,
     Path(task_id): Path<Uuid>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_action(&state, &context, "workplans:read").await?;
-    let items = workplans::list_attempts(&state.db, context.tenant_id, task_id)
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
+    let (limit, offset) = parse_page(&query)?;
+    let items = workplans::list_attempts(&state.db, context.tenant_id, task_id, limit, offset)
         .await
         .map_err(workplan_api_error)?;
-    Ok(Json(serde_json::json!({"items":items})))
+    Ok(Json(
+        serde_json::json!({"items":items,"limit":limit,"offset":offset}),
+    ))
 }
 
 async fn add_evidence(
@@ -630,7 +730,7 @@ async fn add_evidence(
     Path((task_id, attempt_id)): Path<(Uuid, Uuid)>,
     Json(input): Json<AddEvidence>,
 ) -> Result<(StatusCode, Json<TaskEvidence>), ApiError> {
-    require_action(&state, &context, "workplans:write").await?;
+    require_task_action(&state, &context, "workplans:write", task_id).await?;
     let item = workplans::add_evidence(&state.db, &context, task_id, attempt_id, input)
         .await
         .map_err(workplan_api_error)?;
@@ -641,12 +741,23 @@ async fn list_evidence(
     State(state): State<WorkPlansState>,
     Extension(context): Extension<AuthContext>,
     Path((task_id, attempt_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_action(&state, &context, "workplans:read").await?;
-    let items = workplans::list_evidence(&state.db, context.tenant_id, task_id, attempt_id)
-        .await
-        .map_err(workplan_api_error)?;
-    Ok(Json(serde_json::json!({"items":items})))
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
+    let (limit, offset) = parse_page(&query)?;
+    let items = workplans::list_evidence(
+        &state.db,
+        context.tenant_id,
+        task_id,
+        attempt_id,
+        limit,
+        offset,
+    )
+    .await
+    .map_err(workplan_api_error)?;
+    Ok(Json(
+        serde_json::json!({"items":items,"limit":limit,"offset":offset}),
+    ))
 }
 
 async fn set_manual_progress(
@@ -655,7 +766,7 @@ async fn set_manual_progress(
     Path(work_plan_id): Path<Uuid>,
     Json(input): Json<SetManualProgress>,
 ) -> Result<Json<WorkPlan>, ApiError> {
-    require_action(&state, &context, "workplans:progress").await?;
+    require_work_plan_action(&state, &context, "workplans:progress", work_plan_id).await?;
     workplans::set_manual_progress(&state.db, &context, work_plan_id, input)
         .await
         .map(Json)
