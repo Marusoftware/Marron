@@ -195,8 +195,8 @@ Down migration must refuse to proceed if requests are not representable in the o
 
 | Slice | Scope | Dependency |
 |---|---|---|
-| 3.2-A | WorkPlan core, Resource targets, assignments, Task DAG, lifecycle, progress, history, Policy/Audit, basic API. Automated Tasks remain non-executable. | Current main / Phase 2. |
-| 3.2-B | Protection owner/request schema, legacy backfill and compatibility barrier, Effective Protection service, Operations guard integration, concurrency tests. | 3.2-A; preserve Operations safeguards. |
+| 3.2-A | WorkPlan core, Resource targets, assignments, Task DAG, lifecycle, progress, history, Policy/Audit, basic API. Automated Tasks remain non-executable. | Implemented on `main` by merged PR #8 (`0168f30`). |
+| 3.2-B | Protection owner/request schema, legacy backfill and compatibility barrier, Effective Protection service, Operations guard integration, concurrency tests. | Implemented on `codex/phase3-protection-multi-owner`; Draft PR targets the Phase 3.2-A branch. |
 | 3.2-C | Maintenance lifecycle, confirmation, emergency start, schedule history, conflict warnings, Protection integration. | 3.2-B. |
 | 3.2-D | Job-backed Automated Tasks, Task-to-Job relation, Outbox projection, Indeterminate handling, atomic Job/Protection start boundary. | PR #6 foundation is merged; 3.2-A/B are available. |
 | 3.2-E | Chat/Calendar, Plugin connectors, non-Resource target relations, richer evidence. | Relevant Plugin and target contracts. |
@@ -211,7 +211,7 @@ The Phase 3.2-A technical contract is described in Sections 4–5 and the detail
 
 ### B. Must be implemented / tested in a follow-on slice
 
-- Phase 3.2-B: reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, immutable action snapshots, Effective Protection aggregation, owner-scoped release, legacy backfill, compatibility barrier, and non-lossy Down refusal.
+- Phase 3.2-B implementation is recorded in the detailed specification and branch `codex/phase3-protection-multi-owner`: reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, immutable action snapshots, Effective Protection aggregation, owner-scoped release, legacy backfill, compatibility barrier, and non-lossy Down refusal.
 - Phase 3.2-C: Maintenance lifecycle, explicit start confirmation, emergency start, schedule and handover history, new-assignee acceptance, and Policy action mapping.
 - Phase 3.2-D: Task-to-Job linkage uses the merged PR #6 foundation and adds an atomic Job Lease / Resource lock / Effective Protection / external-start boundary before mutation-capable Automated Tasks are enabled.
 

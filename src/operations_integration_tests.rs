@@ -22,9 +22,11 @@ use axum::{
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Set, Statement,
+    TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -39,6 +41,7 @@ use crate::{
         AdapterPlanRequest, AdapterPlanStep, AdapterStepResult, AdapterVerifyReport,
         BackupReference, BackupReport, CapabilityReport, OperationsAdapterBridge, ValidationResult,
     },
+    operations::{self, ApprovePlan, CreatePlan, CreateProtection, ExecutePlan, OperationsError},
 };
 
 struct Identity {
@@ -176,6 +179,12 @@ struct FakeOperationsBridge {
     apply_calls: Arc<AtomicUsize>,
     verify_calls: Arc<AtomicUsize>,
     rollback_calls: Arc<AtomicUsize>,
+    apply_gate: Option<Arc<ApplyGate>>,
+}
+
+struct ApplyGate {
+    started: Notify,
+    release: Notify,
 }
 
 fn successful_steps(request: &AdapterExecutionRequest) -> Vec<AdapterStepResult> {
@@ -309,6 +318,11 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterExecutionReport, AdapterError> {
         self.apply_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.apply_gate {
+            let released = gate.release.notified();
+            gate.started.notify_one();
+            released.await;
+        }
         assert_eq!(
             request.backup_references.len(),
             request.plan.resource_ids.len()
@@ -416,9 +430,14 @@ async fn phase2_operations_http_api_integration() {
         apply_calls: apply_calls.clone(),
         verify_calls: verify_calls.clone(),
         rollback_calls: rollback_calls.clone(),
+        apply_gate: None,
     });
-    let app =
-        httpapi::router_with_components(db.clone(), adapters::default_registry(), None, bridge);
+    let app = httpapi::router_with_components(
+        db.clone(),
+        adapters::default_registry(),
+        None,
+        bridge.clone(),
+    );
 
     let response = request(
         &app,
@@ -671,6 +690,263 @@ async fn phase2_operations_http_api_integration() {
     assert_eq!(rolled_back["run"]["phase"], "rollback");
     assert_eq!(rolled_back["run"]["status"], "succeeded");
 
+    // Prepare a second approved Plan while the Resource is unprotected. Hold
+    // the Resource row lock, let Apply pass its preflight evaluator and block
+    // at that row, then insert a legacy Protection row in the holding
+    // transaction. The final in-transaction evaluator must observe it.
+    let race_plan = operations::create_plan(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        CreatePlan {
+            title: "Protection wins the Resource lock".into(),
+            operation: "configure-interface".into(),
+            adapter_id: "fake-operations".into(),
+            resource_ids: vec![resource_id],
+            authorization_ids: [(resource_id, authorization_id)].into(),
+            desired_state: json!({"interface":"eth0","mtu":9100}),
+        },
+    )
+    .await
+    .expect("create race test Operation Plan");
+    let race_preview = operations::preview_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        race_plan.plan.id,
+    )
+    .await
+    .expect("preview race test Operation Plan");
+    assert!(race_preview.plan.approval_required);
+    let race_digest = race_preview
+        .plan
+        .plan_digest
+        .clone()
+        .expect("race test Plan digest");
+    operations::approve_plan(
+        &db,
+        owner.tenant_id,
+        approver.principal_id,
+        race_plan.plan.id,
+        ApprovePlan {
+            plan_digest: race_digest.clone(),
+            decision: "approved".into(),
+            comment: Some("approve deterministic Resource lock race".into()),
+        },
+    )
+    .await
+    .expect("approve race test Operation Plan");
+
+    let race_protection_id = Uuid::new_v4();
+    let protection_first_tx = db.begin().await.expect("begin Protection-first race");
+    protection_first_tx
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("lock Resource before competing Apply");
+    let apply_calls_before_protection_wins = apply_calls.load(Ordering::SeqCst);
+    let apply_waiting = {
+        let db = db.clone();
+        let bridge = bridge.clone();
+        let tenant_id = owner.tenant_id;
+        let principal_id = owner.principal_id;
+        let plan_id = race_plan.plan.id;
+        let plan_digest = race_digest.clone();
+        tokio::spawn(async move {
+            operations::apply_plan(
+                &db,
+                bridge.as_ref(),
+                tenant_id,
+                principal_id,
+                plan_id,
+                ExecutePlan { plan_digest },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname=current_database() AND wait_event_type='Lock' \
+                       AND query ILIKE '%FROM resources%' \
+                       AND cardinality(pg_blocking_pids(pid)) > 0) AS waiting"
+                        .to_owned(),
+                ))
+                .await
+                .expect("inspect Apply waiting for the Resource row")
+                .expect("Resource lock wait inspection row");
+            let is_waiting: bool = waiting
+                .try_get_by("waiting")
+                .expect("read Resource lock wait state");
+            if is_waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Apply reaches the Resource lock while Protection owns it");
+    protection_first_tx
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resource_protections \
+             (id,tenant_id,resource_id,protection_kind,reason,started_by_principal_id) \
+             VALUES ($1,$2,$3,'human_work','wins Resource serialization gate',$4)",
+            vec![
+                race_protection_id.into(),
+                owner.tenant_id.into(),
+                resource_id.into(),
+                owner.principal_id.into(),
+            ],
+        ))
+        .await
+        .expect("create and mirror Protection while holding the Resource lock");
+    protection_first_tx
+        .commit()
+        .await
+        .expect("commit Protection before the waiting Apply proceeds");
+    let protection_first_result = apply_waiting
+        .await
+        .expect("join Apply after Protection acquired the gate");
+    assert!(
+        matches!(
+            protection_first_result,
+            Err(OperationsError::Protected(_, _))
+        ),
+        "Apply must re-evaluate Protection after it acquires the Resource lock"
+    );
+    assert_eq!(
+        apply_calls.load(Ordering::SeqCst),
+        apply_calls_before_protection_wins,
+        "a Protection winner must prevent all Adapter execution"
+    );
+    assert!(
+        operations::release_protection(
+            &db,
+            owner.tenant_id,
+            owner.principal_id,
+            race_protection_id,
+        )
+        .await
+        .expect("release Protection after the serialization race")
+    );
+
+    // Reverse the lock order. Apply creates its persisted Resource execution
+    // lock before entering the gated Adapter call; a concurrent Protection
+    // request must then fail before it can be committed.
+    let reverse_plan = operations::create_plan(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        CreatePlan {
+            title: "Apply wins the Resource lock".into(),
+            operation: "configure-interface".into(),
+            adapter_id: "fake-operations".into(),
+            resource_ids: vec![resource_id],
+            authorization_ids: [(resource_id, authorization_id)].into(),
+            desired_state: json!({"interface":"eth0","mtu":9200}),
+        },
+    )
+    .await
+    .expect("create reverse-order race Operation Plan");
+    let reverse_preview = operations::preview_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        reverse_plan.plan.id,
+    )
+    .await
+    .expect("preview reverse-order race Operation Plan");
+    let reverse_digest = reverse_preview
+        .plan
+        .plan_digest
+        .clone()
+        .expect("reverse-order race Plan digest");
+    operations::approve_plan(
+        &db,
+        owner.tenant_id,
+        approver.principal_id,
+        reverse_plan.plan.id,
+        ApprovePlan {
+            plan_digest: reverse_digest.clone(),
+            decision: "approved".into(),
+            comment: Some("approve reverse Resource lock race".into()),
+        },
+    )
+    .await
+    .expect("approve reverse-order race Operation Plan");
+    let apply_gate = Arc::new(ApplyGate {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let gated_bridge = FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: Some(apply_gate.clone()),
+    };
+    let apply_started = apply_gate.started.notified();
+    let reverse_apply = {
+        let db = db.clone();
+        let bridge = gated_bridge;
+        let tenant_id = owner.tenant_id;
+        let principal_id = owner.principal_id;
+        let plan_id = reverse_plan.plan.id;
+        tokio::spawn(async move {
+            operations::apply_plan(
+                &db,
+                &bridge,
+                tenant_id,
+                principal_id,
+                plan_id,
+                ExecutePlan {
+                    plan_digest: reverse_digest,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), apply_started)
+        .await
+        .expect("Apply reaches the Adapter after committing its Resource execution lock");
+    let protection_while_apply_runs = operations::create_protection(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        CreateProtection {
+            resource_id,
+            protection_kind: "human_work".into(),
+            reason: "attempted while Apply holds its execution lock".into(),
+            details: None,
+            expires_at: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            protection_while_apply_runs,
+            Err(OperationsError::Conflict(_))
+        ),
+        "Protection creation must observe the persisted Operation Resource lock"
+    );
+    apply_gate.release.notify_one();
+    let reverse_apply_result = reverse_apply
+        .await
+        .expect("join Apply after releasing the fake Adapter gate");
+    assert!(
+        reverse_apply_result.is_ok(),
+        "Apply that acquired the execution lock first may finish before Protection is retried"
+    );
+
     let response = request(
         &app,
         Method::GET,
@@ -681,8 +957,15 @@ async fn phase2_operations_http_api_integration() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let plans = json_body(response).await;
-    assert_eq!(plans["items"].as_array().unwrap().len(), 1);
-    assert_eq!(plans["items"][0]["status"], "rolled_back");
+    let listed_plans = plans["items"].as_array().unwrap();
+    assert_eq!(listed_plans.len(), 3);
+    assert!(
+        listed_plans
+            .iter()
+            .any(|plan| plan["status"] == "rolled_back")
+    );
+    assert!(listed_plans.iter().any(|plan| plan["status"] == "approved"));
+    assert!(listed_plans.iter().any(|plan| plan["status"] == "applied"));
 
     db.close()
         .await

@@ -536,7 +536,10 @@ mod tests {
             "older snapshots may omit actions that the current Core denies by default"
         );
         assert!(!unknown_snapshot_valid, "unknown action keys are rejected");
-        assert!(!non_object_snapshot_valid, "snapshot values must be JSON objects");
+        assert!(
+            !non_object_snapshot_valid,
+            "snapshot values must be JSON objects"
+        );
 
         let tenant_id = Uuid::new_v4();
         let principal_id = Uuid::new_v4();

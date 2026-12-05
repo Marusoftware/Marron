@@ -2045,6 +2045,42 @@ async fn phase3_workplan_protection_owners_http_api_integration() {
             .any(|item| item["id"] == request_a2_id.to_string() && item["status"] == "active")
     );
 
+    // A retain decision is append-only history, not a terminal close-out. The
+    // same Request can be reviewed again and later released explicitly.
+    let repeated_retain = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/close-out"),
+        Some(&owner.token),
+        Some(json!({
+            "reason":"WorkPlan A retained the active Request for an additional hand-off period",
+            "requests":[{"request_id":request_a2_id,"decision":"retain"}]
+        })),
+    )
+    .await;
+    assert_eq!(repeated_retain.status(), StatusCode::OK);
+    assert_eq!(json_body(repeated_retain).await["closed_out"], 1);
+
+    let release_retained = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/close-out"),
+        Some(&owner.token),
+        Some(json!({
+            "reason":"WorkPlan A no longer needs Resource protection",
+            "requests":[{"request_id":request_a2_id,"decision":"release"}]
+        })),
+    )
+    .await;
+    assert_eq!(release_retained.status(), StatusCode::OK);
+    assert_eq!(json_body(release_retained).await["closed_out"], 1);
+    let released_a2 =
+        crate::protection::get_work_plan_request(&db, owner.tenant_id, plan_a, request_a2_id)
+            .await
+            .expect("read final WorkPlan Protection close-out")
+            .expect("retained WorkPlan Protection Request remains in history");
+    assert_eq!(released_a2.status, "released");
+
     let released_b1 = request(
         &workplans_app,
         Method::POST,
@@ -2072,7 +2108,7 @@ async fn phase3_workplan_protection_owners_http_api_integration() {
         .expect("close-out Audit aggregate row")
         .try_get_by("count")
         .expect("read close-out Audit count");
-    assert_eq!(closeout_audit_count, 1);
+    assert_eq!(closeout_audit_count, 3);
 
     db.close()
         .await

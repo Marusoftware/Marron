@@ -575,7 +575,7 @@ pub async fn release_manual_protection(
             "SELECT resource_id, 'manual'::text AS owner_kind, status FROM protection_requests WHERE tenant_id=$1 AND id=$2 AND status='active' FOR UPDATE",
             vec![tenant_id.into(),protection_id.into()],
         ).await?;
-        if !request.as_ref().is_some_and(|row| row.status == "active") {
+        if request.as_ref().is_none_or(|row| row.status != "active") {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -644,7 +644,7 @@ pub async fn create_work_plan_request(
         "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('draft','planned','in_progress','suspended') FOR UPDATE",
         vec![context.tenant_id.into(),work_plan_id.into()],
     ).await?;
-    if !work_plan.is_some_and(|row| row.id == work_plan_id) {
+    if work_plan.is_none_or(|row| row.id != work_plan_id) {
         return Err(OperationsError::NotFound);
     }
     let target: Option<ResourceRow> = fetch_one(
@@ -687,7 +687,7 @@ pub async fn activate_work_plan_request(
 ) -> Result<ProtectionRequestSummary, OperationsError> {
     let tx = db.begin().await?;
     let wp:Option<LegacyRequestId>=fetch_one(&tx,"SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('planned','in_progress','suspended') FOR UPDATE",vec![context.tenant_id.into(),work_plan_id.into()]).await?;
-    if !wp.is_some_and(|row| row.id == work_plan_id) {
+    if wp.is_none_or(|row| row.id != work_plan_id) {
         return Err(OperationsError::Conflict(
             "WorkPlan must be Planned, In Progress, or Suspended to activate Protection",
         ));
@@ -754,7 +754,7 @@ pub async fn release_work_plan_request(
         vec![context.tenant_id.into(), work_plan_id.into()],
     )
     .await?;
-    if !wp.is_some_and(|row| row.id == work_plan_id) {
+    if wp.is_none_or(|row| row.id != work_plan_id) {
         return Err(OperationsError::NotFound);
     }
     let resource:Option<ResourceRow>=fetch_one(&tx,"SELECT resource_id AS id FROM protection_request_owners WHERE tenant_id=$1 AND protection_request_id=$2 AND owner_kind='work_plan' AND work_plan_id=$3",vec![context.tenant_id.into(),request_id.into(),work_plan_id.into()]).await?;
@@ -832,7 +832,7 @@ pub async fn close_out_work_plan_requests(
         vec![context.tenant_id.into(), work_plan_id.into()],
     )
     .await?;
-    if !wp.is_some_and(|row| row.id == work_plan_id) {
+    if wp.is_none_or(|row| row.id != work_plan_id) {
         return Err(OperationsError::NotFound);
     }
     #[derive(FromQueryResult)]
@@ -1086,6 +1086,10 @@ pub async fn list_work_plan_protection_resource_ids(
         "SELECT DISTINCT r.resource_id FROM protection_requests r \
          JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id \
          WHERE r.tenant_id=$1 AND o.owner_kind='work_plan' AND o.work_plan_id=$2 \
+           AND r.status IN ('pending_activation','active','expired') \
+           AND NOT EXISTS (SELECT 1 FROM protection_request_close_outs c \
+                           WHERE c.tenant_id=r.tenant_id AND c.protection_request_id=r.id \
+                             AND c.decision='release') \
          ORDER BY r.resource_id",
         vec![tenant_id.into(), work_plan_id.into()],
     ).await?;

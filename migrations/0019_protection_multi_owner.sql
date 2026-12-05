@@ -53,8 +53,7 @@ CREATE TABLE manual_protection_sources (
         OR (closed_at IS NOT NULL AND close_reason IS NOT NULL
             AND length(trim(close_reason)) BETWEEN 1 AND 2000)
     ),
-    CONSTRAINT manual_protection_sources_tenant_id_id_unique UNIQUE (tenant_id, id),
-    CONSTRAINT manual_protection_sources_tenant_legacy_id_unique UNIQUE (tenant_id, legacy_protection_id)
+    CONSTRAINT manual_protection_sources_tenant_id_id_unique UNIQUE (tenant_id, id)
 );
 
 CREATE TABLE protection_requests (
@@ -200,10 +199,7 @@ CREATE TABLE legacy_protection_request_mappings (
     CONSTRAINT legacy_protection_request_mappings_request_unique UNIQUE (tenant_id, protection_request_id),
     CONSTRAINT legacy_protection_request_mappings_request_fk
         FOREIGN KEY (tenant_id, protection_request_id)
-        REFERENCES protection_requests (tenant_id, id) ON DELETE RESTRICT,
-    CONSTRAINT legacy_protection_request_mappings_manual_source_fk
-        FOREIGN KEY (tenant_id, legacy_protection_id)
-        REFERENCES manual_protection_sources (tenant_id, legacy_protection_id) ON DELETE RESTRICT
+        REFERENCES protection_requests (tenant_id, id) ON DELETE RESTRICT
 );
 
 CREATE TABLE protection_request_close_outs (
