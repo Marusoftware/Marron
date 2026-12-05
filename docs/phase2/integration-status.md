@@ -1,9 +1,9 @@
 # Phase 2 Integration Status
 
-**Reviewed:** 2026-12-03
-**Branch:** `codex/phase2-integration`
+**Reviewed:** 2026-12-04
+**Implementation baseline:** `main` at the Phase 2 merge commit `a1a62e4976e43a61443d49176ae58d8253744c45` (PR #2, merged 2026-12-03).
 
-This document records the integrated implementation and the verification completed on this branch. It is not a claim that every capability in the broader Phase 2 design is production-ready.
+This document records the Phase 2 implementation integrated into `main` and the verification actually completed for that implementation. It is a Phase 2 delivery record, not a claim that every capability in the broader architecture is production-ready or that every listed verification was run against a production deployment.
 
 ## Related future design: WorkPlan / Maintenance
 
@@ -11,7 +11,7 @@ This document records the integrated implementation and the verification complet
 
 ## Related future design: IPAM Provider / external synchronization
 
-[The internal IPAM Provider and External Synchronization Design](../design/ipam-provider.md) records the accepted Tenant-level Provider selection, bidirectional synchronization, safe automatic external-change handling, assisted Interface matching, Provider-outage read-only behavior, and cross-Tenant address-space isolation. Provider abstraction, external integrations, synchronization workers, caches, and conflict handling are **not implemented** by this Phase 2 branch.
+[The internal IPAM Provider and External Synchronization Design](../design/ipam-provider.md) records the accepted Tenant-level Provider selection, bidirectional synchronization, safe automatic external-change handling, assisted Interface matching, Provider-outage read-only behavior, and cross-Tenant address-space isolation. Provider abstraction, external integrations, synchronization workers, caches, and conflict handling are **not implemented** in the Phase 2 merge baseline.
 
 
 ## Merged workstreams
@@ -23,7 +23,7 @@ This document records the integrated implementation and the verification complet
 | `codex/phase2-adapters-discovery` | Device Adapter registry, Linux Native and Ansible Runner, encrypted Credential Vault, authorized Discovery, Observation / Snapshot / Desired State / Drift / Backup |
 | `codex/phase2-operations-map` | Plan / Preview / Approval / Apply / Verify / Rollback, Resource Protections, map groups, integrated Svelte map and Operations UI |
 
-The integrated code is proposed for review in [Marron PR #2](https://github.com/Marusoftware/Marron/pull/2). This PR is not a release approval; it must not be merged without the maintainer's final review.
+The integrated code was reviewed and merged into `main` by [Marron PR #2](https://github.com/Marusoftware/Marron/pull/2) on 2026-12-03. The merge establishes the Phase 2 source baseline; it does not expand the test evidence below or imply production/live-device validation.
 
 ## Migration order
 
@@ -104,7 +104,7 @@ The following descriptions supersede earlier integration notes wherever they dif
 | Network / IPAM model hardening | Migration 0012 contains VRF Domain conversion, nullable patch behavior and special IPAM scope checks. Migration 0013 adds the source Interface trigger and UUID lease-owner schema. |
 | Frontend component choice | No component library is adopted. Flowbite Svelte remains removed; the existing Svelte and Tailwind stack with project-owned components is intentional. |
 
-### Latest verification — 2026-12-03
+### Phase 2 verification — 2026-12-03
 
 | Command / test | Result |
 | --- | --- |
@@ -126,8 +126,35 @@ The PostgreSQL tests used only a disposable local PostgreSQL 18 container. Adapt
 
 The accepted architectural direction and unresolved design questions for Core HA, PostgreSQL placement/replication, DB-backed coordination, and mixed Host/Dedicated Jam P2P are recorded in [Core High Availability, Database Coordination, and Marron Jam P2P](../design/core-ha-and-jam-p2p.md).
 
-This is future architecture, not a Phase 2 implementation claim. The current branch has Discovery Authorization lease-owner fencing and Operations Resource execution locks, but not a shared generation/fencing service or a sustained multi-Core runtime. Jam remains optional and observer-only; Jam P2P, relay, local offline journal, and Limited Autonomous operations are not implemented.
+This is future architecture, not a Phase 2 implementation claim. The Phase 2 merge baseline has Discovery Authorization lease-owner fencing and Operations Resource execution locks, but not a shared generation/fencing service or a sustained multi-Core runtime. Jam remains optional and observer-only; Jam P2P, relay, local offline journal, and Limited Autonomous operations are not implemented.
 
 ## Plugin System status
 
-The general Plugin System is **not implemented** on this branch. The process-local Device `AdapterRegistry` and `DeviceAdapter` trait are implemented and can inform a future Discovery Adapter Extension Point, but they do not provide Plugin installation, lifecycle, OCI execution, Tenant activation, or Plugin-specific Permission isolation. Built-in IPAM is implemented; a replaceable IPAM Provider interface and external bidirectional synchronization are not. See [Plugin System Design](../plugin-system.md) and [IPAM Provider Design](../design/ipam-provider.md) for accepted decisions, implementation status, proposals, and open questions.
+The general Plugin System is **not implemented** in the Phase 2 merge baseline. The process-local Device `AdapterRegistry` and `DeviceAdapter` trait are implemented and can inform a future Discovery Adapter Extension Point, but they do not provide Plugin installation, lifecycle, OCI execution, Tenant activation, or Plugin-specific Permission isolation. Built-in IPAM is implemented; a replaceable IPAM Provider interface and external bidirectional synchronization are not. See [Plugin System Design](../plugin-system.md) and [IPAM Provider Design](../design/ipam-provider.md) for accepted decisions, implementation status, proposals, and open questions.
+
+## Phase 3.1 Job / Worker / Event Foundation
+
+**Branch:** `codex/phase3-job-worker-foundation` (follow-on Phase 3.1 work; Draft PR #6)
+
+**Status:** Phase 3.1 execution foundation plus retry-safety / Indeterminate hardening is under review in Draft PR #6. This follow-on work does not change the Phase 2 completion claim above.
+
+The follow-on Phase 3.1 branch adds PostgreSQL-backed tenant-scoped `jobs`, `job_attempts`, and `event_outbox` (migration 0016), then migration 0017 adds explicit per-kind retry safety (`idempotent`, `reconcilable`, `non_replayable`), the durable external-operation start marker, `retry_waiting` / `indeterminate`, immutable resolution history, and consumer receipts. Workers use `SKIP LOCKED`, owner UUID + monotonic Generation fencing, capped backoff, cooperative cancellation, and fenced outbox acknowledgement/retry. Job state changes and their lifecycle events are appended to the outbox in the same transaction.
+
+The existing Phase 2 Discovery Authorization lease remains deliberately unchanged: its UUID owner check and transaction boundary covering Observation / Snapshot / Drift / scheduler writes are preserved. Operations Resource locks and target pinning also remain unchanged. The common cross-subsystem lease migration is a later step and must retain the current stale-owner race guarantees.
+
+This is an execution substrate, not a public Job API or general automation support. Production domain handlers are not yet registered at Core startup. WorkPlan / Task / Maintenance / Protection, automated Reconciliation Engine, IPAM Provider, general Plugin Runtime, Core HA, Jam P2P, and external broker integration are not implemented in the Phase 2 merge baseline. An uncertain external result enters `indeterminate` and is not ordinarily claimable; the current resolution helper is an internal primitive, not a public/operator UI workflow. Database fencing cannot cancel an external operation already accepted by a device, and external side effects are not exactly-once.
+
+See [Phase 3.1 Job / Worker / Event Foundation](../design/phase3-execution-foundation.md) for Accepted / Proposed / Open decisions, per-kind replay safety, the external-effect boundary, Indeterminate resolution, and future handler contracts. The Phase 3.1 verification results are recorded below; earlier Phase 2 results above are not evidence for Phase 3.1.
+
+### Phase 3.1 verification — 2026-12-04
+
+| Command / test | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed. |
+| `cargo check --all-targets --locked` | Passed. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed with no warnings. |
+| `cargo test --locked` | 58 passed, 0 failed, 11 ignored (PostgreSQL integration tests and the privileged Linux network-namespace test are ignored by default). |
+| `bash -n scripts/test-integration.sh` | Passed. |
+| `bash scripts/test-integration.sh` | All 10 PostgreSQL 18 integration suites passed against a fresh disposable PostgreSQL 18 container. Coverage includes Phase 1 / Phase 2 API regressions, Discovery lease-owner fencing, migrations 0016 / 0017 Up / Down / re-Up plus legacy uncertain-retry quarantine, Phase 2 migration rollbacks, Job retry-safety / Indeterminate / resolution / idempotency / fencing / cancellation / Outbox deduplication. |
+
+The PostgreSQL integration script used only its disposable local PostgreSQL 18 container and did not use the project's Compose volume or an existing Marron database. These tests validate database-level Job lease takeover and stale completion rejection; they do not constitute a sustained multi-Core deployment test or a live-device execution test. No production domain Job handlers or public Job HTTP routes are enabled by this foundation.
