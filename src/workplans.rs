@@ -2001,6 +2001,48 @@ pub async fn grant_completion_exceptions(
     get_work_plan_record(db, context.tenant_id, work_plan_id).await
 }
 
+/// Phase 3.2-A can execute only Pending Manual Tasks whose dependencies are
+/// satisfied. Automated Tasks remain gated on the Job adapter, and Verification
+/// Tasks become runnable only after the WorkPlan enters Verification. Keep this
+/// decision centralized so a future executor can extend it deliberately.
+async fn has_executable_work_plan_task(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+) -> Result<bool, DbErr> {
+    let runnable: Option<Exists> = fetch_one(
+        db,
+        r#"SELECT EXISTS (
+            SELECT 1
+            FROM work_plan_tasks AS wp_task
+            WHERE wp_task.tenant_id = $1
+              AND wp_task.work_plan_id = $2
+              AND wp_task.task_type = 'manual'
+              AND wp_task.status = 'pending'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM work_plan_task_dependencies AS edge
+                  JOIN work_plan_tasks AS predecessor
+                    ON predecessor.tenant_id = edge.tenant_id
+                   AND predecessor.work_plan_id = edge.work_plan_id
+                   AND predecessor.id = edge.predecessor_task_id
+                  WHERE edge.tenant_id = wp_task.tenant_id
+                    AND edge.work_plan_id = wp_task.work_plan_id
+                    AND edge.successor_task_id = wp_task.id
+                    AND NOT (
+                        predecessor.status = 'succeeded'
+                        OR (predecessor.status = 'skipped'
+                            AND NOT predecessor.required
+                            AND edge.allow_skipped_predecessor)
+                    )
+              )
+        ) AS exists"#,
+        vec![tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    Ok(runnable.is_some_and(|row| row.exists))
+}
+
 pub async fn transition_work_plan(
     db: &DatabaseConnection,
     context: &AuthContext,
@@ -2028,7 +2070,21 @@ pub async fn transition_work_plan(
             }
             ("planned", false)
         }
-        ("start", "planned") => ("in_progress", true),
+        ("start", "planned") => {
+            let has_runnable_manual_task =
+                has_executable_work_plan_task(&tx, context.tenant_id, work_plan_id).await?;
+            if !has_runnable_manual_task && reason.is_none() {
+                return Err(WorkPlanError::Conflict(
+                    "starting a WorkPlan without an executable Task requires a work-start reason",
+                ));
+            }
+            if wp.actual_started_at.is_some() {
+                return Err(WorkPlanError::Conflict(
+                    "WorkPlan actual_started_at has already been recorded",
+                ));
+            }
+            ("in_progress", true)
+        }
         ("suspend", "in_progress" | "verification") => ("suspended", false),
         ("resume", "suspended") => ("in_progress", false),
         ("fail", "in_progress" | "verification" | "suspended") => {
@@ -2056,7 +2112,17 @@ pub async fn transition_work_plan(
         }
     };
     if start_now {
-        execute(&tx,"UPDATE work_plans SET status=$3,actual_started_at=clock_timestamp(),version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),work_plan_id.into(),next.into()]).await?;
+        let updated = execute(
+            &tx,
+            "UPDATE work_plans SET status=$3,actual_started_at=clock_timestamp(),version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND actual_started_at IS NULL",
+            vec![context.tenant_id.into(), work_plan_id.into(), next.into()],
+        )
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(WorkPlanError::Conflict(
+                "WorkPlan actual_started_at has already been recorded",
+            ));
+        }
     } else {
         execute(&tx,"UPDATE work_plans SET status=$3,result_summary=CASE WHEN $3='failed' THEN $4 ELSE result_summary END,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),work_plan_id.into(),next.into(),reason.clone().into()]).await?;
     }

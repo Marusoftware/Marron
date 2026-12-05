@@ -165,6 +165,377 @@ async fn create_task(
     json_body(response).await
 }
 
+async fn create_targeted_work_plan(
+    app: &Router,
+    owner: &Identity,
+    resource_id: Uuid,
+    title: &str,
+) -> (Uuid, i64) {
+    let created = request(
+        app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":title})),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = json_body(created).await;
+    let work_plan_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+
+    let assignment = request(
+        app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":1,
+            "principal_id":owner.principal_id,
+            "assignment_kind":"responsible"
+        })),
+    )
+    .await;
+    assert_eq!(assignment.status(), StatusCode::CREATED);
+    let target = request(
+        app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(target.status(), StatusCode::CREATED);
+    (work_plan_id, 3)
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to the disposable integration PostgreSQL database"]
+async fn phase3_workplan_start_and_attempt_guards_integration() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect WorkPlan guard integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all migrations including WorkPlan Attempt guards");
+
+    let owner = create_identity(&db, None, "start-attempt-guards").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:suspend",
+            "workplans:resume",
+            "workplans:task_start",
+        ],
+    )
+    .await;
+    let app = workplans_httpapi::router(db.clone());
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','workplan-start-attempt-guard')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create WorkPlan guard test Resource");
+
+    // No executable Task: no reason and whitespace-only reason both fail. A
+    // meaningful reason starts the plan and is present in both history stores.
+    let (reason_plan_id, reason_plan_version) =
+        create_targeted_work_plan(&app, &owner, resource_id, "start reason required").await;
+    let planned = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{reason_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":reason_plan_version})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let no_reason = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{reason_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned["version"]})),
+    )
+    .await;
+    assert_eq!(no_reason.status(), StatusCode::CONFLICT);
+    let blank_reason = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{reason_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned["version"],"reason":"  \t\n "})),
+    )
+    .await;
+    assert_eq!(blank_reason.status(), StatusCode::CONFLICT);
+    let work_start_reason = "field work coordinated outside the Task list";
+    let started = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{reason_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned["version"],"reason":work_start_reason})),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let started = json_body(started).await;
+    assert_eq!(started["status"], "in_progress");
+    assert!(started["actual_started_at"].as_str().is_some());
+
+    let details = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{reason_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(details.status(), StatusCode::OK);
+    let details = json_body(details).await;
+    let start_event = details["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event_type"] == "start")
+        .expect("start reason exists in WorkPlan event history");
+    assert_eq!(start_event["metadata"]["reason"], work_start_reason);
+    let audit_count = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type='workplans.start' AND metadata #>> '{details,reason}'=$2",
+            vec![owner.tenant_id.into(), work_start_reason.into()],
+        ))
+        .await.unwrap().unwrap()
+        .try_get_by::<i64, _>("count").expect("read start reason Audit count");
+    assert_eq!(
+        audit_count, 1,
+        "start reason must be copied into Audit metadata"
+    );
+
+    // A runnable Pending Manual Task allows start without a reason. Suspending
+    // and resuming must preserve the original actual_started_at timestamp.
+    let (manual_plan_id, manual_plan_version) =
+        create_targeted_work_plan(&app, &owner, resource_id, "manual task start").await;
+    let manual_task = create_task(
+        &app,
+        &owner.token,
+        manual_plan_id,
+        manual_plan_version,
+        "manual work",
+        "manual",
+    )
+    .await;
+    let manual_plan_version = manual_plan_version + 1;
+    let planned_manual = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{manual_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":manual_plan_version})),
+    )
+    .await;
+    assert_eq!(planned_manual.status(), StatusCode::OK);
+    let planned_manual = json_body(planned_manual).await;
+    let started_manual = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{manual_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned_manual["version"]})),
+    )
+    .await;
+    assert_eq!(started_manual.status(), StatusCode::OK);
+    let started_manual = json_body(started_manual).await;
+    let original_started_at = started_manual["actual_started_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let suspended = request(
+        &app, Method::POST, &format!("/api/v1/work-plans/{manual_plan_id}/suspend"),
+        Some(&owner.token), Some(json!({"expected_version":started_manual["version"],"reason":"pause before field work"})),
+    )
+    .await;
+    assert_eq!(suspended.status(), StatusCode::OK);
+    let suspended = json_body(suspended).await;
+    let resumed = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{manual_plan_id}/resume"),
+        Some(&owner.token),
+        Some(json!({"expected_version":suspended["version"]})),
+    )
+    .await;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let resumed = json_body(resumed).await;
+    assert_eq!(resumed["actual_started_at"], original_started_at);
+    assert_eq!(manual_task["task_type"], "manual");
+
+    // An Automated-only plan does not count that Task as executable. A reason
+    // can still start the WorkPlan for explicitly coordinated manual activity,
+    // but the Automated Task execution API remains disabled.
+    let (automated_plan_id, automated_plan_version) =
+        create_targeted_work_plan(&app, &owner, resource_id, "automated task unavailable").await;
+    let automated_task = create_task(
+        &app,
+        &owner.token,
+        automated_plan_id,
+        automated_plan_version,
+        "automated operation",
+        "automated",
+    )
+    .await;
+    let planned_automated = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{automated_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":automated_plan_version + 1})),
+    )
+    .await;
+    assert_eq!(planned_automated.status(), StatusCode::OK);
+    let planned_automated = json_body(planned_automated).await;
+    let automated_without_reason = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{automated_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned_automated["version"]})),
+    )
+    .await;
+    assert_eq!(automated_without_reason.status(), StatusCode::CONFLICT);
+    let started_automated = request(
+        &app, Method::POST, &format!("/api/v1/work-plans/{automated_plan_id}/start"),
+        Some(&owner.token), Some(json!({"expected_version":planned_automated["version"],"reason":"operator is coordinating this manually"})),
+    )
+    .await;
+    assert_eq!(started_automated.status(), StatusCode::OK);
+    let automated_task_id = automated_task["id"].as_str().unwrap();
+    let automated_api_attempt = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{automated_task_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1})),
+    )
+    .await;
+    assert_eq!(automated_api_attempt.status(), StatusCode::CONFLICT);
+
+    // A Manual Attempt can be inserted at the database boundary. An Automated
+    // Attempt is rejected there even when bypassing the HTTP API. Existing
+    // running-to-terminal and append-only UPDATE / DELETE constraints remain.
+    let (attempt_plan_id, attempt_plan_version) =
+        create_targeted_work_plan(&app, &owner, resource_id, "attempt insert guard").await;
+    let attempt_manual_task = create_task(
+        &app,
+        &owner.token,
+        attempt_plan_id,
+        attempt_plan_version,
+        "manual attempt",
+        "manual",
+    )
+    .await;
+    let attempt_automated_task = create_task(
+        &app,
+        &owner.token,
+        attempt_plan_id,
+        attempt_plan_version + 1,
+        "automated attempt",
+        "automated",
+    )
+    .await;
+    let planned_attempts = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{attempt_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":attempt_plan_version + 2})),
+    )
+    .await;
+    assert_eq!(planned_attempts.status(), StatusCode::OK);
+    let planned_attempts = json_body(planned_attempts).await;
+    let started_attempts = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{attempt_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned_attempts["version"]})),
+    )
+    .await;
+    assert_eq!(started_attempts.status(), StatusCode::OK);
+
+    let manual_task_id = Uuid::parse_str(attempt_manual_task["id"].as_str().unwrap()).unwrap();
+    let manual_attempt_id = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO work_plan_task_attempts (tenant_id,work_plan_id,task_id,attempt_number,started_by_principal_id) VALUES ($1,$2,$3,1,$4) RETURNING id",
+            vec![owner.tenant_id.into(), attempt_plan_id.into(), manual_task_id.into(), owner.principal_id.into()],
+        ))
+        .await.unwrap().expect("Manual Task Attempt INSERT must succeed")
+        .try_get_by::<Uuid, _>("id").expect("read Manual Attempt ID");
+
+    let automated_task_id =
+        Uuid::parse_str(attempt_automated_task["id"].as_str().unwrap()).unwrap();
+    let automated_insert = db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO work_plan_task_attempts (tenant_id,work_plan_id,task_id,attempt_number,started_by_principal_id) VALUES ($1,$2,$3,1,$4)",
+        vec![owner.tenant_id.into(), attempt_plan_id.into(), automated_task_id.into(), owner.principal_id.into()],
+    )).await;
+    assert!(
+        automated_insert.is_err(),
+        "Automated Task Attempt INSERT must fail in PostgreSQL"
+    );
+
+    let closed_attempt = db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE work_plan_task_attempts SET status='succeeded',finished_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![owner.tenant_id.into(), manual_attempt_id.into()],
+    )).await;
+    assert!(
+        closed_attempt.is_ok(),
+        "running Manual Attempt must transition to a terminal state"
+    );
+    let terminal_update = db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE work_plan_task_attempts SET result_summary='tampered after completion' WHERE tenant_id=$1 AND id=$2",
+        vec![owner.tenant_id.into(), manual_attempt_id.into()],
+    )).await;
+    assert!(
+        terminal_update.is_err(),
+        "terminal Attempt must reject further UPDATE"
+    );
+    let terminal_delete = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM work_plan_task_attempts WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), manual_attempt_id.into()],
+        ))
+        .await;
+    assert!(
+        terminal_delete.is_err(),
+        "Attempt DELETE must remain forbidden"
+    );
+
+    db.close()
+        .await
+        .expect("close WorkPlan guard integration database");
+}
+
 #[tokio::test]
 #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to the disposable integration PostgreSQL database"]
 async fn phase3_workplan_http_api_integration() {

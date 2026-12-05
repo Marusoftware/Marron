@@ -51,6 +51,7 @@ for test_name in \
   phase2_p1_migration_up_down_is_reversible \
   physical_port_faces_migration_up_down_is_reversible \
   phase3_workplan_migration_up_down_up_is_safe \
-  phase3_workplan_http_api_integration; do
+  phase3_workplan_http_api_integration \
+  phase3_workplan_start_and_attempt_guards_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done

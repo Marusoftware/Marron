@@ -283,6 +283,8 @@ WorkPlan status is never used as a proxy for Maintenance status or Effective Pro
 | cancelled | — | Terminal. Create a new WorkPlan if the work is needed again; do not rewrite cancellation history. |
 | completed | — | Terminal. Corrections are new audited events or a linked follow-up WorkPlan. |
 
+For Phase 3.2-A, an **executable Task** for the Planned-to-In Progress guard means a Pending Manual Task whose dependency edges are all satisfied. A Pending Task blocked by an unfinished dependency does not qualify. Automated Tasks may be recorded, but they are not executable until the Job adapter and its Protection boundary are implemented. Verification Tasks are executable only after the WorkPlan has entered the Verification state. If no executable Task exists, the start command requires a non-empty work-start reason. The reason is stored in the `start` WorkPlan event metadata and the corresponding Audit Event.
+
 A known Task failure does not automatically make the entire WorkPlan Failed; the WorkPlan owner may retry, reassign, suspend, or explicitly close out. An Indeterminate external effect is different: affected automated Task becomes Indeterminate and the WorkPlan is suspended until the effect is resolved or an authorized close-out exception is recorded.
 
 ### 4.3 Start checks

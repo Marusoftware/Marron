@@ -439,6 +439,9 @@ BEGIN
     IF v_task_type IS NULL OR v_task_type = 'automated' THEN
         RAISE EXCEPTION 'Automated Tasks cannot create Attempts before Job integration' USING ERRCODE = '23514';
     END IF;
+    IF TG_OP = 'INSERT' AND (NEW.status <> 'running' OR NEW.finished_at IS NOT NULL) THEN
+        RAISE EXCEPTION 'New Task Attempts must begin in running state' USING ERRCODE = '23514';
+    END IF;
     IF TG_OP = 'UPDATE' THEN
         IF OLD.status <> 'running'
            OR NEW.id <> OLD.id OR NEW.tenant_id <> OLD.tenant_id
@@ -455,7 +458,7 @@ BEGIN
 END;
 $$;
 CREATE TRIGGER work_plan_task_attempts_immutable
-BEFORE UPDATE OR DELETE ON work_plan_task_attempts
+BEFORE INSERT OR UPDATE OR DELETE ON work_plan_task_attempts
 FOR EACH ROW EXECUTE FUNCTION workplans_guard_task_attempt();
 
 CREATE TABLE work_plan_task_resolutions (
