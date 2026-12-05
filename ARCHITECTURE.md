@@ -123,6 +123,26 @@ The local `Marron-docs` checkout's `docs/marron-architecture-2026-11` branch def
 
 The implementation repository's previous README described Marron as an IDE with OAuth/build/publishing features, which conflicted with the current architecture. It has been replaced with the infrastructure-management description. The docs branch has English `policy.md` and `contribution.md` pages without Japanese counterparts; these are community/policy pages rather than architecture decisions.
 
+## ADR 0005: Phase 3.1 durable Jobs, Worker fencing, and event outbox
+
+- Status: Implemented as an initial foundation on `codex/phase3-job-worker-foundation`
+- Date: 2026-12-04
+
+### Decision
+
+- Add PostgreSQL-backed tenant-scoped `jobs`, `job_attempts`, and `event_outbox` tables. Job kinds are handled by explicitly registered in-process handlers; payloads do not encode arbitrary executable instructions.
+- Claim Jobs with PostgreSQL row locking / `SKIP LOCKED`. PostgreSQL time is authoritative. Each claim receives an opaque owner UUID and a monotonically increasing per-Job generation; owner, generation, and unexpired lease must match for heartbeat and completion writes.
+- Keep each claim as an Attempt history record. Lease takeover closes the prior attempt as `lease_lost`; terminal Job and completed Attempt states cannot be reopened.
+- Support idempotent tenant-scoped enqueue, bounded retry attempts, capped exponential backoff, and cooperative cancellation. Running cancellation is a signal, not a guarantee that an external side effect can be undone.
+- Persist outbox envelopes transactionally with their domain change. Outbox event keys and immutable payloads are tenant-scoped; dispatch leases are owner/generation fenced. Delivery is at-least-once, so consumers must deduplicate.
+- Keep Discovery Authorization's existing UUID `lease_owner` checks and transaction that writes Observation / Snapshot / Drift / scheduler state unchanged in this milestone. Keep Operations Resource locks and target pinning unchanged as well.
+
+### Consequences and boundaries
+
+Migration 0016 and the `src/jobs.rs` module establish reusable database and Worker primitives, not a completed distributed execution platform. The current foundation does not register production domain handlers at startup, expose a public Job API, implement a common lease service across Discovery / Operations, or validate sustained multi-Core behavior. Stale database completions are fenced, but a database token cannot cancel a command already accepted by an external device; uncertain external effects require verification and must not be blindly retried.
+
+WorkPlan / Task / Maintenance / Protection, Reconciliation, IPAM Provider, Plugin Runtime, Core HA, Jam P2P, and an external broker remain outside this ADR's implementation scope. Accepted policies and proposed follow-up work are detailed in [the Phase 3.1 execution foundation design](docs/design/phase3-execution-foundation.md).
+
 ## Luna second opinion
 
 Luna supported a typed shared Resource identity with dedicated detail tables, typed Relations, built-in IPAM, optional Jam, Compose, and keeping discovery separate from management. Additional useful cautions were to capture provenance for discovered values, explicitly model cable endpoints, recheck Plan preconditions at execution, and distinguish desired, observed, and applied state. These are design inputs, not claims that those features exist in this milestone. Rust was selected after the initial Go foundation based on the user's preference.
