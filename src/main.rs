@@ -29,6 +29,10 @@ mod relations;
 mod resources;
 mod serde_helpers;
 pub mod vault;
+mod workplans;
+mod workplans_httpapi;
+#[cfg(test)]
+mod workplans_integration_tests;
 
 use std::{net::SocketAddr, time::Duration};
 

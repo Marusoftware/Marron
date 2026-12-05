@@ -283,6 +283,8 @@ WorkPlan status is never used as a proxy for Maintenance status or Effective Pro
 | cancelled | — | Terminal. Create a new WorkPlan if the work is needed again; do not rewrite cancellation history. |
 | completed | — | Terminal. Corrections are new audited events or a linked follow-up WorkPlan. |
 
+For Phase 3.2-A, an **executable Task** for the Planned-to-In Progress guard means a Pending Manual Task whose dependency edges are all satisfied. A Pending Task blocked by an unfinished dependency does not qualify. Automated Tasks may be recorded, but they are not executable until the Job adapter and its Protection boundary are implemented. Verification Tasks are executable only after the WorkPlan has entered the Verification state. If no executable Task exists, the start command requires a non-empty work-start reason. The reason is stored in the `start` WorkPlan event metadata and the corresponding Audit Event.
+
 A known Task failure does not automatically make the entire WorkPlan Failed; the WorkPlan owner may retry, reassign, suspend, or explicitly close out. An Indeterminate external effect is different: affected automated Task becomes Indeterminate and the WorkPlan is suspended until the effect is resolved or an authorized close-out exception is recorded.
 
 ### 4.3 Start checks
@@ -844,6 +846,8 @@ For Phase 3.2-A, the implemented action set is limited to `workplans:read`, `wor
 
 These are Proposed action identifiers, not fixed roles. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
 
+**Phase 3.2-A multi-Resource authorization contract:** a WorkPlan action on a WorkPlan with Resource targets is evaluated against every target Resource. Every target must authorize the action; a missing Allow on any target is default-deny. Tenant-wide Allows apply to each target, but a Deny scoped to any one target (or a Tenant-wide Deny) denies the whole operation and cannot be overridden by another Allow. A WorkPlan with no Resource targets is evaluated at Tenant scope. Adding a target checks the requested action against all existing targets and the new Resource before the target is persisted. Collection operations such as `GET /api/v1/work-plans`, which have no single WorkPlan / Resource context and may disclose multiple plans, require the Tenant-scoped action. Individual WorkPlan operations and Task / Attempt / Evidence routes resolve their parent WorkPlan and evaluate against all of its Resource targets.
+
 ### 10.2 Target and Tenant checks
 
 - Resolve each target by a same-Tenant query and composite FK.
@@ -868,7 +872,7 @@ Audit metadata should contain stable object IDs, action, old/new state, reason, 
 
 ## 11. API outline
 
-The paths below are a Proposed outline. Exact response envelopes, pagination, and OpenAPI schemas are finalized during implementation.
+The paths below mix the implemented Phase 3.2-A API and Proposed later routes. Phase 3.2-A list endpoints use `limit` (default `100`, maximum `500`) and `offset` (default `0`). WorkPlan, Task, Attempt, and Evidence collection responses return `{items, limit, offset}`. `GET /api/v1/work-plans/{id}` also paginates its embedded `tasks` array and returns the applied values in `task_page`; other WorkPlan detail fields remain independent of that Task page.
 
 | Method and path | Purpose |
 |---|---|

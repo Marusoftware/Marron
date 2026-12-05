@@ -15,6 +15,7 @@ pub mod m20261203_000014_phase2_p1;
 pub mod m20261203_000015_physical_port_faces;
 pub mod m20261204_000016_jobs_worker_outbox;
 pub mod m20261204_000017_jobs_retry_safety_indeterminate;
+pub mod m20261204_000018_phase3_workplans;
 
 use sea_orm_migration::prelude::*;
 
@@ -41,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261203_000015_physical_port_faces::Migration),
             Box::new(m20261204_000016_jobs_worker_outbox::Migration),
             Box::new(m20261204_000017_jobs_retry_safety_indeterminate::Migration),
+            Box::new(m20261204_000018_phase3_workplans::Migration),
         ]
     }
 }

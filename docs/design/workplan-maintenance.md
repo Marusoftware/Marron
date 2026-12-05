@@ -101,7 +101,7 @@ For Phase 3.2-A, Task-derived progress counts only succeeded Required Tasks usin
 Proposed states: `draft`, `planned`, `in_progress`, `verification`, `completed`, `failed`, `suspended`, and `cancelled`.
 
 - Draft becomes Planned after validating required metadata, at least one Resource target, a responsible assignee, Task references, and an acyclic dependency graph.
-- Planned becomes In Progress only through an explicit authorized start command. Record actual start once and show current conflict warnings.
+- Planned becomes In Progress only through an explicit authorized start command. In Phase 3.2-A, only Pending Manual Tasks with satisfied dependencies are executable; Automated Tasks await the Job adapter and Verification Tasks wait for the Verification state. Require and record a non-empty work-start reason when no executable Task exists. Record actual start once and show current conflict warnings.
 - Verification is used only when required Verification Tasks exist.
 - Completion requires required Tasks and verification to finish, Maintenance to be ended/cancelled, no linked Job to remain running/retry-waiting/indeterminate, and a result to be recorded.
 - Exceptions for incomplete required Tasks need an explicit reason, Audit record, and the appropriate existing Policy authorization.
@@ -215,7 +215,7 @@ The Phase 3.2-A technical contract is described in Sections 4–5 and the detail
 
 ### C. May be decided during implementation or deferred to a future extension
 
-- API envelope, pagination, field names, OpenAPI details, and unresolved-Protection search presentation.
+- Exact OpenAPI schemas and unresolved-Protection search presentation. Phase 3.2-A pagination is implemented with `limit` (default 100, maximum 500) and `offset` (default 0) for WorkPlan, Task, Attempt, and Evidence lists; WorkPlan detail returns paginated embedded Tasks with `task_page` metadata.
 - UI labels / grouping / filters and conflict-warning display.
 - Outbox envelope and notification provider details, warning retention, and acknowledgement expiry.
 - Timeline storage choice between dedicated WorkPlan events and an Audit-backed projection, provided immutable business history is preserved.
