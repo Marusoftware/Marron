@@ -699,7 +699,7 @@ pub async fn create_maintenance(
         json!({"maintenance_id":maintenance_id,"work_plan_id":work_plan_id,"resource_id":input.resource_id,"status":"scheduled"}),
     ).await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -889,7 +889,6 @@ pub async fn confirm_start(
     require_policy(&tx, context, "operations:protect", current.resource_id).await?;
     lock_resource(&tx, context.tenant_id, current.resource_id).await?;
     ensure_no_operation_lock(&tx, context.tenant_id, current.resource_id).await?;
-    refresh_work_plan_conflicts_in(&tx, context.tenant_id, current.work_plan_id).await?;
     let request_id = activate_maintenance_request(&tx, context, maintenance_id).await?;
     let updated = execute(
         &tx,
@@ -914,7 +913,7 @@ pub async fn confirm_start(
     .await?;
     append_outbox(&tx,context.tenant_id,maintenance_id,format!("maintenance:{maintenance_id}:started:v{}",expected_version+1),"maintenance.started",json!({"maintenance_id":maintenance_id,"work_plan_id":current.work_plan_id,"resource_id":current.resource_id,"request_id":request_id,"emergency":false})).await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -958,7 +957,6 @@ pub async fn start_immediately(
     require_policy(&tx, context, "operations:protect", current.resource_id).await?;
     lock_resource(&tx, context.tenant_id, current.resource_id).await?;
     ensure_no_operation_lock(&tx, context.tenant_id, current.resource_id).await?;
-    refresh_work_plan_conflicts_in(&tx, context.tenant_id, current.work_plan_id).await?;
     let request_id = activate_maintenance_request(&tx, context, maintenance_id).await?;
     let updated = execute(
         &tx,
@@ -983,7 +981,7 @@ pub async fn start_immediately(
     .await?;
     append_outbox(&tx,context.tenant_id,maintenance_id,format!("maintenance:{maintenance_id}:started:v{}",input.expected_version+1),"maintenance.started",json!({"maintenance_id":maintenance_id,"work_plan_id":current.work_plan_id,"resource_id":current.resource_id,"request_id":request_id,"emergency":true})).await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1047,7 +1045,7 @@ pub async fn confirm_end(
     .await?;
     append_outbox(&tx,context.tenant_id,maintenance_id,format!("maintenance:{maintenance_id}:completed:v{}",input.expected_version+1),"maintenance.completed",json!({"maintenance_id":maintenance_id,"work_plan_id":current.work_plan_id,"resource_id":current.resource_id,"request_id":released_request})).await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1097,7 +1095,7 @@ pub async fn interrupt(
     )
     .await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1154,7 +1152,7 @@ pub async fn resume(
     )
     .await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1222,7 +1220,7 @@ pub async fn cancel(
     )
     .await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1292,7 +1290,7 @@ pub async fn mark_missed(
     )
     .await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1344,7 +1342,7 @@ pub async fn reschedule(
     append_event(&tx,context.tenant_id,current.work_plan_id,maintenance_id,current.resource_id,Some(context.principal_id),"rescheduled",json!({"planned_start_at":input.planned_start_at,"planned_end_at":input.planned_end_at,"reason":reason,"status":next_status})).await?;
     append_outbox(&tx,context.tenant_id,maintenance_id,format!("maintenance:{maintenance_id}:rescheduled:v{}",input.expected_version+1),"maintenance.rescheduled",json!({"maintenance_id":maintenance_id,"planned_start_at":input.planned_start_at,"planned_end_at":input.planned_end_at,"status":next_status})).await?;
     tx.commit().await?;
-    refresh_work_plan_conflicts(db, context.tenant_id, current.work_plan_id).await?;
+    refresh_work_plan_conflicts_best_effort(db, context.tenant_id, current.work_plan_id).await;
     get_maintenance(db, context.tenant_id, maintenance_id).await
 }
 
@@ -1664,6 +1662,7 @@ pub async fn process_due_maintenances(db: &DatabaseConnection) -> Result<usize, 
         vec![],
     ).await?;
     let mut transitioned = 0;
+    let mut affected_work_plans = Vec::new();
     for work_plan in due_work_plans {
         let due: Vec<DueMaintenance> = fetch_all(
             &tx,
@@ -1691,11 +1690,18 @@ pub async fn process_due_maintenances(db: &DatabaseConnection) -> Result<usize, 
             )
             .await?;
             append_outbox(&tx,row.tenant_id,row.id,format!("maintenance:{}:confirmation-pending:v{}",row.id,row.version+1),"maintenance.confirmation_requested",json!({"maintenance_id":row.id,"work_plan_id":row.work_plan_id,"resource_id":row.resource_id,"status":"confirmation_pending"})).await?;
-            refresh_work_plan_conflicts_in(&tx, row.tenant_id, row.work_plan_id).await?;
+            affected_work_plans.push((row.tenant_id, row.work_plan_id));
             transitioned += 1;
         }
     }
     tx.commit().await?;
+
+    affected_work_plans.sort_unstable();
+    affected_work_plans.dedup();
+    for (tenant_id, work_plan_id) in affected_work_plans {
+        refresh_work_plan_conflicts_best_effort(db, tenant_id, work_plan_id).await;
+    }
+
     Ok(transitioned)
 }
 
@@ -1727,6 +1733,24 @@ pub async fn refresh_work_plan_conflicts(
     refresh_work_plan_conflicts_in(&tx, tenant_id, work_plan_id).await?;
     tx.commit().await?;
     list_work_plan_conflicts(db, tenant_id, work_plan_id).await
+}
+
+/// Refresh the warning-only conflict projection after the owning operation
+/// has committed. A refresh failure must not turn a successful Maintenance
+/// lifecycle transition into an apparent failure.
+async fn refresh_work_plan_conflicts_best_effort(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+) {
+    if let Err(error) = refresh_work_plan_conflicts(db, tenant_id, work_plan_id).await {
+        tracing::warn!(
+            %error,
+            %tenant_id,
+            %work_plan_id,
+            "Maintenance conflict refresh failed; committed lifecycle change remains successful"
+        );
+    }
 }
 
 async fn refresh_work_plan_conflicts_in(
