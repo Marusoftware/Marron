@@ -1412,6 +1412,7 @@ async fn start_run(
 
     let run_id = Uuid::new_v4();
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
+    ensure_no_job_resource_locks(&tx, tenant_id, &details.resource_ids).await?;
     ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await?;
     execute(
         &tx,
@@ -1817,6 +1818,27 @@ async fn ensure_resources(
 #[derive(FromQueryResult)]
 struct Exists {
     exists: bool,
+}
+
+async fn ensure_no_job_resource_locks(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_ids: &[Uuid],
+) -> Result<(), OperationsError> {
+    for resource_id in resource_ids {
+        let active: Option<Exists> = fetch_one(
+            db,
+            "SELECT EXISTS(SELECT 1 FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at>clock_timestamp()) AS exists",
+            vec![tenant_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        if active.is_some_and(|row| row.exists) {
+            return Err(OperationsError::Conflict(
+                "a Job is currently operating on one of these Resources; Operations can start after it finishes",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn lock_resources(

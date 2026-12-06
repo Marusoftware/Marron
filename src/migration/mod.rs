@@ -18,6 +18,7 @@ pub mod m20261204_000017_jobs_retry_safety_indeterminate;
 pub mod m20261204_000018_phase3_workplans;
 pub mod m20261206_000019_protection_multi_owner;
 pub mod m20261206_000020_phase3_maintenance;
+pub mod m20261206_000021_workplan_job_integration;
 
 use sea_orm_migration::prelude::*;
 
@@ -47,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261204_000018_phase3_workplans::Migration),
             Box::new(m20261206_000019_protection_multi_owner::Migration),
             Box::new(m20261206_000020_phase3_maintenance::Migration),
+            Box::new(m20261206_000021_workplan_job_integration::Migration),
         ]
     }
 }

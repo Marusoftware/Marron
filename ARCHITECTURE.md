@@ -86,7 +86,7 @@ Backup and restore use PostgreSQL logical dumps including schema and migration h
 
 ## WorkPlan, Maintenance, and Protection design
 
-The internal design records are [WorkPlan and Maintenance Design](docs/design/workplan-maintenance.md) and [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](docs/design/phase3-workplan-maintenance.md). Phase 3.2-A WorkPlan Core is implemented on `codex/phase3-workplan-core`; Phase 3.2-B Protection Multi-owner Registry is implemented on `codex/phase3-protection-multi-owner-recovery`. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are merged. Phase 3.2-B remote PR status must be confirmed during publication; the implementation branch contains the work described below.
+The internal design records are [WorkPlan and Maintenance Design](docs/design/workplan-maintenance.md) and [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](docs/design/phase3-workplan-maintenance.md). Phase 3.2-A WorkPlan Core is merged by PR #8; Phase 3.2-B Protection ownership and Phase 3.2-C Maintenance are included in the merged baseline after PR #11. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are also merged.
 
 Migration `0019` adds the typed `protection_request_owners`, immutable-snapshot `protection_requests`, and `manual_protection_sources` registry. Each Request has one Owner Registry row. A manual source may group multiple Resource Requests, while WorkPlan and Maintenance ownership are typed same-Tenant FKs. The `maintenance_owner_roots` table is a minimal identity anchor for Phase 3.2-C; no Maintenance schedule or lifecycle is implemented in 3.2-B.
 
@@ -94,7 +94,7 @@ Effective Protection evaluates every active, effective, unexpired Request using 
 
 The rollout begins with `protection_migration_control.authority='legacy'`: legacy writes are mirrored into the Request model in the same transaction and every legacy row is backfilled as a manual owner, regardless of its historical `kind`. The database barrier blocks authority cutover while any Operation Run or Resource execution lock remains active. After all Core instances have the updated code, the one-way switch to `requests` makes the old table read-only and prevents older Core binaries from creating an Operation Run without the Request-model transaction marker. Down refuses any state that cannot be represented without losing an Owner, Request, policy, or release history.
 
-Phase 3.2-C still needs the Maintenance lifecycle, and Phase 3.2-D still needs the WorkPlan Task-to-Job adapter and atomic Job Lease / Resource lock / Effective Protection boundary. Automated Tasks remain non-executable until 3.2-D is complete. No internal design records are added to Marron-docs, which remains the user-facing guide site.
+Phase 3.2-C Maintenance lifecycle is merged by PR #11. Phase 3.2-D is implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`): Migration `0021` adds immutable Task-to-Job history and Job Resource leases; the Task Job API, Worker, Outbox projection, retry / cancellation / Indeterminate resolution, and Resource interlocks are present on that branch. Core starts with an empty Job registry, so Automated Task enqueue remains fail-closed until a real handler is registered for its `task_kind`. No internal design records are added to Marron-docs, which remains the user-facing guide site.
 
 ## IPAM Provider and external synchronization design
 

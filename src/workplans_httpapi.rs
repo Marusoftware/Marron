@@ -15,14 +15,17 @@ use uuid::Uuid;
 
 use crate::{
     auth::{self, AuthContext},
+    jobs::{self, IndeterminateDecision, JobRegistry, ResolveIndeterminateJob},
     operations::OperationsError,
     protection::{self, CloseOutWorkPlanProtections, CreateWorkPlanProtection, ReleaseRequest},
+    workplan_jobs::{self, WorkPlanJobError},
     workplans::{self, *},
 };
 
 #[derive(Clone)]
 struct WorkPlansState {
     db: DatabaseConnection,
+    job_registry: JobRegistry,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,8 +48,43 @@ struct ListQuery {
     status: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelTaskJobInput {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveTaskJobInput {
+    rationale: String,
+    evidence: serde_json::Value,
+    decision: ResolveTaskJobDecision,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+enum ResolveTaskJobDecision {
+    ConfirmSucceeded {
+        result: serde_json::Value,
+    },
+    ConfirmNotApplied,
+    AuthorizeReplay {
+        acknowledge_duplicate_side_effect_risk: bool,
+    },
+    ConfirmFailed {
+        code: String,
+        message: String,
+    },
+}
+
+#[cfg(test)]
 pub fn router(db: DatabaseConnection) -> Router {
-    let state = WorkPlansState { db };
+    router_with_registry(db, JobRegistry::new())
+}
+
+pub fn router_with_registry(db: DatabaseConnection, job_registry: JobRegistry) -> Router {
+    let state = WorkPlansState { db, job_registry };
     let protected = Router::new()
         .route(
             "/api/v1/work-plans",
@@ -156,6 +194,34 @@ pub fn router(db: DatabaseConnection) -> Router {
         .route(
             "/api/v1/work-plan-tasks/{task_id}/resolve",
             post(resolve_task),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs",
+            get(list_task_jobs).post(enqueue_task_job),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs/retry",
+            post(retry_task_job),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs/{job_id}/attempts",
+            get(list_task_job_attempts),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs/{job_id}/events",
+            get(list_task_job_events),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs/{job_id}/resolutions",
+            get(list_task_job_resolutions),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs/{job_id}/cancel",
+            post(cancel_task_job),
+        )
+        .route(
+            "/api/v1/work-plan-tasks/{task_id}/jobs/{job_id}/resolve",
+            post(resolve_task_job),
         )
         .route(
             "/api/v1/work-plan-tasks/{task_id}/attempts",
@@ -293,6 +359,40 @@ fn workplan_api_error(error: WorkPlanError) -> ApiError {
         ),
         WorkPlanError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
         WorkPlanError::Database(error) => database_api_error(error),
+    }
+}
+
+fn workplan_job_api_error(error: WorkPlanJobError) -> ApiError {
+    match error {
+        WorkPlanJobError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        WorkPlanJobError::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "WorkPlan Task Job not found in this Tenant".into(),
+        ),
+        WorkPlanJobError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        WorkPlanJobError::PermissionDenied => {
+            ApiError(StatusCode::FORBIDDEN, "permission denied".into())
+        }
+        WorkPlanJobError::Database(error) => database_api_error(error),
+        WorkPlanJobError::Job(error) => job_api_error(error),
+    }
+}
+
+fn job_api_error(error: jobs::JobsError) -> ApiError {
+    match error {
+        jobs::JobsError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        jobs::JobsError::NotFound => ApiError(StatusCode::NOT_FOUND, "Job not found".into()),
+        jobs::JobsError::PermissionDenied => {
+            ApiError(StatusCode::FORBIDDEN, "permission denied".into())
+        }
+        jobs::JobsError::ResourceProtected(resource_id, reason) => ApiError(
+            StatusCode::CONFLICT,
+            format!("Resource {resource_id} is protected: {reason}"),
+        ),
+        jobs::JobsError::LeaseLost
+        | jobs::JobsError::IdempotencyConflict
+        | jobs::JobsError::EventKeyConflict => ApiError(StatusCode::CONFLICT, error.to_string()),
+        jobs::JobsError::Database(error) => database_api_error(error),
     }
 }
 
@@ -757,6 +857,165 @@ async fn add_task_dependency(
         .await
         .map_err(workplan_api_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_task_jobs(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
+    require_task_action(&state, &context, "jobs:read", task_id).await?;
+    let items = workplan_jobs::list_task_jobs(&state.db, context.tenant_id, task_id)
+        .await
+        .map_err(workplan_job_api_error)?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn enqueue_task_job(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(task_id): Path<Uuid>,
+    Json(input): Json<ExpectedVersion>,
+) -> Result<(StatusCode, Json<workplan_jobs::TaskJobExecution>), ApiError> {
+    require_task_action(&state, &context, "workplans:task_start", task_id).await?;
+    require_task_action(&state, &context, "jobs:execute", task_id).await?;
+    let item = workplan_jobs::enqueue_task_job(
+        &state.db,
+        &context,
+        task_id,
+        input.expected_version,
+        input.reason.as_deref(),
+        false,
+        &state.job_registry,
+    )
+    .await
+    .map_err(workplan_job_api_error)?;
+    Ok((StatusCode::ACCEPTED, Json(item)))
+}
+
+async fn retry_task_job(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path(task_id): Path<Uuid>,
+    Json(input): Json<ExpectedVersion>,
+) -> Result<(StatusCode, Json<workplan_jobs::TaskJobExecution>), ApiError> {
+    require_task_action(&state, &context, "workplans:task_start", task_id).await?;
+    require_task_action(&state, &context, "jobs:retry", task_id).await?;
+    let item = workplan_jobs::enqueue_task_job(
+        &state.db,
+        &context,
+        task_id,
+        input.expected_version,
+        input.reason.as_deref(),
+        true,
+        &state.job_registry,
+    )
+    .await
+    .map_err(workplan_job_api_error)?;
+    Ok((StatusCode::ACCEPTED, Json(item)))
+}
+
+async fn list_task_job_attempts(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((task_id, job_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
+    require_task_action(&state, &context, "jobs:read", task_id).await?;
+    let items =
+        workplan_jobs::list_task_job_attempts(&state.db, context.tenant_id, task_id, job_id)
+            .await
+            .map_err(workplan_job_api_error)?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn list_task_job_events(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((task_id, job_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
+    require_task_action(&state, &context, "jobs:read", task_id).await?;
+    let items = workplan_jobs::list_task_job_events(&state.db, context.tenant_id, task_id, job_id)
+        .await
+        .map_err(workplan_job_api_error)?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn list_task_job_resolutions(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((task_id, job_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_task_action(&state, &context, "workplans:read", task_id).await?;
+    require_task_action(&state, &context, "jobs:read", task_id).await?;
+    let items =
+        workplan_jobs::list_task_job_resolutions(&state.db, context.tenant_id, task_id, job_id)
+            .await
+            .map_err(workplan_job_api_error)?;
+    Ok(Json(serde_json::json!({"items": items})))
+}
+
+async fn cancel_task_job(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((task_id, job_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<CancelTaskJobInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_task_action(&state, &context, "jobs:cancel", task_id).await?;
+    let outcome =
+        workplan_jobs::cancel_task_job(&state.db, &context, task_id, job_id, &input.reason)
+            .await
+            .map_err(workplan_job_api_error)?;
+    let name = match outcome {
+        jobs::CancellationOutcome::CancelledBeforeStart => "cancelled_before_start",
+        jobs::CancellationOutcome::Requested => "requested",
+        jobs::CancellationOutcome::AlreadyRequested => "already_requested",
+        jobs::CancellationOutcome::IndeterminateRequiresResolution => {
+            "indeterminate_requires_resolution"
+        }
+        jobs::CancellationOutcome::AlreadyFinished => "already_finished",
+    };
+    Ok(Json(serde_json::json!({"outcome": name})))
+}
+
+async fn resolve_task_job(
+    State(state): State<WorkPlansState>,
+    Extension(context): Extension<AuthContext>,
+    Path((task_id, job_id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<ResolveTaskJobInput>,
+) -> Result<Json<jobs::JobRecord>, ApiError> {
+    require_task_action(&state, &context, "jobs:resolve", task_id).await?;
+    let decision = match input.decision {
+        ResolveTaskJobDecision::ConfirmSucceeded { result } => {
+            IndeterminateDecision::ConfirmSucceeded { result }
+        }
+        ResolveTaskJobDecision::ConfirmNotApplied => IndeterminateDecision::ConfirmNotApplied,
+        ResolveTaskJobDecision::AuthorizeReplay {
+            acknowledge_duplicate_side_effect_risk,
+        } => IndeterminateDecision::AuthorizeReplay {
+            acknowledge_duplicate_side_effect_risk,
+        },
+        ResolveTaskJobDecision::ConfirmFailed { code, message } => {
+            IndeterminateDecision::ConfirmFailed { code, message }
+        }
+    };
+    let item = workplan_jobs::resolve_task_job(
+        &state.db,
+        &context,
+        task_id,
+        job_id,
+        ResolveIndeterminateJob {
+            actor_principal_id: context.principal_id,
+            rationale: input.rationale,
+            evidence: input.evidence,
+            decision,
+        },
+    )
+    .await
+    .map_err(workplan_job_api_error)?;
+    Ok(Json(item))
 }
 
 async fn start_task(

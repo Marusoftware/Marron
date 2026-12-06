@@ -232,7 +232,7 @@ async fn list_maintenances(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let read = auth::authorize(&state.db, &context, "workplans:read", None)
         .await
-        .map_err(|error| database_api_error(error))?;
+        .map_err(database_api_error)?;
     if !read {
         return Err(ApiError(StatusCode::FORBIDDEN, "permission denied".into()));
     }

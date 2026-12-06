@@ -38,6 +38,8 @@ pub enum JobsError {
     IdempotencyConflict,
     EventKeyConflict,
     LeaseLost,
+    PermissionDenied,
+    ResourceProtected(Uuid, String),
     Database(DbErr),
 }
 
@@ -53,6 +55,12 @@ impl std::fmt::Display for JobsError {
                 formatter.write_str("outbox event key was already used for a different event")
             }
             Self::LeaseLost => formatter.write_str("Job lease ownership was lost"),
+            Self::PermissionDenied => {
+                formatter.write_str("Policy denied Job execution for this Resource")
+            }
+            Self::ResourceProtected(resource_id, reason) => {
+                write!(formatter, "Resource {resource_id} is protected: {reason}")
+            }
             Self::Database(error) => write!(formatter, "database error: {error}"),
         }
     }
@@ -431,6 +439,38 @@ pub async fn request_cancellation(
     tenant_id: Uuid,
     job_id: Uuid,
 ) -> Result<CancellationOutcome, JobsError> {
+    request_cancellation_inner(db, tenant_id, job_id, None).await
+}
+
+/// Request cancellation on behalf of an authenticated Principal. The state
+/// change, Job event, and actor Audit record commit in one transaction.
+pub async fn request_cancellation_by(
+    db: &DatabaseConnection,
+    context: &crate::auth::AuthContext,
+    job_id: Uuid,
+    reason: &str,
+) -> Result<CancellationOutcome, JobsError> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > 2_000 {
+        return Err(JobsError::Invalid(
+            "cancellation reason must be 1-2000 characters",
+        ));
+    }
+    request_cancellation_inner(
+        db,
+        context.tenant_id,
+        job_id,
+        Some((context.clone(), reason.to_owned())),
+    )
+    .await
+}
+
+async fn request_cancellation_inner(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    job_id: Uuid,
+    actor: Option<(crate::auth::AuthContext, String)>,
+) -> Result<CancellationOutcome, JobsError> {
     let transaction = db.begin().await?;
     let state: Option<CancelState> = fetch_one(
         &transaction,
@@ -442,6 +482,9 @@ pub async fn request_cancellation(
     let Some(state) = state else {
         return Err(JobsError::NotFound);
     };
+    if let Some((context, _)) = &actor {
+        authorize_job_action(&transaction, context, job_id, "jobs:cancel").await?;
+    }
     let outcome = match state.status.as_str() {
         "queued" | "retry_waiting" => {
             execute(
@@ -459,6 +502,12 @@ pub async fn request_cancellation(
                 &format!("job:{job_id}:cancelled"),
                 "job.cancelled",
                 json!({ "job_id": job_id, "status": "cancelled", "before_start": true }),
+            )
+            .await?;
+            execute(
+                &transaction,
+                "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                vec![tenant_id.into(), job_id.into()],
             )
             .await?;
             CancellationOutcome::CancelledBeforeStart
@@ -487,6 +536,30 @@ pub async fn request_cancellation(
         "indeterminate" => CancellationOutcome::IndeterminateRequiresResolution,
         _ => CancellationOutcome::AlreadyFinished,
     };
+    if let Some((context, reason)) = actor {
+        let outcome_name = match outcome {
+            CancellationOutcome::CancelledBeforeStart => "cancelled_before_start",
+            CancellationOutcome::Requested => "requested",
+            CancellationOutcome::AlreadyRequested => "already_requested",
+            CancellationOutcome::IndeterminateRequiresResolution => {
+                "indeterminate_requires_resolution"
+            }
+            CancellationOutcome::AlreadyFinished => "already_finished",
+        };
+        crate::auth::append_audit(
+            &transaction,
+            tenant_id,
+            Some(context.principal_id),
+            None,
+            "jobs.cancellation_requested",
+            json!({
+                "job_id": job_id,
+                "reason": reason,
+                "outcome": outcome_name,
+            }),
+        )
+        .await?;
+    }
     transaction.commit().await?;
     Ok(outcome)
 }
@@ -495,6 +568,52 @@ pub async fn request_cancellation(
 struct CancelState {
     status: String,
     cancel_requested_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromQueryResult)]
+struct WorkPlanJobScope {
+    work_plan_id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct WorkPlanJobResource {
+    resource_id: Uuid,
+}
+
+async fn authorize_job_action(
+    db: &impl ConnectionTrait,
+    context: &crate::auth::AuthContext,
+    job_id: Uuid,
+    action: &str,
+) -> Result<(), JobsError> {
+    let scope: Option<WorkPlanJobScope> = fetch_one(
+        db,
+        "SELECT work_plan_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
+        vec![context.tenant_id.into(), job_id.into()],
+    )
+    .await?;
+    let resources = if let Some(scope) = scope {
+        fetch_all::<WorkPlanJobResource>(
+            db,
+            "SELECT resource_id FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id",
+            vec![context.tenant_id.into(), scope.work_plan_id.into()],
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    if resources.is_empty() {
+        if !crate::auth::authorize(db, context, action, None).await? {
+            return Err(JobsError::PermissionDenied);
+        }
+    } else {
+        for resource in resources {
+            if !crate::auth::authorize(db, context, action, Some(resource.resource_id)).await? {
+                return Err(JobsError::PermissionDenied);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(FromQueryResult)]
@@ -511,6 +630,37 @@ pub async fn resolve_indeterminate_job(
     tenant_id: Uuid,
     job_id: Uuid,
     resolution: ResolveIndeterminateJob,
+) -> Result<JobRecord, JobsError> {
+    resolve_indeterminate_job_inner(db, tenant_id, job_id, resolution, None).await
+}
+
+/// Resolve a WorkPlan-linked Job on behalf of an authenticated Principal.
+/// Policy is rechecked in the same transaction as the resolution and Audit.
+pub async fn resolve_indeterminate_job_by(
+    db: &DatabaseConnection,
+    context: &crate::auth::AuthContext,
+    job_id: Uuid,
+    resolution: ResolveIndeterminateJob,
+) -> Result<JobRecord, JobsError> {
+    if resolution.actor_principal_id != context.principal_id {
+        return Err(JobsError::PermissionDenied);
+    }
+    resolve_indeterminate_job_inner(
+        db,
+        context.tenant_id,
+        job_id,
+        resolution,
+        Some(context.clone()),
+    )
+    .await
+}
+
+async fn resolve_indeterminate_job_inner(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    job_id: Uuid,
+    resolution: ResolveIndeterminateJob,
+    actor: Option<crate::auth::AuthContext>,
 ) -> Result<JobRecord, JobsError> {
     let rationale = bounded_text(&resolution.rationale, 2_000, "");
     if rationale.is_empty() {
@@ -582,6 +732,9 @@ pub async fn resolve_indeterminate_job(
         transaction.rollback().await?;
         return Err(JobsError::NotFound);
     };
+    if let Some(context) = &actor {
+        authorize_job_action(&transaction, context, job_id, "jobs:resolve").await?;
+    }
     if state.status != "indeterminate" || state.retry_safety.is_none() {
         transaction.rollback().await?;
         return Err(JobsError::Invalid(
@@ -631,6 +784,24 @@ pub async fn resolve_indeterminate_job(
         ],
     )
     .await?;
+
+    // Terminal reconciliation releases the Resource lease. Explicit replay
+    // keeps it fenced until the next attempt revalidates and transfers it.
+    if decision == "authorize_replay" {
+        execute(
+            &transaction,
+            "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+            vec![tenant_id.into(), job_id.into()],
+        )
+        .await?;
+    } else {
+        execute(
+            &transaction,
+            "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+            vec![tenant_id.into(), job_id.into()],
+        )
+        .await?;
+    }
 
     crate::auth::append_audit(
         &transaction,
@@ -779,12 +950,74 @@ impl JobContext {
     /// treated as uncertain unless the kind is explicitly idempotent.
     pub async fn begin_external_operation(&self) -> Result<(), JobsError> {
         let transaction = self.db.begin().await?;
-        if lock_current_claim(&transaction, &self.lease)
+        let claim = lock_current_claim(&transaction, &self.lease)
             .await?
-            .is_none()
-        {
-            transaction.rollback().await?;
-            return Err(JobsError::LeaseLost);
+            .ok_or(JobsError::LeaseLost)?;
+        if claim.cancel_requested {
+            return Err(JobsError::Invalid(
+                "Job cancellation was requested before its external operation started",
+            ));
+        }
+        // Resource-scoped WorkPlan Jobs must declare targets at the effect boundary.
+        let binding: Option<WorkPlanJobBinding> = fetch_one(
+            &transaction,
+            "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
+            vec![self.lease.tenant_id.into(), self.lease.job_id.into()],
+        )
+        .await?;
+        if let Some(binding) = binding {
+            let eligibility: Option<WorkPlanTaskEligibility> = fetch_one(
+                &transaction,
+                "SELECT plan.status AS work_plan_status,task.status AS task_status,task.task_type FROM work_plans plan JOIN work_plan_tasks task ON task.tenant_id=plan.tenant_id AND task.work_plan_id=plan.id WHERE plan.tenant_id=$1 AND plan.id=$2 AND task.id=$3 FOR UPDATE OF plan,task",
+                vec![
+                    self.lease.tenant_id.into(),
+                    binding.work_plan_id.into(),
+                    binding.task_id.into(),
+                ],
+            )
+            .await?;
+            if !eligibility.is_some_and(|state| {
+                matches!(
+                    state.work_plan_status.as_str(),
+                    "in_progress" | "verification"
+                ) && state.task_status == "running"
+                    && state.task_type == "automated"
+            }) {
+                return Err(JobsError::Invalid(
+                    "WorkPlan or Automated Task is no longer eligible for execution",
+                ));
+            }
+            let has_targets: Option<Exists> = fetch_one(
+                &transaction,
+                "SELECT EXISTS(SELECT 1 FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2) AS exists",
+                vec![self.lease.tenant_id.into(), binding.work_plan_id.into()],
+            )
+            .await?;
+            if has_targets.is_some_and(|row| row.exists) {
+                return Err(JobsError::Invalid(
+                    "WorkPlan Jobs with Resource targets must use begin_external_operation_for_resources",
+                ));
+            }
+            let principal: JobPrincipal = fetch_one(
+                &transaction,
+                "SELECT kind,is_system_admin FROM principals WHERE tenant_id=$1 AND id=$2",
+                vec![
+                    self.lease.tenant_id.into(),
+                    binding.requested_by_principal_id.into(),
+                ],
+            )
+            .await?
+            .ok_or(JobsError::PermissionDenied)?;
+            let auth_context = crate::auth::AuthContext {
+                principal_id: binding.requested_by_principal_id,
+                tenant_id: self.lease.tenant_id,
+                kind: principal.kind,
+                is_system_admin: principal.is_system_admin,
+                session_id: Uuid::nil(),
+            };
+            if !crate::auth::authorize(&transaction, &auth_context, "jobs:execute", None).await? {
+                return Err(JobsError::PermissionDenied);
+            }
         }
         let updated = execute(
             &transaction,
@@ -811,6 +1044,16 @@ impl JobContext {
         Ok(())
     }
 
+    /// Acquire the WorkPlan Task's Resource leases and record the external
+    /// start marker in one transaction. This is the required entry point for
+    /// handlers that mutate a Resource outside Operations Apply.
+    pub async fn begin_external_operation_for_resources(
+        &self,
+        resource_ids: &[Uuid],
+    ) -> Result<(), JobsError> {
+        begin_work_plan_resource_operation(&self.db, &self.lease, resource_ids).await
+    }
+
     pub fn is_cancelled(&self) -> bool {
         *self.cancellation.borrow()
     }
@@ -832,6 +1075,237 @@ impl JobContext {
             Err(JobsError::LeaseLost)
         }
     }
+}
+
+#[derive(FromQueryResult)]
+struct WorkPlanJobBinding {
+    work_plan_id: Uuid,
+    task_id: Uuid,
+    requested_by_principal_id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct WorkPlanTaskEligibility {
+    work_plan_status: String,
+    task_status: String,
+    task_type: String,
+}
+
+#[derive(FromQueryResult)]
+struct WorkPlanTaskState {
+    status: String,
+    task_type: String,
+}
+
+#[derive(FromQueryResult)]
+struct JobPrincipal {
+    kind: String,
+    is_system_admin: bool,
+}
+
+#[derive(FromQueryResult)]
+struct Exists {
+    exists: bool,
+}
+
+#[derive(FromQueryResult)]
+struct RowId {
+    id: Uuid,
+}
+
+async fn begin_work_plan_resource_operation(
+    db: &DatabaseConnection,
+    lease: &JobLease,
+    resource_ids: &[Uuid],
+) -> Result<(), JobsError> {
+    let mut resources = resource_ids.to_vec();
+    resources.sort_unstable();
+    resources.dedup();
+    if resources.is_empty() || resources.len() > 100 {
+        return Err(JobsError::Invalid(
+            "Resource-mutating WorkPlan Jobs require 1-100 distinct Resource IDs",
+        ));
+    }
+
+    let transaction = db.begin().await?;
+    let binding: WorkPlanJobBinding = fetch_one(
+        &transaction,
+        "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
+        vec![lease.tenant_id.into(), lease.job_id.into()],
+    )
+    .await?
+    .ok_or(JobsError::Invalid(
+        "Resource-scoped execution requires a WorkPlan Task Job link",
+    ))?;
+    let plan: Option<RowId> = fetch_one(
+        &transaction,
+        "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into()],
+    )
+    .await?;
+    let task: Option<WorkPlanTaskState> = fetch_one(
+        &transaction,
+        "SELECT status,task_type FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND id=$3 FOR UPDATE",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into(), binding.task_id.into()],
+    )
+    .await?;
+    if plan.map(|row| row.id).is_none()
+        || !task.is_some_and(|row| row.status == "running" && row.task_type == "automated")
+    {
+        return Err(JobsError::Invalid(
+            "WorkPlan or Automated Task is no longer eligible for execution",
+        ));
+    }
+
+    let work_plan_targets: Vec<WorkPlanJobResource> = fetch_all(
+        &transaction,
+        "SELECT resource_id FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into()],
+    )
+    .await?;
+    let expected_resources = work_plan_targets
+        .into_iter()
+        .map(|target| target.resource_id)
+        .collect::<Vec<_>>();
+    if expected_resources != resources {
+        return Err(JobsError::Invalid(
+            "Resource-scoped execution must lock and check every WorkPlan target Resource",
+        ));
+    }
+
+    let claim = lock_current_claim(&transaction, lease)
+        .await?
+        .ok_or(JobsError::LeaseLost)?;
+    if claim.cancel_requested {
+        return Err(JobsError::Invalid(
+            "Job cancellation was requested before its external operation started",
+        ));
+    }
+    let principal: JobPrincipal = fetch_one(
+        &transaction,
+        "SELECT kind,is_system_admin FROM principals WHERE tenant_id=$1 AND id=$2",
+        vec![
+            lease.tenant_id.into(),
+            binding.requested_by_principal_id.into(),
+        ],
+    )
+    .await?
+    .ok_or(JobsError::PermissionDenied)?;
+    let auth_context = crate::auth::AuthContext {
+        principal_id: binding.requested_by_principal_id,
+        tenant_id: lease.tenant_id,
+        kind: principal.kind,
+        is_system_admin: principal.is_system_admin,
+        session_id: Uuid::nil(),
+    };
+
+    for resource_id in &resources {
+        let target: Option<Exists> = fetch_one(
+            &transaction,
+            "SELECT EXISTS(SELECT 1 FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 AND resource_id=$3) AS exists",
+            vec![lease.tenant_id.into(), binding.work_plan_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        if !target.is_some_and(|row| row.exists) {
+            return Err(JobsError::Invalid("Job Resource is not a WorkPlan target"));
+        }
+        if !crate::auth::authorize(
+            &transaction,
+            &auth_context,
+            "jobs:execute",
+            Some(*resource_id),
+        )
+        .await?
+        {
+            return Err(JobsError::PermissionDenied);
+        }
+        let resource: Option<RowId> = fetch_one(
+            &transaction,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![lease.tenant_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        if resource.is_none() {
+            return Err(JobsError::Invalid("Job Resource no longer exists"));
+        }
+    }
+
+    for resource_id in &resources {
+        let maintenance: Option<Exists> = fetch_one(
+            &transaction,
+            "SELECT EXISTS(SELECT 1 FROM maintenances m JOIN protection_request_owners o ON o.tenant_id=m.tenant_id AND o.maintenance_owner_root_id=m.id AND o.owner_kind='maintenance' JOIN protection_requests r ON r.tenant_id=o.tenant_id AND r.id=o.protection_request_id WHERE m.tenant_id=$1 AND m.work_plan_id=$2 AND m.resource_id=$3 AND m.status='active' AND r.status='active' AND r.effective_from<=clock_timestamp() AND (r.expires_at IS NULL OR r.expires_at>clock_timestamp())) AS exists",
+            vec![lease.tenant_id.into(), binding.work_plan_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        let action = if maintenance.is_some_and(|row| row.exists) {
+            "maintenance:execute"
+        } else {
+            "jobs:execute"
+        };
+        match crate::protection::ensure_action_allowed(
+            &transaction,
+            lease.tenant_id,
+            &[*resource_id],
+            action,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(crate::operations::OperationsError::Protected(id, reason)) => {
+                return Err(JobsError::ResourceProtected(id, reason));
+            }
+            Err(crate::operations::OperationsError::Database(error)) => {
+                return Err(JobsError::Database(error));
+            }
+            Err(_) => return Err(JobsError::Invalid("Protection denied Job execution")),
+        }
+        let operation_lock: Option<Exists> = fetch_one(
+            &transaction,
+            "SELECT EXISTS(SELECT 1 FROM operation_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at>clock_timestamp()) AS exists",
+            vec![lease.tenant_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        if operation_lock.is_some_and(|row| row.exists) {
+            return Err(JobsError::Invalid(
+                "an Operation currently holds this Resource",
+            ));
+        }
+        let inserted = execute(
+            &transaction,
+            "INSERT INTO job_resource_locks (tenant_id,resource_id,job_id,attempt_number,generation,lease_owner,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,(SELECT lease_until FROM jobs WHERE tenant_id=$1 AND id=$3)) ON CONFLICT (tenant_id,resource_id) DO UPDATE SET job_id=EXCLUDED.job_id,attempt_number=EXCLUDED.attempt_number,generation=EXCLUDED.generation,lease_owner=EXCLUDED.lease_owner,lease_expires_at=EXCLUDED.lease_expires_at,acquired_at=clock_timestamp() WHERE job_resource_locks.lease_expires_at<=clock_timestamp() OR (job_resource_locks.job_id=EXCLUDED.job_id AND job_resource_locks.generation<EXCLUDED.generation)",
+            vec![lease.tenant_id.into(), (*resource_id).into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into()],
+        )
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(JobsError::Invalid(
+                "another Job currently holds this Resource",
+            ));
+        }
+    }
+    mark_external_operation_in(&transaction, lease).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Mark the exact live Job Attempt inside a caller-owned transaction. The
+/// caller must already have acquired the relevant WorkPlan / Resource locks.
+pub async fn mark_external_operation_in(
+    transaction: &sea_orm::DatabaseTransaction,
+    lease: &JobLease,
+) -> Result<(), JobsError> {
+    if lock_current_claim(transaction, lease).await?.is_none() {
+        return Err(JobsError::LeaseLost);
+    }
+    let updated = execute(
+        transaction,
+        "UPDATE job_attempts SET external_started_at=COALESCE(external_started_at,clock_timestamp()) WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=$3 AND lease_owner=$4 AND generation=$5 AND status='running'",
+        vec![lease.tenant_id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.lease_owner.into(), lease.generation.into()],
+    )
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(JobsError::LeaseLost);
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -880,6 +1354,10 @@ impl JobRegistry {
             },
         );
         Ok(())
+    }
+
+    pub fn supports_kind(&self, kind: &str) -> bool {
+        self.handlers.contains_key(kind)
     }
 
     fn registrations(&self) -> Vec<(String, JobRetrySafety)> {
@@ -1228,7 +1706,14 @@ async fn claim_next_job(
             OR (registered.kind IS NOT NULL \
                 AND (job.retry_safety IS NULL OR job.retry_safety = registered.expected_retry_safety) \
                 AND job.status IN ('queued', 'retry_waiting') AND job.available_at <= now() \
-                AND (job.attempts < job.max_attempts OR job.manual_retry_authorized)) \
+                AND (job.attempts < job.max_attempts OR job.manual_retry_authorized) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM work_plan_task_jobs link \
+                    JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.id=link.task_id \
+                    JOIN work_plans plan ON plan.tenant_id=link.tenant_id AND plan.id=link.work_plan_id \
+                    WHERE link.tenant_id=job.tenant_id AND link.job_id=job.id \
+                      AND (task.status <> 'running' OR plan.status NOT IN ('in_progress', 'verification')) \
+                )) \
          ORDER BY job.priority DESC, job.available_at ASC, job.created_at ASC, job.id ASC \
          LIMIT 1 FOR UPDATE OF job SKIP LOCKED"
     );
@@ -1307,6 +1792,12 @@ async fn claim_next_job(
                     ],
                 )
                 .await?;
+                execute(
+                    &transaction,
+                    "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+                    vec![candidate.tenant_id.into(), candidate.id.into()],
+                )
+                .await?;
                 append_raw_job_event(
                     &transaction,
                     candidate.tenant_id,
@@ -1342,6 +1833,12 @@ async fn claim_next_job(
                     ],
                 )
                 .await?;
+                execute(
+                    &transaction,
+                    "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                    vec![candidate.tenant_id.into(), candidate.id.into()],
+                )
+                .await?;
                 append_raw_job_event(
                     &transaction,
                     candidate.tenant_id,
@@ -1369,6 +1866,12 @@ async fn claim_next_job(
                         old_owner.into(),
                         candidate.generation.into(),
                     ],
+                )
+                .await?;
+                execute(
+                    &transaction,
+                    "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                    vec![candidate.tenant_id.into(), candidate.id.into()],
                 )
                 .await?;
                 append_raw_job_event(
@@ -1400,6 +1903,21 @@ async fn claim_next_job(
                 ],
             )
             .await?;
+            if candidate.external_operation_started {
+                execute(
+                    &transaction,
+                    "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+                    vec![candidate.tenant_id.into(), candidate.id.into()],
+                )
+                .await?;
+            } else {
+                execute(
+                    &transaction,
+                    "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                    vec![candidate.tenant_id.into(), candidate.id.into()],
+                )
+                .await?;
+            }
             append_raw_job_event(
                 &transaction,
                 candidate.tenant_id,
@@ -1512,8 +2030,9 @@ async fn renew_job_lease(
     lease: &JobLease,
     duration: Duration,
 ) -> Result<Option<bool>, JobsError> {
+    let transaction = db.begin().await?;
     let renewed: Option<RenewedLease> = fetch_one(
-        db,
+        &transaction,
         "UPDATE jobs SET lease_until = now() + ($5::bigint * interval '1 millisecond'), updated_at = now() \
          WHERE tenant_id = $1 AND id = $2 AND status = 'running' \
            AND lease_owner = $3 AND generation = $4 AND lease_until > now() \
@@ -1527,7 +2046,18 @@ async fn renew_job_lease(
         ],
     )
     .await?;
-    Ok(renewed.map(|row| row.cancel_requested))
+    let Some(renewed) = renewed else {
+        transaction.rollback().await?;
+        return Ok(None);
+    };
+    execute(
+        &transaction,
+        "UPDATE job_resource_locks SET lease_expires_at=now()+($5::bigint*interval '1 millisecond') WHERE tenant_id=$1 AND job_id=$2 AND lease_owner=$3 AND generation=$4",
+        vec![lease.tenant_id.into(), lease.job_id.into(), lease.lease_owner.into(), lease.generation.into(), duration_millis(duration).into()],
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(Some(renewed.cancel_requested))
 }
 
 #[derive(FromQueryResult)]
@@ -1605,6 +2135,12 @@ async fn complete_claim(
         transaction.rollback().await?;
         return Ok(false);
     }
+    execute(
+        &transaction,
+        "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+        vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+    )
+    .await?;
     append_raw_job_event(
         &transaction,
         claim.lease.tenant_id,
@@ -1806,6 +2342,21 @@ async fn fail_claim(
             return Ok(None);
         }
     }
+    if indeterminate || (retry && guard.external_operation_started) {
+        execute(
+            &transaction,
+            "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+        )
+        .await?;
+    } else {
+        execute(
+            &transaction,
+            "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+        )
+        .await?;
+    }
     let (event_type, event_key) = if indeterminate {
         (
             "job.indeterminate",
@@ -1936,6 +2487,21 @@ async fn cancel_claim(
         transaction.rollback().await?;
         return Ok(None);
     }
+    if status == "indeterminate" {
+        execute(
+            &transaction,
+            "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+        )
+        .await?;
+    } else {
+        execute(
+            &transaction,
+            "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+        )
+        .await?;
+    }
     let (event_type, event_key) = if status == "indeterminate" {
         (
             "job.indeterminate",
@@ -1971,6 +2537,21 @@ async fn cancel_claim(
     } else {
         "cancelled"
     }))
+}
+
+/// Claim the next Job lifecycle event for the WorkPlan projection consumer.
+/// Non-Job events remain available to their own dispatchers.
+pub async fn claim_job_outbox_event(
+    db: &DatabaseConnection,
+    lease_duration: Duration,
+) -> Result<Option<OutboxEvent>, JobsError> {
+    let owner = Uuid::new_v4();
+    Ok(fetch_one(
+        db,
+        "WITH candidate AS ( SELECT event.id FROM event_outbox event WHERE event.delivered_at IS NULL AND event.available_at<=now() AND (event.lease_until IS NULL OR event.lease_until<=now()) AND event.event_type LIKE 'job.%' AND event.aggregate_type='job' AND EXISTS (SELECT 1 FROM work_plan_task_jobs link WHERE link.tenant_id=event.tenant_id AND link.job_id=event.aggregate_id) ORDER BY event.available_at,event.created_at,event.id LIMIT 1 FOR UPDATE OF event SKIP LOCKED ) UPDATE event_outbox event SET lease_owner=$1,lease_until=now()+($2::bigint*interval '1 millisecond'),generation=event.generation+1,attempts=event.attempts+1,updated_at=now() FROM candidate WHERE event.id=candidate.id RETURNING event.id,event.tenant_id,event.event_key,event.event_type,event.aggregate_type,event.aggregate_id,event.payload,event.attempts,event.generation,event.lease_owner,event.lease_until",
+        vec![owner.into(), duration_millis(lease_duration).into()],
+    )
+    .await?)
 }
 
 /// Claim one durable event for an outbox dispatcher. Claims are fenced in the

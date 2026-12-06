@@ -1,10 +1,10 @@
 # Phase 3.2 — WorkPlan, Maintenance, and Protection Design
 
-**Document status (2026-12-06):** Phase 3.2-A WorkPlan Core is merged into `main` by PR #8 (merge commit `0168f30`, PR branch HEAD `c4bf40e`). Phase 3.2-B Protection Multi-owner Registry is implemented on `codex/phase3-protection-multi-owner-recovery`, based on `codex/phase3-workplan-core`; remote PR status is not recorded here. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are merged. Phase 3.2-C Maintenance lifecycle and Phase 3.2-D Task-to-Job integration remain future work. Sections labelled Proposed describe only those follow-on slices or explicitly marked future contracts.
+**Document status (2026-12-06):** Phase 3.2-A WorkPlan Core is merged by PR #8 (merge commit `0168f30`). Phase 3.2-B Protection Multi-owner Registry and Phase 3.2-C Maintenance lifecycle are included in the merged baseline after PR #11 (`d96faf3`). PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are also merged. Phase 3.2-D Task-to-Job integration is implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`); compile / PostgreSQL integration verification and Draft PR review remain. Sections labelled Proposed describe accepted follow-on contracts and future extensions, not unimplemented status for completed slices.
 **Reviewed:** 2026-12-06
-**Main baseline:** `0168f304dd619e69d897ab7f5976a8ad22e3d9cf` (PR #8 merge; Phase 3.2-A WorkPlan Core included).
+**Main baseline:** `d96faf37f473b8a3415ed68d1c5e054db8a10328` (PR #11 merge; Phase 3.2-A/B/C included).
 **Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6) merged by `e0046b1`; PR [#7](https://github.com/Marusoftware/Marron/pull/7) and PR [#8](https://github.com/Marusoftware/Marron/pull/8) are also present in `main`.
-**Scope:** Internal Core design and implementation record. Phase 3.2-A is implemented; Phase 3.2-B is implemented on the current branch; Maintenance lifecycle and Task-to-Job integration are not implemented.
+**Scope:** Internal Core design and implementation record. Phase 3.2-A, 3.2-B, and 3.2-C are merged into `main`. Phase 3.2-D is implemented on `codex/phase3-2-d-workplan-job` and is under verification / review.
 
 ## 1. Status vocabulary and decision summary
 
@@ -94,7 +94,7 @@ PR #6 was merged into main by merge commit `e0046b1`. The merged foundation incl
 
 The PR #6 contract includes PostgreSQL-authoritative time, owner UUID and generation fencing, explicit per-kind retry safety (idempotent, reconcilable, non_replayable), a durable external-effect marker before a side effect, and audited resolution of uncertain outcomes. It explicitly does not implement WorkPlan handlers, a Reconciliation Engine, a public Job API, a Plugin Runtime, Core HA, or Jam P2P.
 
-Phase 3.2 domain tables and manual WorkPlan flows do not depend on the Job schema. The merged PR #6 foundation is available, but Phase 3.2-D still needs the Task-to-Job relation and an atomic Job Lease / Resource lock / Effective Protection / external-start boundary before mutation-capable Automated Tasks can execute. No fallback queue with weaker retry guarantees is permitted.
+Phase 3.2-A domain tables and manual WorkPlan flows do not depend on the Job schema. The Phase 3.2-D branch adds the Task-to-Job relation and atomic Job Lease / Resource lock / Effective Protection / external-start boundary. Core starts the Worker with an empty registry, so mutation-capable Automated Tasks remain fail-closed until a concrete handler is registered. No fallback queue with weaker replay guarantees is permitted.
 
 ## 3. Domain boundaries and proposed relational model
 
@@ -1040,11 +1040,22 @@ The implementation status below is current as of 2026-12-06; later slices remain
 |---|---|---|
 | 3.2-A — WorkPlan core | WorkPlan, Resource targets, assignments, Tasks, Task DAG, lifecycle, manual progress, history, Policy, Audit, basic API. Automated Tasks are not executable. | Implemented in base branch `codex/phase3-workplan-core` (`c4bf40e`). |
 | 3.2-B — Protection migration | Typed owners, multiple Protection Requests, Effective Protection service, legacy API compatibility barrier, Operations guard migration and PostgreSQL integration tests. | Implemented in `codex/phase3-protection-multi-owner` (this branch). |
-| 3.2-C — Maintenance | Resource Maintenance, due-to-confirmation transition, responsible-person confirmation, emergency start, schedule history, Protection integration, conflict warnings. | Implemented in `codex/phase3-maintenance` on top of the merged 3.2-B baseline; Draft PR pending review. |
-| 3.2-D — Job integration | Task-to-Job link, typed WorkPlan Job adapter, Outbox Task projection, retry/Indeterminate handling, atomic Resource Protection check at external-start boundary. | Not implemented; PR #6 foundation merged, but WorkPlan Job adapter / atomic Protection boundary remains. |
+| 3.2-C — Maintenance | Resource Maintenance, due-to-confirmation transition, responsible-person confirmation, emergency start, schedule history, Protection integration, conflict warnings. | Merged into `main` by PR #11. |
+| 3.2-D — Job integration | Task-to-Job link, typed WorkPlan Job adapter, Outbox Task projection, retry/Indeterminate handling, atomic Resource Protection check at external-start boundary. | Implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`); compile / integration verification and Draft PR review remain. |
 | 3.2-E — External extensions | Chat/Calendar connectors, notification delivery, Plugin integration, richer evidence attachments, non-Resource targets. | Future extension. |
 
-The WorkPlan core and manual workflows use the merged Job foundation only as a future dependency. Automated Task execution remains disabled until Phase 3.2-D implements the atomic Protection / Job boundary in Section 5.4.
+The WorkPlan Job adapter now uses the merged Phase 3.1 Job foundation. Task Job requests create immutable execution links; Job state reaches Tasks through the Outbox consumer receipt. Resource-targeted handlers must call the Resource-scoped external-start method, which rechecks the requester Policy, Maintenance-aware Effective Protection, Operations locks, Job lease, and Resource lock in one transaction. Core starts the Job Worker and projection consumer, but its production Job registry is currently empty; Task enqueue therefore fails closed until a concrete handler is registered for the Task kind. This branch adds the handler-registration path to the HTTP router and Worker, but does not invent placeholder production handlers.
+
+### 14.1 Cross-domain consistency review
+
+- **Desired / Observed / Drift:** WorkPlan is a record of intended human / automated work, not a replacement for Desired State, Observed State, or Drift. Discovery continues to append provenance-bearing observations; WorkPlan never rewrites Observed State. Desired State updates remain distinct from device mutation and may warn while Protection blocks Apply. Drift detection may continue; automated remediation remains denied while protected.
+- **Operations / Job / Worker / Outbox:** Operations remains authoritative for Plan, Preview, digest, Approval, Apply, Verify, Rollback, Operation Runs, and persisted Resource locks. Job remains authoritative for Worker lease, generation, retries, external-start marker, and Indeterminate resolution. Task is a business projection with immutable attempts; Outbox publishes committed state after commit. No duplicate execution engine or weaker fallback queue is introduced.
+- **Tenant / Policy / Audit:** Every WorkPlan, Maintenance, Task, Owner Registry, Request, Principal, Resource, and link uses same-Tenant composite FKs. Existing default-deny Policy remains authoritative; assignment is not permission. Domain history, append-only Audit, and Outbox remain distinct and state changes / Audit / Outbox append atomically.
+- **Idempotency:** Client commands use idempotency keys or optimistic version checks. Task execution numbers, Job idempotency keys, Maintenance due transitions, expiry processing, and Outbox consumer receipts prevent duplicate effects. A retry never rewrites prior Task or Job evidence.
+- **Migration Up / Down:** Legacy Protection backfill preserves IDs and release history; unprovable legacy ownership is mapped to an independent manual owner. Rollout must prevent an old Core from applying without seeing new Requests. Down refuses lossy multi-owner / custom-policy / active-owner states; it never selects one owner or silently releases Protection.
+- **Multiple Core schedulers:** PostgreSQL row predicates / locks and unique event keys make due transitions idempotent across Core instances. This is not a claim of full Core HA or external-device fencing.
+- **Future targets / Plugins:** Initial Resource-only targets use same-Tenant FKs. Each later target kind needs an explicit typed relation. Plugin owners and Tasks require Core-governed extension points, typed integrity, Policy checks, and Audit; plugins do not write directly to Core tables or invent owner IDs.
+- **Protection decision consistency:** UI summaries, previews, and final Operations guards use one evaluator and the same deny-monotonic aggregation. Only the post-Resource-lock, same-transaction Apply decision is authoritative for mutation.
 
 ### 14.2 Phase 3.2-C implementation record
 
@@ -1062,16 +1073,18 @@ The Phase 3.2-C implementation is recorded in the `codex/phase3-maintenance` bra
 
 The implementation does not add recurring Maintenance generation, non-Resource targets, Chat / Calendar integration, notification delivery, or Job-backed Automated Tasks. Scheduled Maintenance is not auto-started and overdue confirmation remains pending until an authorized explicit action.
 
-### 14.1 Cross-domain consistency review
+### 14.3 Phase 3.2-D implementation record
 
-- **Desired / Observed / Drift:** WorkPlan is a record of intended human / automated work, not a replacement for Desired State, Observed State, or Drift. Discovery continues to append provenance-bearing observations; WorkPlan never rewrites Observed State. Desired State updates remain distinct from device mutation and may warn while Protection blocks Apply. Drift detection may continue; automated remediation remains denied while protected.
-- **Operations / Job / Worker / Outbox:** Operations remains authoritative for Plan, Preview, digest, Approval, Apply, Verify, Rollback, Operation Runs, and persisted Resource locks. Job remains authoritative for Worker lease, generation, retries, external-start marker, and Indeterminate resolution. Task is a business projection with immutable attempts; Outbox publishes committed state after commit. No duplicate execution engine or weaker fallback queue is introduced.
-- **Tenant / Policy / Audit:** Every WorkPlan, Maintenance, Task, Owner Registry, Request, Principal, Resource, and link uses same-Tenant composite FKs. Existing default-deny Policy remains authoritative; assignment is not permission. Domain history, append-only Audit, and Outbox remain distinct and state changes / Audit / Outbox append atomically.
-- **Idempotency:** Client commands use idempotency keys or optimistic version checks. Task execution numbers, Job idempotency keys, Maintenance due transitions, expiry processing, and Outbox consumer receipts prevent duplicate effects. A retry never rewrites prior Task or Job evidence.
-- **Migration Up / Down:** Legacy Protection backfill preserves IDs and release history; unprovable legacy ownership is mapped to an independent manual owner. Rollout must prevent an old Core from applying without seeing new Requests. Down refuses lossy multi-owner / custom-policy / active-owner states; it never selects one owner or silently releases Protection.
-- **Multiple Core schedulers:** PostgreSQL row predicates / locks and unique event keys make due transitions idempotent across Core instances. This is not a claim of full Core HA or external-device fencing.
-- **Future targets / Plugins:** Initial Resource-only targets use same-Tenant FKs. Each later target kind needs an explicit typed relation. Plugin owners and Tasks require Core-governed extension points, typed integrity, Policy checks, and Audit; plugins do not write directly to Core tables or invent owner IDs.
-- **Protection decision consistency:** UI summaries, previews, and final Operations guards use one evaluator and the same deny-monotonic aggregation. Only the post-Resource-lock, same-transaction Apply decision is authoritative for mutation.
+The Phase 3.2-D implementation is recorded on `codex/phase3-2-d-workplan-job`, based on `main` after PR #11 (`d96faf3`). Its current implementation surface is:
+
+- Migration `0021_workplan_job_integration` adds immutable `work_plan_task_jobs` execution links and tenant-scoped `job_resource_locks`. The link preserves one Job ID per Task execution number; Job Attempts remain owned by the Phase 3.1 Job tables. Down refuses while Task-to-Job links or Resource leases remain and restores the Phase 3.2-A Task transition guard.
+- `src/workplan_jobs.rs` owns enqueue / explicit retry, Job history queries, Task-to-Job relation validation, cancellation, Indeterminate reconciliation, and Task projection. Client retries create a new Job and a new immutable execution link. Repeated enqueue while the Task is Running returns its current Job.
+- Task Job routes are exposed under `/api/v1/work-plan-tasks/{task_id}/jobs`: `GET` lists executions, `POST` enqueues; `/retry` creates a new execution after a known failed or cancelled outcome; `/{job_id}/attempts` lists immutable Job Attempts; `/{job_id}/cancel` requests cooperative cancellation; and `/{job_id}/resolve` records an Indeterminate decision and evidence. WorkPlan and Job actions are checked separately and remain Resource-scoped.
+- The Outbox projection worker consumes only Job events linked to a WorkPlan Task. The consumer receipt, Task / WorkPlan version changes, Domain History and Audit writes share a transaction. Duplicate delivery does not rewrite an unchanged projection, and only the latest Task execution updates the Task projection.
+- Resource-targeted handlers must call `JobContext::begin_external_operation_for_resources`. It locks the WorkPlan and Task, validates the exact live Job lease, checks requester authorization for each WorkPlan target, recognizes an active Maintenance-owned Protection request for `maintenance:execute`, evaluates Effective Protection, checks active Operations Resource locks, acquires Job Resource leases, and records the external-start marker before committing. Generic external start is rejected for WorkPlan Jobs that have Resource targets.
+- Operations Apply / Verify / Rollback check active Job Resource leases while holding Resource row locks. Maintenance start / resume and manual Protection checks also observe active Job leases. Indeterminate or post-marker retry retains the Resource lease; explicit terminal reconciliation releases it, and an authorized replay transfers the lease to the next Job generation.
+- Core starts the Job Worker and Task projection worker with graceful shutdown and shares a single `JobRegistry` with the API. The current Core registry is intentionally empty because this branch contains no concrete production domain handler. Task enqueue fails closed until a handler for the Task kind is registered. The integration test uses an explicit fixture handler and does not imply production automation is enabled.
+- `src/workplans_integration_tests.rs` adds PostgreSQL integration coverage for duplicate enqueue, execution history, pre-effect failure, explicit retry, Resource-scoped external start, Task projection, and lock release. The test is ignored by default and requires the disposable PostgreSQL database configured by `MARRON_TEST_DATABASE_URL`.
 
 ## 15. Plugin, Chat/Calendar, and Core HA / Jam relationship
 
@@ -1094,8 +1107,8 @@ No persistent invariant required by Phase 3.2-A remains open. The implementation
 
 ### B. Must be implemented / tested in the corresponding follow-on slice
 
-1. Phase 3.2-C implements Maintenance and handover history with explicit new-assignee acceptance, emergency handover / end behavior, and the Policy action mapping in Section 6.
-2. Phase 3.2-D adds the Task-to-Job relation and closes the atomic Job Lease / Resource lock / Effective Protection / external-start boundary before enabling mutation-capable Automated Tasks. PR #6's foundation is already merged.
+1. Phase 3.2-C implemented and merged Maintenance and handover history with explicit new-assignee acceptance, emergency handover / end behavior, and the Policy action mapping in Section 6 (PR #11).
+2. Phase 3.2-D implements the Task-to-Job relation and atomic Job Lease / Resource lock / Effective Protection / external-start boundary on `codex/phase3-2-d-workplan-job`. Core still needs a concrete handler registration for any Task kind before that kind can be enqueued.
 
 ### C. May be decided during implementation or deferred to a future extension
 
@@ -1134,4 +1147,4 @@ Future extensions include:
 
 ---
 
-**Implementation status:** This document records the accepted design and implementation status by slice. Phase 3.2-A and 3.2-B are merged into `main`; Phase 3.2-C is implemented in `codex/phase3-maintenance` and awaits its Draft PR review / merge. Phase 3.2-D and later extensions remain unimplemented. A design or implementation record does not imply that deferred frontend, Job, Chat / Calendar, recurring, or non-Resource behavior exists.
+**Implementation status:** This document records the accepted design and implementation status by slice. Phase 3.2-A, 3.2-B, and 3.2-C are merged into `main` (PR #11 includes the Maintenance lifecycle). Phase 3.2-D implementation is on `codex/phase3-2-d-workplan-job`; compile / integration verification and Draft PR review remain. Core currently has no production Job handlers registered, and the existing Job foundation has no dedicated streaming log store. Chat / Calendar, recurring Maintenance, non-Resource targets, and other later extensions remain unimplemented.

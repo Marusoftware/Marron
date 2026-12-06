@@ -60,6 +60,7 @@ for test_name in \
   phase3_maintenance_migration_up_down_up_is_safe \
   phase3_maintenance_lifecycle_http_api_integration \
   phase3_workplan_protection_owners_http_api_integration \
-  phase3_workplan_start_and_attempt_guards_integration; do
+  phase3_workplan_start_and_attempt_guards_integration \
+  phase3_workplan_automated_job_lifecycle_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done

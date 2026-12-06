@@ -20,7 +20,7 @@ use crate::{
 pub const DEFAULT_POLICY_KEY: &str = "protection.default";
 pub const DEFAULT_POLICY_VERSION: i32 = 1;
 
-pub const PROTECTION_ACTIONS: [&str; 19] = [
+pub const PROTECTION_ACTIONS: [&str; 20] = [
     "discovery:read",
     "discovery:ingest",
     "devices:backup",
@@ -39,6 +39,7 @@ pub const PROTECTION_ACTIONS: [&str; 19] = [
     "operations:manual_change",
     "operations:auto_repair",
     "jobs:execute",
+    "maintenance:execute",
     "operations:protect",
 ];
 
@@ -64,6 +65,14 @@ pub fn default_policy_snapshot() -> JsonValue {
         "jobs:execute": "deny",
         "operations:protect": "allow"
     })
+}
+
+/// A Maintenance-owned Request enables only this dedicated execution path.
+/// Other active Protection owners remain part of the deny-monotonic aggregate.
+pub fn maintenance_policy_snapshot() -> JsonValue {
+    let mut snapshot = default_policy_snapshot();
+    snapshot["maintenance:execute"] = json!("allow");
+    snapshot
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -386,9 +395,15 @@ async fn ensure_no_operation_lock(
         vec![tenant_id.into(), resource_id.into()],
     )
     .await?;
-    if active.is_some() {
+    let active_job: Option<LegacyRequestId> = fetch_one(
+        db,
+        "SELECT job_id AS id FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at > clock_timestamp() LIMIT 1",
+        vec![tenant_id.into(), resource_id.into()],
+    )
+    .await?;
+    if active.is_some() || active_job.is_some() {
         return Err(OperationsError::Conflict(
-            "a Plan is currently operating on this Resource; Protection can start after it finishes",
+            "an Operation or Job is currently operating on this Resource; Protection can start after it finishes",
         ));
     }
     Ok(())
@@ -1213,12 +1228,30 @@ mod tests {
         let snapshot = default_policy_snapshot();
         assert_eq!(
             snapshot.as_object().unwrap().len(),
-            PROTECTION_ACTIONS.len()
+            PROTECTION_ACTIONS.len() - 1
         );
         assert!(
             PROTECTION_ACTIONS
                 .iter()
+                .filter(|action| **action != "maintenance:execute")
                 .all(|action| snapshot.get(action).is_some())
+        );
+        assert_eq!(
+            Effect::parse(
+                snapshot
+                    .get("maintenance:execute")
+                    .and_then(JsonValue::as_str)
+            ),
+            Effect::Deny,
+            "only a Maintenance-owned Request explicitly opts into maintenance:execute"
+        );
+        assert_eq!(
+            Effect::parse(
+                maintenance_policy_snapshot()
+                    .get("maintenance:execute")
+                    .and_then(JsonValue::as_str)
+            ),
+            Effect::Allow
         );
         assert_eq!(
             Effect::parse(snapshot.get("operations:apply").and_then(JsonValue::as_str)),

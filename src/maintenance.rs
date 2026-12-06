@@ -399,9 +399,15 @@ async fn ensure_no_operation_lock(
         vec![tenant_id.into(), resource_id.into()],
     )
     .await?;
-    if active.is_some() {
+    let active_job: Option<RequestId> = fetch_one(
+        db,
+        "SELECT job_id AS id FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at > clock_timestamp() LIMIT 1",
+        vec![tenant_id.into(), resource_id.into()],
+    )
+    .await?;
+    if active.is_some() || active_job.is_some() {
         return Err(MaintenanceError::Conflict(
-            "an Operation is running on this Resource; Maintenance can start after it finishes",
+            "an Operation or Job is running on this Resource; Maintenance can start after it finishes",
         ));
     }
     Ok(())
@@ -451,6 +457,7 @@ async fn validate_work_plan_target(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Event audit fields are deliberately explicit at each lifecycle call site.
 async fn append_event(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
@@ -672,11 +679,10 @@ pub async fn create_maintenance(
     execute(
         &tx,
         "INSERT INTO protection_requests (id,tenant_id,resource_id,protection_owner_id,protection_kind,policy_key,policy_version,policy_snapshot,reason,details,created_by_principal_id,effective_from,status) VALUES ($1,$2,$3,$4,'maintenance',$5,$6,$7,$8,$9,$10,clock_timestamp(),'pending_activation')",
-        vec![request_id.into(),context.tenant_id.into(),input.resource_id.into(),owner_id.into(),protection::DEFAULT_POLICY_KEY.into(),protection::DEFAULT_POLICY_VERSION.into(),protection::default_policy_snapshot().into(),protection_reason.clone().into(),details.into(),context.principal_id.into()],
+        vec![request_id.into(),context.tenant_id.into(),input.resource_id.into(),owner_id.into(),protection::DEFAULT_POLICY_KEY.into(),protection::DEFAULT_POLICY_VERSION.into(),protection::maintenance_policy_snapshot().into(),protection_reason.clone().into(),details.into(),context.principal_id.into()],
     ).await?;
     for principal_id in participants {
-        let _ =
-            ensure_participant_assignee(&tx, context.tenant_id, work_plan_id, principal_id).await?;
+        ensure_participant_assignee(&tx, context.tenant_id, work_plan_id, principal_id).await?;
         execute(
             &tx,
             "INSERT INTO maintenance_participants (tenant_id,maintenance_id,principal_id,added_by_principal_id) VALUES ($1,$2,$3,$4)",

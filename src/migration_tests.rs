@@ -58,6 +58,7 @@ mod tests {
                 "m20261204_000018_phase3_workplans",
                 "m20261206_000019_protection_multi_owner",
                 "m20261206_000020_phase3_maintenance",
+                "m20261206_000021_workplan_job_integration",
             ]
         );
     }
@@ -99,6 +100,17 @@ mod tests {
                 .is_some();
             assert!(exists, "Maintenance Up must create {table}");
         }
+        for table in ["work_plan_task_jobs", "job_resource_locks"] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after WorkPlan Job Up: {error}"))
+                .is_some();
+            assert!(exists, "WorkPlan Job Up must create {table}");
+        }
 
         let owner_index = db
             .query_one_raw(Statement::from_string(
@@ -123,6 +135,17 @@ mod tests {
             .expect("inspect Maintenance table after Down")
             .is_some();
         assert!(!after_down, "Maintenance Down must remove its tables");
+        for table in ["work_plan_task_jobs", "job_resource_locks"] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after WorkPlan Job Down: {error}"))
+                .is_some();
+            assert!(!exists, "WorkPlan Job Down must remove {table}");
+        }
 
         Migrator::up(&db, None)
             .await
@@ -139,6 +162,17 @@ mod tests {
             after_reapply,
             "Maintenance Up must be repeatable after an empty Down"
         );
+        for table in ["work_plan_task_jobs", "job_resource_locks"] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after WorkPlan Job re-Up: {error}"))
+                .is_some();
+            assert!(exists, "WorkPlan Job re-Up must recreate {table}");
+        }
     }
 
     #[tokio::test]
@@ -956,7 +990,7 @@ mod tests {
             "a Core without the new Request-model transaction marker cannot create an Operation Run after cutover"
         );
 
-        Migrator::down(&db, Some(2))
+        Migrator::down(&db, Some(3))
             .await
             .expect("Down projects all representable Requests back to legacy history");
         for (legacy_id, resource_id) in [
@@ -1073,7 +1107,7 @@ mod tests {
         tx.commit()
             .await
             .expect("commit second active Request Owner pair");
-        let down_refused = Migrator::down(&db, Some(2)).await;
+        let down_refused = Migrator::down(&db, Some(3)).await;
         assert!(
             down_refused.is_err(),
             "Down must refuse multiple effective Requests on one Resource"

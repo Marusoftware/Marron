@@ -224,11 +224,28 @@ pub fn router(db: DatabaseConnection) -> Router {
     )
 }
 
+#[cfg(test)]
 pub fn router_with_components(
     db: DatabaseConnection,
     adapters: AdapterRegistry,
     credential_vault: Option<Arc<CredentialVault>>,
     adapter_bridge: Arc<dyn OperationsAdapterBridge>,
+) -> Router {
+    router_with_components_and_job_registry(
+        db,
+        adapters,
+        credential_vault,
+        adapter_bridge,
+        crate::jobs::JobRegistry::new(),
+    )
+}
+
+pub fn router_with_components_and_job_registry(
+    db: DatabaseConnection,
+    adapters: AdapterRegistry,
+    credential_vault: Option<Arc<CredentialVault>>,
+    adapter_bridge: Arc<dyn OperationsAdapterBridge>,
+    job_registry: crate::jobs::JobRegistry,
 ) -> Router {
     let state = AppState {
         db,
@@ -554,7 +571,8 @@ pub fn router_with_components(
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let ipam_routes = crate::ipam_httpapi::router(state.db.clone());
-    let workplan_routes = crate::workplans_httpapi::router(state.db.clone());
+    let workplan_routes =
+        crate::workplans_httpapi::router_with_registry(state.db.clone(), job_registry);
     let maintenance_routes = crate::maintenance_httpapi::router(state.db.clone());
     Router::new()
         .route("/healthz", get(liveness))
