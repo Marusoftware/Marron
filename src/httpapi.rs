@@ -3991,6 +3991,9 @@ fn operations_api_error(error: operations::OperationsError) -> ApiError {
         operations::OperationsError::NotFound => {
             ApiError(StatusCode::NOT_FOUND, "Operations record not found".into())
         }
+        operations::OperationsError::PermissionDenied => {
+            ApiError(StatusCode::FORBIDDEN, "permission denied".into())
+        }
         operations::OperationsError::Conflict(message) => {
             ApiError(StatusCode::CONFLICT, message.into())
         }

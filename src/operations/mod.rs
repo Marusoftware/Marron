@@ -30,6 +30,7 @@ const MAX_PLAN_STEPS: usize = 500;
 pub enum OperationsError {
     Invalid(&'static str),
     NotFound,
+    PermissionDenied,
     Conflict(&'static str),
     Protected(Uuid, String),
     MissingCapability(String),
@@ -42,6 +43,7 @@ impl std::fmt::Display for OperationsError {
         match self {
             Self::Invalid(message) | Self::Conflict(message) => formatter.write_str(message),
             Self::NotFound => formatter.write_str("the requested Operations record was not found"),
+            Self::PermissionDenied => formatter.write_str("Policy denied the Protection operation"),
             Self::Protected(resource_id, reason) => {
                 write!(formatter, "resource {resource_id} is protected: {reason}")
             }

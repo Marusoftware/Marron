@@ -1,6 +1,6 @@
 # Phase 3.2 — WorkPlan, Maintenance, and Protection Design
 
-**Document status (2026-12-06):** Phase 3.2-A WorkPlan Core is merged into `main` by PR #8 (merge commit `0168f30`, PR branch HEAD `c4bf40e`). Phase 3.2-B Protection Multi-owner Registry is implemented on `codex/phase3-protection-multi-owner`; its Draft PR targets `codex/phase3-workplan-core`. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are merged. Phase 3.2-C Maintenance lifecycle and Phase 3.2-D Task-to-Job integration remain future work. Sections labelled Proposed describe only those follow-on slices or explicitly marked future contracts.
+**Document status (2026-12-06):** Phase 3.2-A WorkPlan Core is merged into `main` by PR #8 (merge commit `0168f30`, PR branch HEAD `c4bf40e`). Phase 3.2-B Protection Multi-owner Registry is implemented on `codex/phase3-protection-multi-owner-recovery`, based on `codex/phase3-workplan-core`; remote PR status is not recorded here. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are merged. Phase 3.2-C Maintenance lifecycle and Phase 3.2-D Task-to-Job integration remain future work. Sections labelled Proposed describe only those follow-on slices or explicitly marked future contracts.
 **Reviewed:** 2026-12-06
 **Main baseline:** `0168f304dd619e69d897ab7f5976a8ad22e3d9cf` (PR #8 merge; Phase 3.2-A WorkPlan Core included).
 **Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6) merged by `e0046b1`; PR [#7](https://github.com/Marusoftware/Marron/pull/7) and PR [#8](https://github.com/Marusoftware/Marron/pull/8) are also present in `main`.
@@ -35,15 +35,11 @@ The following are carried forward without changing their meaning:
 | Progress | Task-derived and manually adjusted progress are both supported. Their values remain separately observable in Hybrid mode. |
 | External systems | Chat and Calendar are future integrations. Marron Core remains the authoritative WorkPlan store and authorization boundary. |
 
-### 1.2 Proposed design choices
+### 1.2 Follow-on design choices
 
 | Decision | Recommendation | Reason |
 |---|---|---|
-| Initial Work Target persistence | Resource-only typed target relation; add other typed target relations when a real target kind is implemented. | Preserves tenant FK integrity without migrating every current entity into a universal registry. |
 | Future Work Target expansion | Explicit per-kind association tables and a discriminated API union. | Strong FKs and clear tenant boundaries; avoids arbitrary type/UUID references. |
-| Protection ownership | A typed Protection Owner Registry with explicit nullable FK columns and an XOR CHECK. | Supports multiple owners and database-enforced references without a free polymorphic FK. |
-| Effective Protection | Aggregate active Requests at read time; no materialized cache in the first release. | Apply must consult current requests transactionally. |
-| Policy aggregation | Deny is monotonic: any active Request that denies an action makes the aggregate deny that action. | A less restrictive Request cannot weaken another owner's restriction. |
 | Hybrid progress | Display Task progress and Manual progress side by side. Do not persist a combined value initially. | Avoids an arbitrary formula becoming an apparent source of truth. |
 | Maintenance confirmation | One designated responsible assignee confirms; the actor and time are immutable history. | Makes accountability clear without adding a fixed authorization role. |
 | Late confirmation | Keep an overdue reservation in confirmation-pending until explicitly rescheduled, cancelled, or started with authorization. | A timer must never silently activate or discard a maintenance window. |
@@ -67,7 +63,7 @@ The current `main` includes Phase 3.2-A WorkPlan Core (migration `0018`), in add
 
 Migration 0010 creates resource_protections with Tenant and Resource identity, kind (human_work or maintenance), reason/details, creator, start and optional expiry timestamps, and release actor/time/kind.
 
-The partial unique index resource_protections_one_active_per_resource_idx permits at most one active Protection row for a Resource. Consequently, two WorkPlans cannot independently protect the same Resource under the current schema.
+The partial unique index `resource_protections_one_active_per_resource_idx` describes the original Phase 2 limitation: it permits at most one active legacy Protection row per Resource. Migration `0019` introduces the multi-owner Request model on the Phase 3.2-B branch; after the authority switch, overlapping owner Requests are represented in `protection_requests` and `resource_protections` is read-only compatibility history.
 
 The Phase 2 baseline Operations code had several relevant safety checks, which Phase 3.2-B preserves and extends:
 
@@ -569,7 +565,7 @@ This path must not bypass an active Operation Run lock. If an operation is curre
 
 Protection Request is an independently owned request for a Resource. Multiple active Requests may coexist on one Resource.
 
-Proposed protection_requests fields:
+The implemented `protection_requests` fields are:
 
 - id, tenant_id, resource_id;
 - protection_owner_id;
@@ -604,7 +600,7 @@ The Owner Registry root set is closed to `work_plan`, `maintenance`, and `manual
 
 Normal lifecycle operations never physically delete Owner Registry or Request records. WorkPlan archive, Principal disablement, release, expiry, and revocation do not cascade-delete them. The system has no default hard-delete retention period. A future tenant retention / legal-erasure process must export or otherwise preserve required audit evidence, confirm there are no active Requests or unresolved owner obligations, and delete the reciprocal pair in one separately authorized transaction. A deferred parity trigger rejects deletion of only one side. The existing Audit Event remains append-only.
 
-Proposed `protection_request_owners` fields:
+The implemented `protection_request_owners` fields are:
 
 - `tenant_id NOT NULL, id, protection_request_id NOT NULL, owner_kind TEXT NOT NULL`;
 - nullable `work_plan_id, maintenance_owner_root_id, manual_protection_source_id`;
@@ -623,7 +619,7 @@ CHECK (
   OR
   (owner_kind = 'maintenance'
     AND work_plan_id IS NULL
-    AND maintenance_id IS NOT NULL
+    AND maintenance_owner_root_id IS NOT NULL
     AND manual_protection_source_id IS NULL)
   OR
   (owner_kind = 'manual'
@@ -832,17 +828,14 @@ All commands that may be retried by a client should accept an idempotency key or
 
 ### 10.1 Policy boundary
 
-Reuse the existing default-deny Policy engine. Candidate action names include:
+Reuse the existing default-deny Policy engine. The Phase 3.2-B Protection routes use these existing Policy actions:
 
-- workplans:read, workplans:write, workplans:assign, workplans:start, workplans:suspend, workplans:resume, workplans:complete, workplans:complete_override;
-- workplans:task_start, workplans:task_update, workplans:task_verify, workplans:task_skip, workplans:task_skip_required;
-- workplans:protection, for the implemented Request create / activate / release / close-out routes;
-- maintenance:read, maintenance:schedule, maintenance:start, maintenance:start_immediately, maintenance:handover, maintenance:end;
-- operations:protect, operations:protection_release, and a separately reviewed operations:protection_override.
+- `workplans:protection` authorizes WorkPlan-owned Request creation, activation, release, and close-out. The service rechecks it inside the owner / Resource transaction against every WorkPlan target.
+- `operations:protect` authorizes Protection changes for each affected Resource. The service rechecks it inside the same transaction after acquiring the Resource row locks.
 
-For Phase 3.2-A, the implemented action set is limited to `workplans:read`, `workplans:write`, `workplans:assign`, `workplans:plan`, `workplans:start`, `workplans:suspend`, `workplans:resume`, `workplans:fail`, `workplans:cancel`, `workplans:complete`, `workplans:complete_override`, `workplans:task_start`, `workplans:task_complete`, `workplans:task_verify`, `workplans:task_skip`, `workplans:task_skip_required`, `workplans:task_skip_required_approve`, `workplans:task_reopen`, `workplans:task_resolve`, and `workplans:progress`. These are Policy action strings, not roles. WorkPlan assignments never grant any of these permissions. Requests derive Tenant / Principal only from `AuthContext`; bodies cannot supply authority-bearing identity fields.
+Phase 3.2-A implements `workplans:read`, `workplans:write`, `workplans:assign`, `workplans:plan`, `workplans:start`, `workplans:suspend`, `workplans:resume`, `workplans:fail`, `workplans:cancel`, `workplans:complete`, `workplans:complete_override`, `workplans:task_start`, `workplans:task_complete`, `workplans:task_verify`, `workplans:task_skip`, `workplans:task_skip_required`, `workplans:task_skip_required_approve`, `workplans:task_reopen`, `workplans:task_resolve`, and `workplans:progress`. Phase 3.2-B adds the `workplans:protection` action use described above. These are Policy action strings, not roles. WorkPlan assignments never grant permissions. Requests derive Tenant / Principal only from `AuthContext`; bodies cannot supply authority-bearing identity fields.
 
-These are Proposed action identifiers, not fixed roles. Policy can scope actions to a Tenant or Resource under the existing model. WorkPlan-specific assignments determine workflow responsibility but never grant permissions by themselves.
+Phase 3.2-C will add the Maintenance lifecycle actions (`maintenance:read`, `maintenance:schedule`, `maintenance:start`, `maintenance:start_immediately`, `maintenance:handover`, and `maintenance:end`). `operations:protection_release` and a separately reviewed `operations:protection_override` remain future Policy decisions; the current manual Protection API uses `operations:protect` and does not provide an override path. Policy actions are not fixed roles. WorkPlan assignments determine workflow responsibility but never grant permissions by themselves.
 
 **Phase 3.2-A multi-Resource authorization contract:** a WorkPlan action on a WorkPlan with Resource targets is evaluated against every target Resource. Every target must authorize the action; a missing Allow on any target is default-deny. Tenant-wide Allows apply to each target, but a Deny scoped to any one target (or a Tenant-wide Deny) denies the whole operation and cannot be overridden by another Allow. A WorkPlan with no Resource targets is evaluated at Tenant scope. Adding a target checks the requested action against all existing targets and the new Resource before the target is persisted. Collection operations such as `GET /api/v1/work-plans`, which have no single WorkPlan / Resource context and may disclose multiple plans, require the Tenant-scoped action. Individual WorkPlan operations and Task / Attempt / Evidence routes resolve their parent WorkPlan and evaluate against all of its Resource targets.
 
@@ -925,7 +918,7 @@ The additive migration is implemented in `migrations/0019_protection_multi_owner
 
 1. Phase 3.2-A adds WorkPlans, assignments, Resource targets, Tasks, Task dependency edges, append-only Task attempts, progress history, and domain history. Phase 3.2-B adds typed Protection Owner Registry and Request records plus the minimal Maintenance owner identity anchor; Maintenance lifecycle and schedule / handover tables remain Phase 3.2-C.
 2. Migration `0019` defines reciprocal non-null same-Tenant FKs, unique cardinality on both sides, `DEFERRABLE INITIALLY DEFERRED` pair checks, Resource parity, typed discriminator checks, manual-source owner parity, and immutable history guards.
-3. Add indexes for Tenant + status + updated time, Resource target lookup, assignee/time overlap, Task ordering/dependencies, and active Protection lookup.
+3. Migration `0018` adds WorkPlan / Task lookup and ordering indexes. Migration `0019` adds active Protection and close-out indexes for Tenant, Resource, owner, and Request lookups.
 4. Backfill every resource_protections row, including released history, into the new Protection Request model. Preserve the original UUID where possible and copy original creator, timestamps, reason/details, expiry, release actor/time/kind. Unless a durable same-Tenant WorkPlan / Maintenance owner can be proven, migrate a legacy row to an independent manual owner; never infer ownership from the legacy `kind` label alone.
 5. `legacy_protection_request_mappings` uniquely maps both each legacy Protection UUID and each new Request; the original UUID is retained for the backfill.
 6. A database trigger mirrors legacy writes into Request / Owner / Manual Source while `authority='legacy'`. After the switch to `requests`, legacy writes are rejected and an Operation Run trigger rejects any Core transaction without the new Request-model marker.
@@ -972,7 +965,7 @@ Do not add a Task-to-Job FK in migrations `0018` or `0019`. Phase 3.2-D may add 
 
 ## 13. Test strategy
 
-Implemented test coverage includes Protection snapshot / aggregation unit tests, a PostgreSQL migration test for legacy backfill / UUID and history preservation / expiry / compatibility barrier / Down and re-Up, and a WorkPlan HTTP integration test for overlapping owners, independent Resource Requests, activation, owner-scoped release, close-out, and generic DELETE rejection. PostgreSQL tests are registered in `scripts/test-integration.sh`; the test results are recorded with this implementation PR.
+Implemented test coverage includes Protection snapshot / aggregation unit tests, a PostgreSQL migration test for legacy backfill / UUID and history preservation / expiry / compatibility barrier / Down and re-Up, Operations Apply race coverage, and a WorkPlan HTTP integration test for overlapping owners, independent Resource Requests, activation, owner-scoped release, close-out, and generic DELETE rejection. PostgreSQL tests are registered in `scripts/test-integration.sh`. This status records implemented test coverage, not a claim that the tests were run in this continuation.
 
 ### 13.1 Database and Tenant integrity
 
@@ -1085,10 +1078,8 @@ No persistent invariant required by Phase 3.2-A remains open. The implementation
 
 ### B. Must be implemented / tested in the corresponding follow-on slice
 
-1. Phase 3.2-B implements the reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, history retention, and the shared Effective Protection evaluator described in Section 7.
-2. Phase 3.2-B implements the versioned immutable action snapshot, deny-monotonic aggregation, owner-scoped release, legacy backfill, compatibility deployment barrier, and non-lossy Down refusal. The design decisions and closed owner / action catalogues are fixed above; exact SQL, rollout tooling, and race tests belong to 3.2-B.
-3. Phase 3.2-C implements Maintenance and handover history with explicit new-assignee acceptance, emergency handover / end behavior, and the Policy action mapping in Section 6.
-4. Phase 3.2-D adds the Task-to-Job relation and closes the atomic Job Lease / Resource lock / Effective Protection / external-start boundary before enabling mutation-capable Automated Tasks. PR #6's foundation is already merged.
+1. Phase 3.2-C implements Maintenance and handover history with explicit new-assignee acceptance, emergency handover / end behavior, and the Policy action mapping in Section 6.
+2. Phase 3.2-D adds the Task-to-Job relation and closes the atomic Job Lease / Resource lock / Effective Protection / external-start boundary before enabling mutation-capable Automated Tasks. PR #6's foundation is already merged.
 
 ### C. May be decided during implementation or deferred to a future extension
 

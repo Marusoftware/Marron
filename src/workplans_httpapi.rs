@@ -330,6 +330,9 @@ fn protection_api_error(error: OperationsError) -> ApiError {
             StatusCode::NOT_FOUND,
             "Protection Request not found in this Tenant or WorkPlan".into(),
         ),
+        OperationsError::PermissionDenied => {
+            ApiError(StatusCode::FORBIDDEN, "permission denied".into())
+        }
         OperationsError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
         OperationsError::Protected(resource_id, reason) => ApiError(
             StatusCode::CONFLICT,

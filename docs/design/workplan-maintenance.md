@@ -46,11 +46,11 @@ Accepted requirements must not be described as implemented functionality.
 
 The Phase 2 implementation carried into `main` contains Operations Plan, Preview, digest-bound Approval, Apply, Verify, Rollback, operation Runs, per-Resource execution locks, Adapter integration, and Resource Protection.
 
-Migration `0010_operations.sql` creates `resource_protections`. Each record has a Tenant and Resource, a `human_work` or `maintenance` kind, reason/details, creator and start time, optional expiry, and release attribution. The partial unique index `resource_protections_one_active_per_resource_idx` allows at most one active record per Resource.
+Migration `0010_operations.sql` created the original `resource_protections` model. At that stage, its partial unique index allowed at most one active row per Resource. Phase 3.2-B adds migration `0019_protection_multi_owner.sql` with one typed Owner Registry and one immutable-policy Protection Request per owner/resource pair, allowing independent owners to protect the same Resource concurrently. Every legacy row, including released history, is backfilled as an independent manual owner; its old `kind` value is preserved as data and is not used to infer a WorkPlan or Maintenance owner. The old table remains a compatibility source during rollout, is mirrored transactionally while `authority='legacy'`, and becomes read-only after the one-way authority switch. The Request model is the authority after cutover.
 
 The Operations implementation checks Protection during Plan creation and Preview and checks it again while acquiring the run and Resource locks for Apply, Verify, and Rollback. Protection creation locks the Resource and refuses to start while an unexpired Operation run lock exists. Protection creation/release write append-only Audit Events.
 
-This schema cannot represent independent simultaneous requests from two WorkPlans. It must be evolved before overlapping WorkPlans can independently protect the same Resource. Removing the unique index by itself would be unsafe: Operations needs a well-defined aggregate and transaction boundary.
+The original schema could not represent independent simultaneous requests from two WorkPlans. Migration `0019` supplies the aggregate and transaction boundary; removing the old unique index alone would not have been sufficient. The implementation is on the Phase 3.2-B feature branch pending its review and rollout.
 
 ### 3.2 Other existing domain models
 
@@ -122,19 +122,19 @@ At the planned time, a due transition moves the record to confirmation-pending a
 
 **Proposed:** one designated responsible assignee confirms. If that person changes before activation, invalidate the pending confirmation and require the newly responsible assignee to confirm. An overdue reservation remains pending until explicitly confirmed, rescheduled, or closed; no automatic expiry window is selected initially. An authorized emergency immediate-start path records a reason and actor and still checks Operation locks. During Active Maintenance, a Policy-authorized assignment change becomes effective only after the new responsible assignee explicitly accepts. A pending handover leaves the former responsible person accountable; if disabled, another Resource-scoped `maintenance:end`-authorized Principal may close Maintenance with reason and Audit, or initiate an emergency handover that the new person must accept. WorkPlan completion / close-out is blocked while an Active / Interrupted Maintenance handover remains pending. Maintenance may end before its parent WorkPlan completes.
 
-## 7. Proposed Protection Request and Effective Protection
+## 7. Protection Request and Effective Protection
 
 ### 7.1 Request ownership and identity
 
 A Protection Request is an independently owned request for one Resource, with Tenant, Resource, owner, kind/policy snapshot, reason/details, creator, effective/expiry times, release attribution, state, and timestamps.
 
-**Proposed owner design:** exactly one typed Owner Registry row per Protection Request (1:1), not one registry row per WorkPlan. A WorkPlan protecting several Resources gets one Owner Registry row / Request per Resource. The Request has a non-null same-Tenant composite FK to the Owner Registry and `UNIQUE (tenant_id, protection_owner_id)`; deferred constraint triggers on both tables reject either half of an orphan pair. A CHECK couples non-null `owner_kind` to exactly one populated typed FK (WorkPlan, Maintenance, or manual source), with composite same-Tenant FKs and ON DELETE RESTRICT. A single manual source may group multiple Requests, but still has one registry row per Request. Never use free `owner_type + owner_id`. Additional owner kinds require a Core migration.
+**Implemented in Phase 3.2-B:** exactly one typed Owner Registry row per Protection Request (1:1), not one registry row per WorkPlan. A WorkPlan protecting several Resources gets one Owner Registry row / Request per Resource. The Request has a non-null same-Tenant composite FK to the Owner Registry and `UNIQUE (tenant_id, protection_owner_id)`; deferred constraint triggers on both tables reject either half of an orphan pair. A CHECK couples non-null `owner_kind` to exactly one populated typed FK (WorkPlan, Maintenance identity anchor, or manual source), with composite same-Tenant FKs and ON DELETE RESTRICT. A single manual source may group multiple Requests, but still has one registry row per Request. Never use free `owner_type + owner_id`. Additional owner kinds require a Core migration.
 
 ### 7.2 Effective Protection
 
 Effective Protection is a Resource-level projection over all currently active, effective, non-expired Requests. A Request is effective only when its start time has arrived and its expiry has not passed, using PostgreSQL time.
 
-**Proposed aggregation rule:** evaluate each action independently. Any active request that denies an action makes the aggregate deny it; otherwise any warning makes it warn; only when no request restricts the action is it allowed. A less restrictive request cannot weaken another owner's restriction.
+**Implemented aggregation rule:** evaluate each action independently. Any active request that denies an action makes the aggregate deny it; otherwise any warning makes it warn; only when no request restricts the action is it allowed. A less restrictive request cannot weaken another owner's restriction.
 
 Do not persist a materialized Effective Protection row in the first release. Read current Requests in the authoritative transaction. Any later cache is advisory for display only; Apply always checks current Requests under the Resource lock.
 
@@ -155,7 +155,7 @@ The `None / Soft / Strict / Custom` vocabulary is not Accepted. Policy snapshots
 
 ### 7.4 Concurrency and Operations safety
 
-Use one PostgreSQL Resource row lock as the serialization gate for Protection create / activate / release, Maintenance start / end, WorkPlan close-out, and Operations. Lock multi-Resource sets in ascending UUID order. The proposed global order is WorkPlan -> Maintenance -> Task / dependency -> Operations Plan -> Job / Attempt lease -> Resource -> Protection Owner Registry -> Protection Request -> Operation Run / persisted Operations Resource lock. Use READ COMMITTED, read Effective Protection in a fresh statement after the Resource lock, and use PostgreSQL `clock_timestamp()` for expiry.
+Use one PostgreSQL Resource row lock as the serialization gate for Protection create / activate / release, Maintenance start / end, WorkPlan close-out, and Operations. Lock multi-Resource sets in ascending UUID order. The cross-domain lock order is WorkPlan -> Maintenance -> Task / dependency -> Operations Plan -> Job / Attempt lease -> Resource -> Protection Owner Registry -> Protection Request -> Operation Run / persisted Operations Resource lock. Use READ COMMITTED, read Effective Protection in a fresh statement after the Resource lock, and use PostgreSQL `clock_timestamp()` for expiry. Phase 3.2-B implements and uses the applicable Protection / Operations portion of this order.
 
 Operations Plan creation locks its targets before checking Protection; Preview locks Plan then Resources; Apply / Verify / Rollback lock Plan then Resources and use the same authoritative Effective Protection evaluator before acquiring Operation Run / persisted Resource-lock records. If Protection wins the Resource lock, Apply waits and then denies; if Apply wins, it commits the Resource lock and subsequent Protection creation conflicts. No Adapter / external API runs inside the transaction. Retry deadlock / serialization failures at most three times with the same idempotency key, only before any external start.
 
@@ -178,9 +178,9 @@ Keep three concepts separate:
 
 Reuse existing default-deny Policy and Resource-scoped actions. Creator, assignee, responsible person, and approver are business attributes, not fixed global roles; assignment does not grant permission. Inbound Plugin / Chat / Calendar actions become authenticated Marron commands and pass the same Tenant and Policy checks. Plugins receive no direct Core database access.
 
-## 10. Migration and compatibility direction
+## 10. Migration and compatibility
 
-No migration is approved by this document. Before enabling new WorkPlan protection:
+Phase 3.2-B implements migration `0019` and the compatibility boundary. Before enabling Request authority in a deployment:
 
 1. Add new records and typed ownership structures additively.
 2. Backfill every legacy Protection row, preserving UUID, creator, reason, timestamps, expiry, release history, and release kind.
@@ -196,7 +196,7 @@ Down migration must refuse to proceed if requests are not representable in the o
 | Slice | Scope | Dependency |
 |---|---|---|
 | 3.2-A | WorkPlan core, Resource targets, assignments, Task DAG, lifecycle, progress, history, Policy/Audit, basic API. Automated Tasks remain non-executable. | Implemented on `main` by merged PR #8 (`0168f30`). |
-| 3.2-B | Protection owner/request schema, legacy backfill and compatibility barrier, Effective Protection service, Operations guard integration, concurrency tests. | Implemented on `codex/phase3-protection-multi-owner`; Draft PR targets the Phase 3.2-A branch. |
+| 3.2-B | Protection owner/request schema, legacy backfill and compatibility barrier, Effective Protection service, Operations guard integration, concurrency tests. | Implemented on `codex/phase3-protection-multi-owner-recovery`, based on `codex/phase3-workplan-core`; remote PR status is not recorded here. |
 | 3.2-C | Maintenance lifecycle, confirmation, emergency start, schedule history, conflict warnings, Protection integration. | 3.2-B. |
 | 3.2-D | Job-backed Automated Tasks, Task-to-Job relation, Outbox projection, Indeterminate handling, atomic Job/Protection start boundary. | PR #6 foundation is merged; 3.2-A/B are available. |
 | 3.2-E | Chat/Calendar, Plugin connectors, non-Resource target relations, richer evidence. | Relevant Plugin and target contracts. |
@@ -250,4 +250,4 @@ The first release continues to omit a combined Hybrid progress number and automa
 
 ---
 
-**Implementation warning:** The accepted policies and proposed design do not mean the feature exists. WorkPlan, Task, Maintenance, Protection Request ownership/aggregation, conflict detection, Job handlers, and their APIs remain unimplemented on `main`.
+**Implementation status:** Phase 3.2-A WorkPlan and Task Core is merged into `main` by PR #8. Phase 3.2-B Protection Request ownership / aggregation is implemented on its feature branch and awaits review / merge. Maintenance lifecycle (3.2-C), conflict detection, and WorkPlan Job handlers (3.2-D) are not implemented on `main`.

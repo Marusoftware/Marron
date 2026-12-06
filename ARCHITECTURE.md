@@ -86,7 +86,7 @@ Backup and restore use PostgreSQL logical dumps including schema and migration h
 
 ## WorkPlan, Maintenance, and Protection design
 
-The internal design records are [WorkPlan and Maintenance Design](docs/design/workplan-maintenance.md) and [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](docs/design/phase3-workplan-maintenance.md). Phase 3.2-A WorkPlan Core is implemented on `codex/phase3-workplan-core`; Phase 3.2-B Protection Multi-owner Registry is implemented on `codex/phase3-protection-multi-owner`. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are merged. The status of the current Phase 3.2-B Draft PR is tracked on its GitHub branch.
+The internal design records are [WorkPlan and Maintenance Design](docs/design/workplan-maintenance.md) and [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](docs/design/phase3-workplan-maintenance.md). Phase 3.2-A WorkPlan Core is implemented on `codex/phase3-workplan-core`; Phase 3.2-B Protection Multi-owner Registry is implemented on `codex/phase3-protection-multi-owner-recovery`. PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are merged. Phase 3.2-B remote PR status must be confirmed during publication; the implementation branch contains the work described below.
 
 Migration `0019` adds the typed `protection_request_owners`, immutable-snapshot `protection_requests`, and `manual_protection_sources` registry. Each Request has one Owner Registry row. A manual source may group multiple Resource Requests, while WorkPlan and Maintenance ownership are typed same-Tenant FKs. The `maintenance_owner_roots` table is a minimal identity anchor for Phase 3.2-C; no Maintenance schedule or lifecycle is implemented in 3.2-B.
 

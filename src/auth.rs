@@ -540,7 +540,7 @@ pub async fn reset_user_password(
 }
 
 pub async fn authorize(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     context: &AuthContext,
     action: &str,
     resource_id: Option<Uuid>,

@@ -394,6 +394,51 @@ async fn ensure_no_operation_lock(
     Ok(())
 }
 
+async fn require_policy_action(
+    db: &impl ConnectionTrait,
+    context: &AuthContext,
+    action: &str,
+    resource_ids: &[Uuid],
+) -> Result<(), OperationsError> {
+    if resource_ids.is_empty() {
+        return if auth::authorize(db, context, action, None).await? {
+            Ok(())
+        } else {
+            Err(OperationsError::PermissionDenied)
+        };
+    }
+    for resource_id in resource_ids {
+        if !auth::authorize(db, context, action, Some(*resource_id)).await? {
+            return Err(OperationsError::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
+async fn require_work_plan_protection_policy(
+    db: &impl ConnectionTrait,
+    context: &AuthContext,
+    work_plan_id: Uuid,
+    protected_resource_ids: &[Uuid],
+) -> Result<(), OperationsError> {
+    #[derive(FromQueryResult)]
+    struct TargetResource {
+        resource_id: Uuid,
+    }
+    let targets: Vec<TargetResource> = fetch_all(
+        db,
+        "SELECT resource_id FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id",
+        vec![context.tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    let target_ids = targets
+        .into_iter()
+        .map(|target| target.resource_id)
+        .collect::<Vec<_>>();
+    require_policy_action(db, context, "workplans:protection", &target_ids).await?;
+    require_policy_action(db, context, "operations:protect", protected_resource_ids).await
+}
+
 pub async fn create_manual_protection(
     db: &DatabaseConnection,
     tenant_id: Uuid,
@@ -658,6 +703,7 @@ pub async fn create_work_plan_request(
         ));
     }
     lock_resource(&tx, context.tenant_id, input.resource_id).await?;
+    require_work_plan_protection_policy(&tx, context, work_plan_id, &[input.resource_id]).await?;
     ensure_no_operation_lock(&tx, context.tenant_id, input.resource_id).await?;
     let request_id = Uuid::new_v4();
     let owner_id = Uuid::new_v4();
@@ -697,6 +743,7 @@ pub async fn activate_work_plan_request(
         return Err(OperationsError::NotFound);
     };
     lock_resource(&tx, context.tenant_id, resource.id).await?;
+    require_work_plan_protection_policy(&tx, context, work_plan_id, &[resource.id]).await?;
     if authority(&tx).await? != "requests" {
         return Err(OperationsError::Conflict(
             "Protection Request authority has not been enabled",
@@ -762,6 +809,7 @@ pub async fn release_work_plan_request(
         return Err(OperationsError::NotFound);
     };
     lock_resource(&tx, context.tenant_id, resource.id).await?;
+    require_work_plan_protection_policy(&tx, context, work_plan_id, &[resource.id]).await?;
     let updated=execute(&tx,"UPDATE protection_requests SET status='released',released_by_principal_id=$3,released_at=clock_timestamp(),release_kind='manual',release_reason=$4,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status IN ('active','pending_activation')",vec![context.tenant_id.into(),request_id.into(),context.principal_id.into(),reason.clone().into()]).await?;
     if updated.rows_affected() == 0 {
         tx.rollback().await?;
@@ -861,6 +909,7 @@ pub async fn close_out_work_plan_requests(
     for resource_id in &resource_ids {
         lock_resource(&tx, context.tenant_id, *resource_id).await?;
     }
+    require_work_plan_protection_policy(&tx, context, work_plan_id, &resource_ids).await?;
     let by_id = rows
         .iter()
         .map(|row| (row.request_id, row))
