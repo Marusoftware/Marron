@@ -151,9 +151,11 @@ Map group access uses the existing `maps:read` and `maps:write` actions.
 ## Persistence boundaries
 
 - `operation_*` tables hold Plan, step, approval, run, and execution lock data.
-- `resource_protections` protects a shared Resource while a human is working or
-  while maintenance is in progress. Expiry is recorded separately from manual
-  release.
+- `protection_requests` and `protection_request_owners` hold the canonical
+  owner-scoped Protection state after the Phase 3.2-B authority switch.
+  `manual_protection_sources` groups independent manual requests. The legacy
+  `resource_protections` table is mirrored during compatibility rollout and
+  becomes read-only after cutover; it is no longer the authoritative model.
 - `map_groups` and `map_group_members` hold view-scoped visual grouping only.
 - Existing `map_view_layout_items` continues to own coordinates. Coordinates
   are never written into Resource, Interface, VLAN, Port, or Connection records.

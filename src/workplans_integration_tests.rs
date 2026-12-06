@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{
     auth::{self, CreatePolicyRule},
     entities::{local_user, principal, tenant},
+    httpapi,
     migration::Migrator,
     workplans_httpapi,
 };
@@ -1709,7 +1710,7 @@ async fn phase3_workplan_http_api_integration() {
         "expected transactional WorkPlan Audit records"
     );
 
-    let down_is_blocked = Migrator::down(&db, Some(1)).await;
+    let down_is_blocked = Migrator::down(&db, Some(2)).await;
     assert!(
         down_is_blocked.is_err(),
         "Down must refuse while WorkPlan data exists"
@@ -1759,9 +1760,9 @@ async fn phase3_workplan_migration_up_down_up_is_safe() {
     Migrator::up(&scoped_db, None)
         .await
         .expect("migrate isolated schema up");
-    Migrator::down(&scoped_db, Some(1))
+    Migrator::down(&scoped_db, Some(2))
         .await
-        .expect("empty WorkPlan migration can roll back safely");
+        .expect("empty Protection and WorkPlan migrations can roll back safely");
     let removed = scoped_db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -1793,4 +1794,323 @@ async fn phase3_workplan_migration_up_down_up_is_safe() {
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .expect("remove isolated migration test schema");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to the disposable integration PostgreSQL database"]
+async fn phase3_workplan_protection_owners_http_api_integration() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect WorkPlan Protection integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations including Protection Multi-owner Registry");
+
+    let owner = create_identity(&db, None, "protection-owners").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:protection",
+            "operations:protect",
+            "operations:read",
+        ],
+    )
+    .await;
+    let workplans_app = workplans_httpapi::router(db.clone());
+    let operations_app = httpapi::router(db.clone());
+    let resource_one = Uuid::new_v4();
+    let resource_two = Uuid::new_v4();
+    for (id, name) in [
+        (resource_one, "shared-resource-one"),
+        (resource_two, "shared-resource-two"),
+    ] {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server',$3)",
+            vec![id.into(), owner.tenant_id.into(), name.into()],
+        ))
+        .await
+        .expect("create WorkPlan Protection test Resource");
+    }
+
+    // WorkPlan A owns Requests on two Resources, while WorkPlan B independently
+    // owns another Request on the first Resource.
+    let (plan_a, plan_a_version) =
+        create_targeted_work_plan(&workplans_app, &owner, resource_one, "Protection owner A").await;
+    let add_second_target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/targets"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":plan_a_version,
+            "resource_id":resource_two,
+            "target_role":"target"
+        })),
+    )
+    .await;
+    assert_eq!(add_second_target.status(), StatusCode::CREATED);
+    let (plan_b, plan_b_version) =
+        create_targeted_work_plan(&workplans_app, &owner, resource_one, "Protection owner B").await;
+
+    for (work_plan_id, version) in [(plan_a, plan_a_version + 1), (plan_b, plan_b_version)] {
+        let planned = request(
+            &workplans_app,
+            Method::POST,
+            &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+            Some(&owner.token),
+            Some(json!({"expected_version":version})),
+        )
+        .await;
+        assert_eq!(planned.status(), StatusCode::OK);
+        let planned = json_body(planned).await;
+        assert_eq!(planned["status"], "planned");
+        let planned_version = planned["version"].as_i64().unwrap();
+        let started = request(
+            &workplans_app,
+            Method::POST,
+            &format!("/api/v1/work-plans/{work_plan_id}/start"),
+            Some(&owner.token),
+            Some(json!({"expected_version":planned_version,"reason":"manual field work starts"})),
+        )
+        .await;
+        assert_eq!(started.status(), StatusCode::OK);
+        assert_eq!(json_body(started).await["status"], "in_progress");
+    }
+
+    let create_request = |resource_id: Uuid, reason: &'static str| {
+        json!({
+            "resource_id":resource_id,
+            "protection_kind":"human_work",
+            "reason":reason
+        })
+    };
+    let created_a1 = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests"),
+        Some(&owner.token),
+        Some(create_request(resource_one, "WorkPlan A field work")),
+    )
+    .await;
+    assert_eq!(created_a1.status(), StatusCode::CREATED);
+    let request_a1 = json_body(created_a1).await;
+    let request_a1_id = Uuid::parse_str(request_a1["id"].as_str().unwrap()).unwrap();
+    assert_eq!(request_a1["status"], "pending_activation");
+    assert_eq!(request_a1["owner_kind"], "work_plan");
+    assert_eq!(request_a1["owner_work_plan_id"], plan_a.to_string());
+
+    let created_a2 = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests"),
+        Some(&owner.token),
+        Some(create_request(resource_two, "WorkPlan A second target")),
+    )
+    .await;
+    assert_eq!(created_a2.status(), StatusCode::CREATED);
+    let request_a2 = json_body(created_a2).await;
+    let request_a2_id = Uuid::parse_str(request_a2["id"].as_str().unwrap()).unwrap();
+
+    let created_b1 = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_b}/protection-requests"),
+        Some(&owner.token),
+        Some(create_request(resource_one, "WorkPlan B independent work")),
+    )
+    .await;
+    assert_eq!(created_b1.status(), StatusCode::CREATED);
+    let request_b1 = json_body(created_b1).await;
+    let request_b1_id = Uuid::parse_str(request_b1["id"].as_str().unwrap()).unwrap();
+    assert_ne!(request_a1_id, request_b1_id);
+    assert_eq!(request_b1["owner_work_plan_id"], plan_b.to_string());
+
+    let premature_activation = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/{request_a1_id}/activate"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        premature_activation.status(),
+        StatusCode::CONFLICT,
+        "pending WorkPlan Requests cannot become effective until all Core instances have crossed the DB compatibility barrier"
+    );
+
+    db.execute_unprepared(
+        "UPDATE protection_migration_control SET authority='requests' WHERE singleton=true",
+    )
+    .await
+    .expect("switch test Tenant to Request authority after its single Core instance is current");
+    for (work_plan_id, request_id) in [
+        (plan_a, request_a1_id),
+        (plan_a, request_a2_id),
+        (plan_b, request_b1_id),
+    ] {
+        let activated = request(
+            &workplans_app,
+            Method::POST,
+            &format!("/api/v1/work-plans/{work_plan_id}/protection-requests/{request_id}/activate"),
+            Some(&owner.token),
+            None,
+        )
+        .await;
+        assert_eq!(activated.status(), StatusCode::OK);
+        assert_eq!(json_body(activated).await["status"], "active");
+    }
+
+    let released_a1 = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/{request_a1_id}/release"),
+        Some(&owner.token),
+        Some(json!({"reason":"WorkPlan A completed its first Resource work"})),
+    )
+    .await;
+    assert_eq!(released_a1.status(), StatusCode::NO_CONTENT);
+
+    // Generic Resource DELETE cannot release a Request owned by a WorkPlan.
+    let generic_release = request(
+        &operations_app,
+        Method::DELETE,
+        &format!("/api/v1/operations/protections/{request_a2_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(generic_release.status(), StatusCode::CONFLICT);
+
+    let effective_one =
+        crate::protection::evaluate_action(&db, owner.tenant_id, resource_one, "operations:apply")
+            .await
+            .expect("evaluate shared Resource Protection after releasing WorkPlan A owner");
+    assert_eq!(effective_one.effect, "deny");
+    assert_eq!(effective_one.contributions.len(), 1);
+    assert_eq!(effective_one.contributions[0].request_id, request_b1_id);
+    assert_eq!(effective_one.contributions[0].owner_id, plan_b);
+
+    // WorkPlan A explicitly retains only its remaining Request. That close-out
+    // does not release WorkPlan B's Request on the shared Resource.
+    let close_out_a = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/close-out"),
+        Some(&owner.token),
+        Some(json!({
+            "reason":"WorkPlan A hand-off reviewed",
+            "requests":[{"request_id":request_a2_id,"decision":"retain"}]
+        })),
+    )
+    .await;
+    assert_eq!(close_out_a.status(), StatusCode::OK);
+    assert_eq!(json_body(close_out_a).await["closed_out"], 1);
+
+    let list_a = request(
+        &workplans_app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(list_a.status(), StatusCode::OK);
+    let list_a = json_body(list_a).await;
+    let owner_a_requests = list_a["items"].as_array().unwrap();
+    assert_eq!(owner_a_requests.len(), 2);
+    assert!(
+        owner_a_requests
+            .iter()
+            .any(|item| item["id"] == request_a1_id.to_string() && item["status"] == "released")
+    );
+    assert!(
+        owner_a_requests
+            .iter()
+            .any(|item| item["id"] == request_a2_id.to_string() && item["status"] == "active")
+    );
+
+    // A retain decision is append-only history, not a terminal close-out. The
+    // same Request can be reviewed again and later released explicitly.
+    let repeated_retain = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/close-out"),
+        Some(&owner.token),
+        Some(json!({
+            "reason":"WorkPlan A retained the active Request for an additional hand-off period",
+            "requests":[{"request_id":request_a2_id,"decision":"retain"}]
+        })),
+    )
+    .await;
+    assert_eq!(repeated_retain.status(), StatusCode::OK);
+    assert_eq!(json_body(repeated_retain).await["closed_out"], 1);
+
+    let release_retained = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_a}/protection-requests/close-out"),
+        Some(&owner.token),
+        Some(json!({
+            "reason":"WorkPlan A no longer needs Resource protection",
+            "requests":[{"request_id":request_a2_id,"decision":"release"}]
+        })),
+    )
+    .await;
+    assert_eq!(release_retained.status(), StatusCode::OK);
+    assert_eq!(json_body(release_retained).await["closed_out"], 1);
+    let released_a2 =
+        crate::protection::get_work_plan_request(&db, owner.tenant_id, plan_a, request_a2_id)
+            .await
+            .expect("read final WorkPlan Protection close-out")
+            .expect("retained WorkPlan Protection Request remains in history");
+    assert_eq!(released_a2.status, "released");
+
+    let released_b1 = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{plan_b}/protection-requests/{request_b1_id}/release"),
+        Some(&owner.token),
+        Some(json!({"reason":"WorkPlan B finished its Resource work"})),
+    )
+    .await;
+    assert_eq!(released_b1.status(), StatusCode::NO_CONTENT);
+    let effective_one_after_b =
+        crate::protection::evaluate_action(&db, owner.tenant_id, resource_one, "operations:apply")
+            .await
+            .expect("evaluate Resource after both independent owners closed their Requests");
+    assert_eq!(effective_one_after_b.effect, "allow");
+    assert!(effective_one_after_b.contributions.is_empty());
+
+    let closeout_audit_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type='workplans.protection_request_closed_out' AND metadata->>'work_plan_id'=$2",
+            vec![owner.tenant_id.into(), plan_a.to_string().into()],
+        ))
+        .await
+        .expect("read WorkPlan Protection close-out Audit count")
+        .expect("close-out Audit aggregate row")
+        .try_get_by("count")
+        .expect("read close-out Audit count");
+    assert_eq!(closeout_audit_count, 3);
+
+    db.close()
+        .await
+        .expect("close WorkPlan Protection integration database");
 }

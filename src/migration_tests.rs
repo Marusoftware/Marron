@@ -6,6 +6,7 @@
 mod tests {
     use sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
+        TransactionTrait,
     };
     use sea_orm_migration::MigratorTrait;
     use uuid::Uuid;
@@ -55,6 +56,7 @@ mod tests {
                 "m20261204_000016_jobs_worker_outbox",
                 "m20261204_000017_jobs_retry_safety_indeterminate",
                 "m20261204_000018_phase3_workplans",
+                "m20261206_000019_protection_multi_owner",
             ]
         );
     }
@@ -477,5 +479,540 @@ mod tests {
                 "re-Up must move legacy front/rear position values to face"
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_protection_migration_up_backfill_down_and_barrier() {
+        let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+            .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let base_db = Database::connect(database_url.clone())
+            .await
+            .expect("connect protection migration integration database");
+        let schema = format!("protection_migration_{}", Uuid::new_v4().simple());
+        base_db
+            .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create isolated Protection migration schema");
+
+        let mut options = ConnectOptions::new(database_url);
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .sqlx_logging(false);
+        let db = Database::connect(options)
+            .await
+            .expect("connect isolated Protection migration schema");
+        db.execute_unprepared(&format!("SET search_path TO {schema}, public"))
+            .await
+            .expect("select isolated Protection migration schema");
+        Migrator::up(&db, None)
+            .await
+            .expect("apply Protection Migration Up");
+
+        let snapshot_validation = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT protection_policy_snapshot_valid('{\"operations:apply\":\"deny\"}'::jsonb) AS partial, \
+                        protection_policy_snapshot_valid('{\"future:action\":\"allow\"}'::jsonb) AS unknown, \
+                        protection_policy_snapshot_valid('[]'::jsonb) AS non_object"
+                    .to_owned(),
+            ))
+            .await
+            .expect("validate partial immutable Protection snapshots")
+            .expect("Protection snapshot validation result");
+        let partial_snapshot_valid: bool = snapshot_validation
+            .try_get_by("partial")
+            .expect("read partial snapshot validity");
+        let unknown_snapshot_valid: bool = snapshot_validation
+            .try_get_by("unknown")
+            .expect("read unknown action validity");
+        let non_object_snapshot_valid: bool = snapshot_validation
+            .try_get_by("non_object")
+            .expect("read non-object snapshot validity");
+        assert!(
+            partial_snapshot_valid,
+            "older snapshots may omit actions that the current Core denies by default"
+        );
+        assert!(!unknown_snapshot_valid, "unknown action keys are rejected");
+        assert!(
+            !non_object_snapshot_valid,
+            "snapshot values must be JSON objects"
+        );
+
+        let tenant_id = Uuid::new_v4();
+        let principal_id = Uuid::new_v4();
+        let resource_active = Uuid::new_v4();
+        let resource_released = Uuid::new_v4();
+        let resource_expired = Uuid::new_v4();
+        let resource_manual_after_switch = Uuid::new_v4();
+        let legacy_active_id = Uuid::new_v4();
+        let legacy_released_id = Uuid::new_v4();
+        let legacy_expired_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO tenants (id,slug,name) VALUES ($1,$2,'Protection migration fixture')",
+            vec![
+                tenant_id.into(),
+                format!("protection-{}", tenant_id.simple()).into(),
+            ],
+        ))
+        .await
+        .expect("create Protection migration Tenant");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO principals (id,tenant_id,kind) VALUES ($1,$2,'user')",
+            vec![principal_id.into(), tenant_id.into()],
+        ))
+        .await
+        .expect("create Protection migration Principal");
+        for (resource_id, name) in [
+            (resource_active, "legacy-maintenance-kind"),
+            (resource_released, "legacy-human-work-kind"),
+            (resource_expired, "legacy-expired-kind"),
+            (resource_manual_after_switch, "manual-after-switch"),
+        ] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server',$3)",
+                vec![resource_id.into(), tenant_id.into(), name.into()],
+            ))
+            .await
+            .expect("create Protection migration Resource");
+        }
+        for (id, resource_id, kind, reason) in [
+            (
+                legacy_active_id,
+                resource_active,
+                "maintenance",
+                "legacy maintenance label must not imply Maintenance owner",
+            ),
+            (
+                legacy_released_id,
+                resource_released,
+                "human_work",
+                "legacy human_work label must not imply WorkPlan owner",
+            ),
+        ] {
+            db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resource_protections (id,tenant_id,resource_id,protection_kind,reason,details,started_by_principal_id) \
+         VALUES ($1,$2,$3,$4,$5,'legacy details',$6)",
+        vec![id.into(),tenant_id.into(),resource_id.into(),kind.into(),reason.into(),principal_id.into()],
+    ))
+    .await
+    .expect("insert legacy Protection row");
+        }
+        db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "UPDATE resource_protections SET released_by_principal_id=$3,released_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+    vec![tenant_id.into(),legacy_released_id.into(),principal_id.into()],
+))
+.await
+.expect("release legacy Protection row through compatibility trigger");
+        db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "WITH clock AS (SELECT clock_timestamp()-interval '2 seconds' AS started_at) \
+     INSERT INTO resource_protections (id,tenant_id,resource_id,protection_kind,reason,started_by_principal_id,started_at,expires_at,created_at) \
+     SELECT $1,$2,$3,'maintenance','already expired legacy row',$4,clock.started_at,clock.started_at+interval '1 second',clock.started_at FROM clock",
+    vec![legacy_expired_id.into(),tenant_id.into(),resource_expired.into(),principal_id.into()],
+))
+.await
+.expect("insert already expired legacy Protection row");
+
+        let backfilled: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM protection_requests WHERE tenant_id=$1",
+                vec![tenant_id.into()],
+            ))
+            .await
+            .expect("count backfilled Protection Requests")
+            .expect("backfilled Protection count row")
+            .try_get_by("count")
+            .expect("read backfilled Protection count");
+        assert_eq!(
+            backfilled, 3,
+            "all legacy rows including released history are backfilled"
+        );
+        let manual_owners: i64 = db
+    .query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT count(*)::bigint AS count FROM protection_request_owners WHERE tenant_id=$1 AND owner_kind='manual'",
+        vec![tenant_id.into()],
+    ))
+    .await
+    .expect("count manual Owner Registry rows")
+    .expect("manual Owner count row")
+    .try_get_by("count")
+    .expect("read manual Owner count");
+        assert_eq!(
+            manual_owners, 3,
+            "legacy kind labels are not used to infer owners"
+        );
+        let id_preserved = db
+    .query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT 1 FROM protection_requests r JOIN legacy_protection_request_mappings m \
+         ON m.tenant_id=r.tenant_id AND m.protection_request_id=r.id \
+         JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id \
+         WHERE r.tenant_id=$1 AND r.id=$2 AND m.legacy_protection_id=$2 AND o.owner_kind='manual'",
+        vec![tenant_id.into(),legacy_active_id.into()],
+    ))
+    .await
+    .expect("verify legacy UUID mapping")
+    .is_some();
+        assert!(
+            id_preserved,
+            "legacy Request and Owner mapping must preserve the original Request UUID"
+        );
+
+        // Reciprocal deferred FKs and pair triggers reject either orphan side
+        // at transaction commit, while composite Resource FKs reject cross-Tenant
+        // ownership immediately.
+        let orphan_request_id = Uuid::new_v4();
+        let orphan_owner_id = Uuid::new_v4();
+        let policy_snapshot = crate::protection::default_policy_snapshot().to_string();
+        let orphan_request_tx = db.begin().await.expect("begin orphan Request check");
+        orphan_request_tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO protection_requests (id,tenant_id,resource_id,protection_owner_id,protection_kind,policy_key,policy_version,policy_snapshot,reason,created_by_principal_id,activated_by_principal_id,activated_at,effective_from,status) \
+             VALUES ($1,$2,$3,$4,'human_work','protection.default',1,$5::jsonb,'orphan Request check',$6,$6,clock_timestamp(),clock_timestamp(),'active')",
+            vec![orphan_request_id.into(),tenant_id.into(),resource_active.into(),orphan_owner_id.into(),policy_snapshot.clone().into(),principal_id.into()],
+        )).await.expect("insert Request with deferred missing Owner");
+        let orphan_request_commit = orphan_request_tx.commit().await;
+        assert!(
+            orphan_request_commit.is_err(),
+            "a Protection Request cannot commit without exactly one Owner Registry row"
+        );
+
+        let orphan_source_id = Uuid::new_v4();
+        let orphan_owner_tx = db.begin().await.expect("begin orphan Owner check");
+        orphan_owner_tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO manual_protection_sources (id,tenant_id,created_by_principal_id,reason) VALUES ($1,$2,$3,'orphan Owner check')",
+            vec![orphan_source_id.into(),tenant_id.into(),principal_id.into()],
+        )).await.expect("insert Manual Source for deferred Owner check");
+        orphan_owner_tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO protection_request_owners (id,tenant_id,protection_request_id,resource_id,owner_kind,manual_protection_source_id) VALUES ($1,$2,$3,$4,'manual',$5)",
+            vec![Uuid::new_v4().into(),tenant_id.into(),Uuid::new_v4().into(),resource_active.into(),orphan_source_id.into()],
+        )).await.expect("insert Owner with deferred missing Request");
+        let orphan_owner_commit = orphan_owner_tx.commit().await;
+        assert!(
+            orphan_owner_commit.is_err(),
+            "an Owner Registry row cannot commit without exactly one Protection Request"
+        );
+
+        let second_tenant_id = Uuid::new_v4();
+        let second_tenant_resource_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO tenants (id,slug,name) VALUES ($1,$2,'Cross Tenant Protection fixture')",
+            vec![
+                second_tenant_id.into(),
+                format!("protection-cross-{}", second_tenant_id.simple()).into(),
+            ],
+        ))
+        .await
+        .expect("create second Tenant for isolation check");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','cross-tenant-resource')",
+            vec![second_tenant_resource_id.into(),second_tenant_id.into()],
+        )).await.expect("create second Tenant Resource");
+        let cross_tenant_source_id = Uuid::new_v4();
+        let cross_tenant_tx = db.begin().await.expect("begin cross-Tenant Owner check");
+        cross_tenant_tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO manual_protection_sources (id,tenant_id,created_by_principal_id,reason) VALUES ($1,$2,$3,'cross-Tenant check')",
+            vec![cross_tenant_source_id.into(),tenant_id.into(),principal_id.into()],
+        )).await.expect("insert same-Tenant Manual Source");
+        let cross_tenant_owner = cross_tenant_tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO protection_request_owners (id,tenant_id,protection_request_id,resource_id,owner_kind,manual_protection_source_id) VALUES ($1,$2,$3,$4,'manual',$5)",
+            vec![Uuid::new_v4().into(),tenant_id.into(),Uuid::new_v4().into(),second_tenant_resource_id.into(),cross_tenant_source_id.into()],
+        )).await;
+        assert!(
+            cross_tenant_owner.is_err(),
+            "composite Resource FK must reject a cross-Tenant Protection Owner"
+        );
+        cross_tenant_tx
+            .rollback()
+            .await
+            .expect("rollback cross-Tenant Owner fixture");
+
+        let before_sweep = crate::protection::evaluate_action(
+            &db,
+            tenant_id,
+            resource_expired,
+            "operations:apply",
+        )
+        .await
+        .expect("evaluate already expired Protection before the sweeper");
+        assert_eq!(
+            before_sweep.effect, "allow",
+            "expiry is effective immediately by PostgreSQL time"
+        );
+        let expired_count = crate::protection::expire_due_requests(&db)
+            .await
+            .expect("expire due Protection Requests");
+        assert_eq!(expired_count, 1, "the expiry worker closes one due Request");
+        let expired_history = db
+    .query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT 1 FROM protection_requests WHERE tenant_id=$1 AND id=$2 AND status='expired' AND release_kind='expired' AND released_at IS NOT NULL",
+        vec![tenant_id.into(),legacy_expired_id.into()],
+    ))
+    .await
+    .expect("verify expired Request history")
+    .is_some();
+        assert!(
+            expired_history,
+            "expiry worker must persist its terminal state"
+        );
+        let expiry_audit = db
+    .query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT 1 FROM audit_events WHERE tenant_id=$1 AND resource_id=$2 AND event_type='operations.resource_protection_expired'",
+        vec![tenant_id.into(),resource_expired.into()],
+    ))
+    .await
+    .expect("verify expiry Audit Event")
+    .is_some();
+        assert!(expiry_audit, "expiry must be audited transactionally");
+
+        let plan_id = Uuid::new_v4();
+        let active_run_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "INSERT INTO operation_plans (id,tenant_id,title,operation,adapter_id,requested_by_principal_id,desired_state) \
+     VALUES ($1,$2,'compatibility barrier fixture','apply','test.adapter',$3,'{}'::jsonb)",
+    vec![plan_id.into(),tenant_id.into(),principal_id.into()],
+))
+.await
+.expect("create Compatibility Barrier Operation Plan");
+        db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,started_by_principal_id) VALUES ($1,$2,$3,'apply',$4)",
+    vec![active_run_id.into(),tenant_id.into(),plan_id.into(),principal_id.into()],
+))
+.await
+.expect("create a legacy Core unfinished Operation Run");
+        let switch_blocked = db
+            .execute_unprepared(
+                "UPDATE protection_migration_control SET authority='requests' WHERE singleton=true",
+            )
+            .await;
+        assert!(
+            switch_blocked.is_err(),
+            "authority switch must wait for all unfinished Operations Runs to drain"
+        );
+        db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "UPDATE operation_runs SET status='succeeded',completed_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+    vec![tenant_id.into(),active_run_id.into()],
+))
+.await
+.expect("drain legacy Operation Run");
+        db.execute_unprepared(
+            "UPDATE protection_migration_control SET authority='requests' WHERE singleton=true",
+        )
+        .await
+        .expect("switch Protection authority after Operations drain");
+
+        let post_cutover_manual = crate::protection::create_manual_protection(
+            &db,
+            tenant_id,
+            principal_id,
+            crate::operations::CreateProtection {
+                resource_id: resource_manual_after_switch,
+                protection_kind: "human_work".into(),
+                reason: "manual owner created after authority switch".into(),
+                details: Some("rollback projection fixture".into()),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create a new Manual Source / Request after authority cutover");
+        crate::protection::release_manual_protection(
+            &db,
+            tenant_id,
+            principal_id,
+            post_cutover_manual.id,
+        )
+        .await
+        .expect("release the post-cutover manual Request");
+        let unknown_action_without_requests = crate::protection::evaluate_action(
+            &db,
+            tenant_id,
+            resource_manual_after_switch,
+            "future:action",
+        )
+        .await
+        .expect("evaluate unknown action on a Resource with no effective Requests");
+        assert_eq!(
+            unknown_action_without_requests.effect, "deny",
+            "unknown actions must fail closed even when no active Request contributes"
+        );
+
+        let legacy_write_blocked = db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "INSERT INTO resource_protections (id,tenant_id,resource_id,protection_kind,reason,started_by_principal_id) VALUES ($1,$2,$3,'human_work','old Core write',$4)",
+    vec![Uuid::new_v4().into(),tenant_id.into(),resource_active.into(),principal_id.into()],
+)).await;
+        assert!(
+            legacy_write_blocked.is_err(),
+            "Legacy Protection writes must be blocked after the authority switch"
+        );
+        let old_core_run_blocked = db.execute_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,started_by_principal_id) VALUES ($1,$2,$3,'apply',$4)",
+    vec![Uuid::new_v4().into(),tenant_id.into(),plan_id.into(),principal_id.into()],
+)).await;
+        assert!(
+            old_core_run_blocked.is_err(),
+            "a Core without the new Request-model transaction marker cannot create an Operation Run after cutover"
+        );
+
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("Down projects all representable Requests back to legacy history");
+        for (legacy_id, resource_id) in [
+            (legacy_active_id, resource_active),
+            (legacy_released_id, resource_released),
+            (legacy_expired_id, resource_expired),
+        ] {
+            let restored = db.query_one_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT 1 FROM resource_protections WHERE tenant_id=$1 AND id=$2 AND resource_id=$3",
+        vec![tenant_id.into(),legacy_id.into(),resource_id.into()],
+    )).await.expect("inspect restored legacy Protection").is_some();
+            assert!(
+                restored,
+                "Down must preserve every legacy UUID / Resource mapping"
+            );
+        }
+        let released_restored = db.query_one_raw(Statement::from_sql_and_values(
+    DatabaseBackend::Postgres,
+    "SELECT 1 FROM resource_protections WHERE tenant_id=$1 AND id=$2 AND released_by_principal_id=$3 AND released_at IS NOT NULL",
+    vec![tenant_id.into(),legacy_released_id.into(),principal_id.into()],
+)).await.expect("verify restored release attribution").is_some();
+        assert!(released_restored, "Down must retain release actor and time");
+        let post_cutover_restored = db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM resource_protections WHERE tenant_id=$1 AND id=$2 AND resource_id=$3 AND released_by_principal_id=$4 AND released_at IS NOT NULL AND details='rollback projection fixture'",
+            vec![tenant_id.into(),post_cutover_manual.id.into(),resource_manual_after_switch.into(),principal_id.into()],
+        )).await.expect("verify post-cutover manual request rollback projection").is_some();
+        assert!(
+            post_cutover_restored,
+            "Down must restore a new Manual Request even when its Manual Source has no legacy row"
+        );
+        Migrator::up(&db, None)
+            .await
+            .expect("reapply Protection migration and verify backfill idempotency");
+        let rebackfilled: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM protection_requests WHERE tenant_id=$1",
+                vec![tenant_id.into()],
+            ))
+            .await
+            .expect("count re-backfilled requests")
+            .expect("request count row")
+            .try_get_by("count")
+            .expect("read request count");
+        assert_eq!(
+            rebackfilled, 4,
+            "re-Up maps each legacy row and post-cutover Manual Request exactly once"
+        );
+
+        // Create a second Request for the same Resource with a valid legacy
+        // identity mapping. This makes Down reach the multiple-effective-Request
+        // guard rather than failing earlier on a non-representable Manual Source.
+        let second_legacy_id = Uuid::new_v4();
+        let second_source_id = Uuid::new_v4();
+        let second_owner_id = Uuid::new_v4();
+        let second_request_id = Uuid::new_v4();
+        db.execute_unprepared(
+            "ALTER TABLE resource_protections DISABLE TRIGGER resource_protections_compatibility_guard",
+        )
+        .await
+        .expect("disable compatibility guard while seeding a stale released legacy projection");
+        db.execute_unprepared(
+            "ALTER TABLE resource_protections DISABLE TRIGGER resource_protections_request_shadow",
+        )
+        .await
+        .expect("disable shadow trigger while seeding a stale released legacy projection");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "WITH clock AS (SELECT clock_timestamp()-interval '5 seconds' AS started_at) \
+             INSERT INTO resource_protections (id,tenant_id,resource_id,protection_kind,reason,started_by_principal_id,started_at,expires_at,released_by_principal_id,released_at,release_kind,created_at) \
+             SELECT $1,$2,$3,'human_work','second manual source',$4,clock.started_at,NULL,$4,clock.started_at+interval '1 second','manual',clock.started_at FROM clock",
+            vec![second_legacy_id.into(),tenant_id.into(),resource_active.into(),principal_id.into()],
+        )).await.expect("insert released legacy identity for the second Request");
+        db.execute_unprepared(
+            "ALTER TABLE resource_protections ENABLE TRIGGER resource_protections_compatibility_guard",
+        )
+        .await
+        .expect("restore compatibility guard");
+        db.execute_unprepared(
+            "ALTER TABLE resource_protections ENABLE TRIGGER resource_protections_request_shadow",
+        )
+        .await
+        .expect("restore shadow trigger");
+
+        let tx = db
+            .begin()
+            .await
+            .expect("begin multiple-owner migration fixture");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO manual_protection_sources (id,tenant_id,legacy_protection_id,created_by_principal_id,reason,created_at) \
+             SELECT $1,$2,$3,$4,'second manual source',created_at FROM resource_protections WHERE tenant_id=$2 AND id=$3",
+            vec![second_source_id.into(),tenant_id.into(),second_legacy_id.into(),principal_id.into()],
+        )).await.expect("insert second Manual Source with an exact legacy identity");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO protection_request_owners (id,tenant_id,protection_request_id,resource_id,owner_kind,manual_protection_source_id) VALUES ($1,$2,$3,$4,'manual',$5)",
+            vec![second_owner_id.into(),tenant_id.into(),second_request_id.into(),resource_active.into(),second_source_id.into()],
+        )).await.expect("insert second Owner Registry row");
+        let snapshot = crate::protection::default_policy_snapshot().to_string();
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO protection_requests (id,tenant_id,resource_id,protection_owner_id,protection_kind,policy_key,policy_version,policy_snapshot,reason,created_by_principal_id,created_at,activated_by_principal_id,activated_at,effective_from,status) \
+             SELECT $1,$2,$3,$4,'human_work','protection.default',1,$5::jsonb,'second manual source',$6,created_at,$6,started_at,started_at,'active' FROM resource_protections WHERE tenant_id=$2 AND id=$7",
+            vec![second_request_id.into(),tenant_id.into(),resource_active.into(),second_owner_id.into(),snapshot.into(),principal_id.into(),second_legacy_id.into()],
+        )).await.expect("insert second active Request row");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO legacy_protection_request_mappings (tenant_id,legacy_protection_id,protection_request_id) VALUES ($1,$2,$3)",
+            vec![tenant_id.into(),second_legacy_id.into(),second_request_id.into()],
+        )).await.expect("map second Request to the released legacy identity");
+        tx.commit()
+            .await
+            .expect("commit second active Request Owner pair");
+        let down_refused = Migrator::down(&db, Some(1)).await;
+        assert!(
+            down_refused.is_err(),
+            "Down must refuse multiple effective Requests on one Resource"
+        );
+        let still_present=db.query_one_raw(Statement::from_string(
+    DatabaseBackend::Postgres,
+    "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='protection_requests'".to_owned(),
+)).await.expect("verify Protection schema after refused Down").is_some();
+        assert!(
+            still_present,
+            "a rejected Down must preserve Protection Request data"
+        );
+
+        db.close()
+            .await
+            .expect("close isolated Protection migration connection");
+        base_db
+            .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .expect("remove isolated Protection migration schema");
     }
 }

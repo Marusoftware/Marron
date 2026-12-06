@@ -33,6 +33,7 @@ use crate::{
     maps::{self, CreateMap, CreateView, GraphLimits, MapError, UpsertLayoutItem},
     network::{self, NetworkError},
     operations::{self, adapter::OperationsAdapterBridge},
+    protection,
     racks::{self, RackError},
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
@@ -115,6 +116,12 @@ impl IntoResponse for ApiError {
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct EffectiveProtectionQuery {
+    resource_id: Uuid,
+    action: String,
 }
 
 #[derive(Deserialize)]
@@ -506,6 +513,10 @@ pub fn router_with_components(
         .route(
             "/api/v1/operations/protections",
             get(list_resource_protections).post(create_resource_protection),
+        )
+        .route(
+            "/api/v1/operations/protections/effective",
+            get(get_effective_protection_decision),
         )
         .route(
             "/api/v1/operations/protections/{protection_id}",
@@ -2887,6 +2898,35 @@ async fn list_resource_protections(
     Ok(Json(serde_json::json!({ "items": items })))
 }
 
+async fn get_effective_protection_decision(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<EffectiveProtectionQuery>,
+) -> Result<Json<protection::EffectiveActionDecision>, ApiError> {
+    if query.action.trim().is_empty() || query.action.len() > 100 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "action must be a non-empty namespace:verb value of at most 100 bytes".into(),
+        ));
+    }
+    require_action(
+        &state.db,
+        &context,
+        "operations:read",
+        Some(query.resource_id),
+    )
+    .await?;
+    let decision = protection::evaluate_action(
+        &state.db,
+        context.tenant_id,
+        query.resource_id,
+        &query.action,
+    )
+    .await
+    .map_err(|error| database_api_error(error, "evaluate effective Protection failed"))?;
+    Ok(Json(decision))
+}
+
 async fn create_resource_protection(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -3950,6 +3990,9 @@ fn operations_api_error(error: operations::OperationsError) -> ApiError {
         }
         operations::OperationsError::NotFound => {
             ApiError(StatusCode::NOT_FOUND, "Operations record not found".into())
+        }
+        operations::OperationsError::PermissionDenied => {
+            ApiError(StatusCode::FORBIDDEN, "permission denied".into())
         }
         operations::OperationsError::Conflict(message) => {
             ApiError(StatusCode::CONFLICT, message.into())

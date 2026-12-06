@@ -24,6 +24,7 @@ mod network;
 mod operations;
 #[cfg(test)]
 mod operations_integration_tests;
+mod protection;
 mod racks;
 mod relations;
 mod resources;
@@ -59,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::connect(options).await?;
 
     migration::Migrator::up(&db, None).await?;
+    protection::start_expiry_sweeper(db.clone());
 
     let bootstrap_created =
         auth::bootstrap_admin(&db, config.bootstrap_username, config.bootstrap_password).await?;

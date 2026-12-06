@@ -2226,6 +2226,16 @@ pub async fn complete_work_plan(
             "all Verification Tasks must succeed before WorkPlan completion",
         ));
     }
+    let unresolved_protection: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT EXISTS (SELECT 1 FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id WHERE r.tenant_id=$1 AND o.owner_kind='work_plan' AND o.work_plan_id=$2 AND r.status IN ('pending_activation','active','expired') AND NOT EXISTS (SELECT 1 FROM protection_request_close_outs c WHERE c.tenant_id=r.tenant_id AND c.protection_request_id=r.id AND c.decision='release')) AS exists",
+        vec![context.tenant_id.into(), work_plan_id.into()],
+    ).await?;
+    if unresolved_protection.is_some_and(|row| row.exists) {
+        return Err(WorkPlanError::Conflict(
+            "all WorkPlan-owned Protection Requests must be explicitly released in close-out before WorkPlan completion; retained Requests remain unresolved",
+        ));
+    }
     execute(&tx,"UPDATE work_plans SET status='completed',actual_completed_at=clock_timestamp(),result_summary=$3,completion_notes=$4,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),work_plan_id.into(),result.into(),notes.into()]).await?;
     append_event(
         &tx,
