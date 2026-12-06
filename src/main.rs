@@ -12,6 +12,7 @@ mod ipam_httpapi;
 #[cfg(test)]
 mod ipam_integration_tests;
 mod jam;
+mod job_handlers;
 pub mod jobs;
 #[cfg(test)]
 mod jobs_integration_tests;
@@ -91,10 +92,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
 
-    // The runtime uses one registry for enqueue validation and Job execution.
-    // No placeholder handlers are registered: Automated Task kinds stay
-    // unavailable until a real, typed handler is supplied by Core or a plugin.
-    let job_registry = jobs::JobRegistry::new();
+    // The same registry gates Task enqueue and Worker execution. Every
+    // supported kind has an explicit typed handler and retry-safety contract;
+    // all other Task kinds remain unavailable (fail-closed).
+    let mut job_registry = jobs::JobRegistry::new();
+    job_handlers::register_production_handlers(
+        &mut job_registry,
+        db.clone(),
+        adapter_bridge.clone(),
+    )
+    .expect("production Job handler registry is valid");
     let job_worker = jobs::JobWorker::new(
         db.clone(),
         job_registry.clone(),

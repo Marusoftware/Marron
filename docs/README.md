@@ -6,6 +6,7 @@ This directory contains internal architecture, contract, and implementation-stat
 - [Plugin System Design](./plugin-system.md) — Plugin / Extension boundaries, Tenant activation, OCI distribution, runtime direction, implementation status, and open questions.
 - [IPAM Provider and External Synchronization](./design/ipam-provider.md) — Tenant-scoped Provider selection, external synchronization, conflict handling, and migration questions.
 - [Core HA and Jam P2P](./design/core-ha-and-jam-p2p.md) — future HA and Jam architecture.
+- [Phase 3.2-D.1 Production Job Handler](./design/phase3-2-d1-production-job-handler.md) — the first registered Core Job handler, its safety boundary, and deferred operation types.
 
 ## Phase 2 contracts and implementation records
 - [Network Model Contract](./phase2/network-model-contract.md)

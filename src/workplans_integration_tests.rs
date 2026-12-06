@@ -2714,3 +2714,363 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
         .expect("load stable Task projection");
     assert_eq!(stable_task.version, stable_version);
 }
+
+#[derive(Clone)]
+struct StateCollectionBridge {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl crate::operations::adapter::OperationsAdapterBridge for StateCollectionBridge {
+    async fn get_capabilities(
+        &self,
+        _tenant_id: Uuid,
+        adapter_id: &str,
+        _resource_ids: &[Uuid],
+        _authorization_ids: &std::collections::BTreeMap<Uuid, Uuid>,
+        _authorization_targets: &std::collections::BTreeMap<Uuid, Value>,
+        _target: &Value,
+    ) -> Result<
+        crate::operations::adapter::CapabilityReport,
+        crate::operations::adapter::AdapterError,
+    > {
+        Ok(crate::operations::adapter::CapabilityReport {
+            adapter_id: adapter_id.to_owned(),
+            capabilities: vec!["state.read".into()],
+        })
+    }
+
+    async fn get_state(
+        &self,
+        _tenant_id: Uuid,
+        _adapter_id: &str,
+        _resource_id: Uuid,
+        _authorization_ids: &std::collections::BTreeMap<Uuid, Uuid>,
+        _authorization_targets: &std::collections::BTreeMap<Uuid, Value>,
+        _target: &Value,
+    ) -> Result<Value, crate::operations::adapter::AdapterError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(json!({"link_state":"up","mtu":1500}))
+    }
+
+    async fn plan(
+        &self,
+        _request: crate::operations::adapter::AdapterPlanRequest,
+    ) -> Result<crate::operations::adapter::AdapterPlan, crate::operations::adapter::AdapterError>
+    {
+        Err(crate::operations::adapter::AdapterError::Unsupported(
+            "not used by state collection".into(),
+        ))
+    }
+
+    async fn backup_config(
+        &self,
+        _request: &crate::operations::adapter::AdapterExecutionRequest,
+    ) -> Result<crate::operations::adapter::BackupReport, crate::operations::adapter::AdapterError>
+    {
+        Err(crate::operations::adapter::AdapterError::Unsupported(
+            "not used by state collection".into(),
+        ))
+    }
+
+    async fn apply(
+        &self,
+        _request: &crate::operations::adapter::AdapterExecutionRequest,
+    ) -> Result<
+        crate::operations::adapter::AdapterExecutionReport,
+        crate::operations::adapter::AdapterError,
+    > {
+        Err(crate::operations::adapter::AdapterError::Unsupported(
+            "not used by state collection".into(),
+        ))
+    }
+
+    async fn verify(
+        &self,
+        _request: &crate::operations::adapter::AdapterExecutionRequest,
+    ) -> Result<
+        crate::operations::adapter::AdapterVerifyReport,
+        crate::operations::adapter::AdapterError,
+    > {
+        Err(crate::operations::adapter::AdapterError::Unsupported(
+            "not used by state collection".into(),
+        ))
+    }
+
+    async fn rollback(
+        &self,
+        _request: &crate::operations::adapter::AdapterExecutionRequest,
+    ) -> Result<
+        crate::operations::adapter::AdapterExecutionReport,
+        crate::operations::adapter::AdapterError,
+    > {
+        Err(crate::operations::adapter::AdapterError::Unsupported(
+            "not used by state collection".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to the disposable integration PostgreSQL database"]
+async fn phase3_workplan_production_state_collect_handler_integration() {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect production Job handler integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply migrations including WorkPlan Job integration");
+
+    let owner = create_identity(&db, None, "production-state-collect").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:task_start",
+            "jobs:read",
+            "jobs:execute",
+        ],
+    )
+    .await;
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','production-state-collect-handler')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create state collection Resource");
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bridge: std::sync::Arc<dyn crate::operations::adapter::OperationsAdapterBridge> =
+        std::sync::Arc::new(StateCollectionBridge {
+            calls: calls.clone(),
+        });
+    let mut registry = crate::jobs::JobRegistry::new();
+    crate::job_handlers::register_production_handlers(&mut registry, db.clone(), bridge)
+        .expect("register production state collection handler");
+    assert!(registry.supports_kind(crate::job_handlers::RESOURCE_STATE_COLLECT_KIND));
+    assert!(!registry.supports_kind("unregistered.future.kind"));
+
+    let app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+    let (work_plan_id, work_plan_version) =
+        create_targeted_work_plan(&app, &owner, resource_id, "production state collection").await;
+    let create_task = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version,
+            "title":"collect Resource state",
+            "task_type":"automated",
+            "task_kind":"resource.state.collect",
+            "ordinal":1,
+            "task_payload":{
+                "adapter_id":"test-adapter",
+                "target":{"interface":"br0"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(create_task.status(), StatusCode::CREATED);
+    let task = json_body(create_task).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let denied_task_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version+1,
+            "title":"collect state after Policy revocation",
+            "task_type":"automated",
+            "task_kind":"resource.state.collect",
+            "ordinal":2,
+            "task_payload":{
+                "adapter_id":"test-adapter",
+                "target":{"interface":"br0"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(denied_task_response.status(), StatusCode::CREATED);
+    let denied_task = json_body(denied_task_response).await;
+    let denied_task_id = Uuid::parse_str(denied_task["id"].as_str().unwrap()).unwrap();
+
+    let planned = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":work_plan_version+2})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":planned["version"],
+            "reason":"capture the current state through the production Job handler"
+        })),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+
+    let enqueue = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueue.status(), StatusCode::ACCEPTED);
+    let enqueue = json_body(enqueue).await;
+    let job_id = Uuid::parse_str(enqueue["job_id"].as_str().unwrap()).unwrap();
+
+    let worker =
+        crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+            .expect("construct production Job Worker");
+    assert!(matches!(
+        worker.run_once().await.expect("execute state collection"),
+        crate::jobs::WorkerTick::Processed {
+            status: "succeeded",
+            ..
+        }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+        .await
+        .expect("read completed Job")
+        .expect("Job exists in the requesting Tenant");
+    assert_eq!(job.retry_safety.as_deref(), Some("idempotent"));
+    assert_eq!(job.status, "succeeded");
+    assert_eq!(job.result.as_ref().unwrap()["observed_state"]["mtu"], 1500);
+    assert_eq!(
+        job.result.as_ref().unwrap()["resource_id"],
+        resource_id.to_string()
+    );
+
+    let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("read immutable Job Attempt evidence");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "succeeded");
+    assert!(attempts[0].external_started_at.is_some());
+    assert_eq!(
+        attempts[0].result.as_ref().unwrap()["observed_state"]["link_state"],
+        "up"
+    );
+
+    while crate::workplan_jobs::process_next_job_event(&db)
+        .await
+        .expect("project Job event into the Task")
+    {}
+    let completed_task = crate::workplans::get_task(&db, owner.tenant_id, task_id)
+        .await
+        .expect("read projected Task state");
+    assert_eq!(completed_task.status, "succeeded");
+    let task_events =
+        crate::workplan_jobs::list_task_job_events(&db, owner.tenant_id, task_id, job_id)
+            .await
+            .expect("read Job lifecycle events");
+    assert!(
+        task_events
+            .iter()
+            .any(|event| event.event_type == "job.succeeded")
+    );
+    let projection_audit_count = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type='workplans.automated_task_job_state_projected' AND metadata->>'job_id'=$2",
+            vec![owner.tenant_id.into(), job_id.to_string().into()],
+        ))
+        .await
+        .expect("query Task projection Audit")
+        .expect("read Task projection Audit aggregate")
+        .try_get_by::<i64, _>("count")
+        .expect("decode Task projection Audit count");
+    assert_eq!(projection_audit_count, 1);
+    assert!(matches!(
+        worker
+            .run_once()
+            .await
+            .expect("completed Job is not dispatched twice"),
+        crate::jobs::WorkerTick::Idle
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let denied_enqueue = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{denied_task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":denied_task["version"]})),
+    )
+    .await;
+    assert_eq!(denied_enqueue.status(), StatusCode::ACCEPTED);
+    let denied_enqueue = json_body(denied_enqueue).await;
+    let denied_job_id = Uuid::parse_str(denied_enqueue["job_id"].as_str().unwrap()).unwrap();
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: owner.principal_id,
+            resource_id: Some(resource_id),
+            action: "jobs:execute".into(),
+            effect: "deny".into(),
+        },
+    )
+    .await
+    .expect("add Resource-scoped execution denial after enqueue");
+
+    assert!(matches!(
+        worker
+            .run_once()
+            .await
+            .expect("Policy denial fails before Adapter call"),
+        crate::jobs::WorkerTick::Processed {
+            status: "failed",
+            ..
+        }
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "Policy denial must occur before the Adapter call"
+    );
+    let denied_job = crate::jobs::get_job(&db, owner.tenant_id, denied_job_id)
+        .await
+        .expect("read denied Job")
+        .expect("denied Job exists");
+    assert_eq!(denied_job.status, "failed");
+    let denied_attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, denied_job_id, 10)
+        .await
+        .expect("read denied Job Attempt");
+    assert_eq!(denied_attempts.len(), 1);
+    assert!(denied_attempts[0].external_started_at.is_none());
+
+    db.close()
+        .await
+        .expect("close production Job handler integration database");
+}

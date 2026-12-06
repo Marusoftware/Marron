@@ -61,6 +61,7 @@ for test_name in \
   phase3_maintenance_lifecycle_http_api_integration \
   phase3_workplan_protection_owners_http_api_integration \
   phase3_workplan_start_and_attempt_guards_integration \
-  phase3_workplan_automated_job_lifecycle_integration; do
+  phase3_workplan_automated_job_lifecycle_integration \
+  phase3_workplan_production_state_collect_handler_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done
