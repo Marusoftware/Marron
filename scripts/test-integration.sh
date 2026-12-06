@@ -25,13 +25,15 @@ docker run --rm -d \
 port=""
 for _ in $(seq 1 60); do
   port="$(docker port "$container" 5432/tcp 2>/dev/null | awk -F: 'NR == 1 {print $NF}')"
-  if [[ -n "$port" ]] && docker exec "$container" pg_isready -U marron -d marron >/dev/null 2>&1; then
+  # The official image briefly starts a socket-only bootstrap server while it
+  # creates POSTGRES_DB. Check TCP so this loop waits for the final server.
+  if [[ -n "$port" ]] && docker exec "$container" pg_isready -h 127.0.0.1 -U marron -d marron >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 
-if [[ -z "$port" ]] || ! docker exec "$container" pg_isready -U marron -d marron >/dev/null 2>&1; then
+if [[ -z "$port" ]] || ! docker exec "$container" pg_isready -h 127.0.0.1 -U marron -d marron >/dev/null 2>&1; then
   echo "temporary PostgreSQL did not become ready" >&2
   docker logs "$container" >&2 || true
   exit 1
@@ -55,6 +57,8 @@ for test_name in \
   phase3_protection_migration_up_backfill_down_and_barrier \
   phase3_jobs_worker_outbox_postgres_integration \
   phase3_workplan_http_api_integration \
+  phase3_maintenance_migration_up_down_up_is_safe \
+  phase3_maintenance_lifecycle_http_api_integration \
   phase3_workplan_protection_owners_http_api_integration \
   phase3_workplan_start_and_attempt_guards_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture

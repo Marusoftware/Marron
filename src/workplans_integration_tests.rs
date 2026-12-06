@@ -1710,7 +1710,7 @@ async fn phase3_workplan_http_api_integration() {
         "expected transactional WorkPlan Audit records"
     );
 
-    let down_is_blocked = Migrator::down(&db, Some(2)).await;
+    let down_is_blocked = Migrator::down(&db, Some(3)).await;
     assert!(
         down_is_blocked.is_err(),
         "Down must refuse while WorkPlan data exists"
@@ -1760,7 +1760,7 @@ async fn phase3_workplan_migration_up_down_up_is_safe() {
     Migrator::up(&scoped_db, None)
         .await
         .expect("migrate isolated schema up");
-    Migrator::down(&scoped_db, Some(2))
+    Migrator::down(&scoped_db, Some(3))
         .await
         .expect("empty Protection and WorkPlan migrations can roll back safely");
     let removed = scoped_db

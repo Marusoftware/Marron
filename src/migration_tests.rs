@@ -57,7 +57,87 @@ mod tests {
                 "m20261204_000017_jobs_retry_safety_indeterminate",
                 "m20261204_000018_phase3_workplans",
                 "m20261206_000019_protection_multi_owner",
+                "m20261206_000020_phase3_maintenance",
             ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_maintenance_migration_up_down_up_is_safe() {
+        let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+            .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let mut options = ConnectOptions::new(database_url);
+        options
+            .max_connections(2)
+            .min_connections(1)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .sqlx_logging(false);
+        let db = Database::connect(options)
+            .await
+            .expect("connect Maintenance migration integration PostgreSQL database");
+
+        Migrator::up(&db, None)
+            .await
+            .expect("apply all migrations including Maintenance");
+        for table in [
+            "maintenances",
+            "maintenance_participants",
+            "maintenance_schedule_changes",
+            "maintenance_handovers",
+            "maintenance_handover_events",
+            "maintenance_events",
+            "maintenance_conflicts",
+        ] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after Maintenance Up: {error}"))
+                .is_some();
+            assert!(exists, "Maintenance Up must create {table}");
+        }
+
+        let owner_index = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname='protection_request_owners_one_maintenance_request_idx'".to_owned(),
+            ))
+            .await
+            .expect("inspect Maintenance Protection owner index")
+            .is_some();
+        assert!(
+            owner_index,
+            "Maintenance must enforce one owned Request per Resource-scoped Maintenance"
+        );
+
+        rollback_from(&db, "m20261206_000020_phase3_maintenance").await;
+        let after_down = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='maintenances'".to_owned(),
+            ))
+            .await
+            .expect("inspect Maintenance table after Down")
+            .is_some();
+        assert!(!after_down, "Maintenance Down must remove its tables");
+
+        Migrator::up(&db, None)
+            .await
+            .expect("re-apply Maintenance after an empty rollback");
+        let after_reapply = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='maintenances'".to_owned(),
+            ))
+            .await
+            .expect("inspect Maintenance table after second Up")
+            .is_some();
+        assert!(
+            after_reapply,
+            "Maintenance Up must be repeatable after an empty Down"
         );
     }
 
@@ -876,7 +956,7 @@ mod tests {
             "a Core without the new Request-model transaction marker cannot create an Operation Run after cutover"
         );
 
-        Migrator::down(&db, Some(1))
+        Migrator::down(&db, Some(2))
             .await
             .expect("Down projects all representable Requests back to legacy history");
         for (legacy_id, resource_id) in [
@@ -993,7 +1073,7 @@ mod tests {
         tx.commit()
             .await
             .expect("commit second active Request Owner pair");
-        let down_refused = Migrator::down(&db, Some(1)).await;
+        let down_refused = Migrator::down(&db, Some(2)).await;
         assert!(
             down_refused.is_err(),
             "Down must refuse multiple effective Requests on one Resource"
