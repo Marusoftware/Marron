@@ -120,6 +120,7 @@ async fn grant_operations_actions(db: &sea_orm::DatabaseConnection, identity: &I
         "operations:apply",
         "operations:verify",
         "operations:rollback",
+        "operations:resolve",
         "discovery:read",
         "devices:plan",
         "devices:apply",
@@ -947,6 +948,323 @@ async fn phase2_operations_http_api_integration() {
         "Apply that acquired the execution lock first may finish before Protection is retried"
     );
 
+    // Simulate a Core crash after the Adapter boundary: hold the Adapter
+    // response, expire the durable Run lease, and let the recovery worker
+    // fence the Run and its Resource before the old executor can finish.
+    let recovery_plan = operations::create_plan(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        CreatePlan {
+            title: "Recover an expired direct Operation Run".into(),
+            operation: "configure-interface".into(),
+            adapter_id: "fake-operations".into(),
+            resource_ids: vec![resource_id],
+            authorization_ids: [(resource_id, authorization_id)].into(),
+            desired_state: json!({"interface":"eth0","mtu":9300}),
+        },
+    )
+    .await
+    .expect("create Operation Plan for Run recovery");
+    let recovery_preview = operations::preview_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        recovery_plan.plan.id,
+    )
+    .await
+    .expect("preview Operation Plan for Run recovery");
+    let recovery_digest = recovery_preview
+        .plan
+        .plan_digest
+        .clone()
+        .expect("recovery Plan digest");
+    operations::approve_plan(
+        &db,
+        owner.tenant_id,
+        approver.principal_id,
+        recovery_plan.plan.id,
+        ApprovePlan {
+            plan_digest: recovery_digest.clone(),
+            decision: "approved".into(),
+            comment: Some("approve Operation Run recovery fixture".into()),
+        },
+    )
+    .await
+    .expect("approve Operation Plan for Run recovery");
+
+    let recovery_gate = Arc::new(ApplyGate {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let recovery_bridge = FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: Some(recovery_gate.clone()),
+    };
+    let recovery_apply_started = recovery_gate.started.notified();
+    let recovery_apply = {
+        let db = db.clone();
+        let bridge = recovery_bridge;
+        let tenant_id = owner.tenant_id;
+        let principal_id = owner.principal_id;
+        let plan_id = recovery_plan.plan.id;
+        tokio::spawn(async move {
+            operations::apply_plan(
+                &db,
+                &bridge,
+                tenant_id,
+                principal_id,
+                plan_id,
+                ExecutePlan {
+                    plan_digest: recovery_digest,
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), recovery_apply_started)
+        .await
+        .expect(
+            "Recovery fixture reaches the mutating Adapter after persisting its external boundary",
+        );
+    let recovery_run_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND phase='apply' ORDER BY started_at DESC LIMIT 1",
+            vec![owner.tenant_id.into(), recovery_plan.plan.id.into()],
+        ))
+        .await
+        .expect("find the running Operation Run")
+        .expect("running Operation Run row")
+        .try_get_by("id")
+        .expect("read running Operation Run ID");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE operation_runs SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1 AND id=$2 AND status='running'",
+        vec![owner.tenant_id.into(), recovery_run_id.into()],
+    ))
+    .await
+    .expect("expire the held Operation Run lease");
+
+    let (recovery_a, recovery_b) = tokio::join!(
+        operations::recover_expired_runs(&db),
+        operations::recover_expired_runs(&db),
+    );
+    assert_eq!(
+        recovery_a.expect("first Core recovers expired Operation Run")
+            + recovery_b.expect("second Core checks expired Operation Run"),
+        1,
+        "concurrent Recovery workers must process one Run exactly once"
+    );
+    let recovered: Option<String> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_runs WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), recovery_run_id.into()],
+        ))
+        .await
+        .expect("inspect recovered Operation Run")
+        .map(|row| row.try_get_by("status").expect("read recovered Run status"));
+    assert_eq!(recovered.as_deref(), Some("indeterminate"));
+    let retained_owner: Option<(String, String)> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT state,lease_expires_at::text AS expiry FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='operation' AND operation_run_id=$3",
+            vec![owner.tenant_id.into(),resource_id.into(),recovery_run_id.into()],
+        ))
+        .await
+        .expect("inspect fenced Resource ownership")
+        .map(|row| {
+            (
+                row.try_get_by("state").expect("read Registry state"),
+                row.try_get_by("expiry").expect("read Registry expiry"),
+            )
+        });
+    assert_eq!(
+        retained_owner.as_ref().map(|value| value.0.as_str()),
+        Some("indeterminate")
+    );
+    assert_eq!(
+        retained_owner.as_ref().map(|value| value.1.as_str()),
+        Some("infinity")
+    );
+
+    recovery_gate.release.notify_one();
+    let stale_result = recovery_apply
+        .await
+        .expect("join the stale Operation executor after recovery");
+    assert!(
+        matches!(stale_result, Err(OperationsError::Conflict(_))),
+        "a stale executor must not commit a result after Recovery fenced its Run"
+    );
+    let stale_step_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_run_steps WHERE tenant_id=$1 AND run_id=$2",
+            vec![owner.tenant_id.into(), recovery_run_id.into()],
+        ))
+        .await
+        .expect("inspect stale Operation Run step writes")
+        .expect("stale Operation Run step count")
+        .try_get_by("count")
+        .expect("read stale Operation Run step count");
+    assert_eq!(
+        stale_step_count, 0,
+        "a stale executor must not persist step results after Recovery"
+    );
+    let owner_blocked = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND state='indeterminate'",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("confirm the Resource remains fenced after stale executor returns")
+        .is_some();
+    assert!(
+        owner_blocked,
+        "the stale executor must not release an Indeterminate Resource"
+    );
+
+    let invalid_resolution = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/runs/{recovery_run_id}/resolve"),
+        Some(&owner.token),
+        Some(json!({
+            "decision":"confirmed_succeeded",
+            "rationale":"must reject credential-bearing evidence",
+            "evidence":{"password":"must-not-be-stored"}
+        })),
+    )
+    .await;
+    assert_eq!(invalid_resolution.status(), StatusCode::BAD_REQUEST);
+
+    let resolution = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/operations/runs/{recovery_run_id}/resolve"),
+        Some(&owner.token),
+        Some(json!({
+            "decision":"confirmed_succeeded",
+            "rationale":"Observed device state confirms the requested MTU change was applied.",
+            "evidence":{"observed_state":{"interface":"eth0","mtu":9300},"verification_source":"operator reconciliation"}
+        })),
+    )
+    .await;
+    assert_eq!(resolution.status(), StatusCode::OK);
+    let resolved_run = json_body(resolution).await;
+    assert_eq!(resolved_run["status"], "succeeded");
+    let resolution_history = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/operations/runs/{recovery_run_id}/resolutions"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(resolution_history.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(resolution_history)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let owner_released = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("confirm explicit resolution released the Resource owner")
+        .is_some();
+    assert!(
+        !owner_released,
+        "the Resource owner is released only after explicit resolution"
+    );
+
+    // An expired Run that never persisted the external Adapter boundary is
+    // known not to have changed the device. Recovery must fail it and release
+    // only that Run's active Registry rows without requiring human resolution.
+    let pre_start_run_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,started_by_principal_id,lease_owner,lease_generation,lease_until) \
+         VALUES ($1,$2,$3,'verify',$4,$5,1,clock_timestamp()-interval '1 second')",
+        vec![
+            pre_start_run_id.into(),
+            owner.tenant_id.into(),
+            recovery_plan.plan.id.into(),
+            owner.principal_id.into(),
+            Uuid::new_v4().into(),
+        ],
+    ))
+    .await
+    .expect("seed an expired Operation Run before its external Adapter boundary");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resource_execution_ownerships \
+         (tenant_id,resource_id,owner_kind,operation_plan_id,operation_run_id,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
+         VALUES ($1,$2,'operation',$3,$4,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '15 minutes')",
+        vec![
+            owner.tenant_id.into(),
+            resource_id.into(),
+            recovery_plan.plan.id.into(),
+            pre_start_run_id.into(),
+        ],
+    ))
+    .await
+    .expect("seed the pre-start Run's active Registry owner");
+    assert_eq!(
+        operations::recover_expired_runs(&db)
+            .await
+            .expect("recover Run that expired before Adapter execution"),
+        1
+    );
+    let pre_start_status: Option<String> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status || ':' || (completed_at IS NOT NULL)::text AS state FROM operation_runs WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), pre_start_run_id.into()],
+        ))
+        .await
+        .expect("inspect pre-start Run recovery")
+        .map(|row| row.try_get_by("state").expect("read pre-start recovery state"));
+    assert_eq!(pre_start_status.as_deref(), Some("failed:true"));
+    let pre_start_owner_remains = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=$2",
+            vec![owner.tenant_id.into(), pre_start_run_id.into()],
+        ))
+        .await
+        .expect("inspect pre-start Resource owner after Recovery")
+        .is_some();
+    assert!(
+        !pre_start_owner_remains,
+        "a Run known not to have crossed the Adapter boundary must release its own active owner"
+    );
+    let recovered_plan_status: Option<String> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), recovery_plan.plan.id.into()],
+        ))
+        .await
+        .expect("inspect Plan status after pre-start recovery")
+        .map(|row| row.try_get_by("status").expect("read Plan status"));
+    assert_eq!(
+        recovered_plan_status.as_deref(),
+        Some("verification_failed")
+    );
+
     let response = request(
         &app,
         Method::GET,
@@ -958,7 +1276,7 @@ async fn phase2_operations_http_api_integration() {
     assert_eq!(response.status(), StatusCode::OK);
     let plans = json_body(response).await;
     let listed_plans = plans["items"].as_array().unwrap();
-    assert_eq!(listed_plans.len(), 3);
+    assert_eq!(listed_plans.len(), 4);
     assert!(
         listed_plans
             .iter()

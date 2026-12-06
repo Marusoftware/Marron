@@ -395,17 +395,11 @@ async fn ensure_no_operation_lock(
 ) -> Result<(), MaintenanceError> {
     let active: Option<RequestId> = fetch_one(
         db,
-        "SELECT run_id AS id FROM operation_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at > clock_timestamp() LIMIT 1",
+        "SELECT resource_id AS id FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 LIMIT 1",
         vec![tenant_id.into(), resource_id.into()],
     )
     .await?;
-    let active_job: Option<RequestId> = fetch_one(
-        db,
-        "SELECT job_id AS id FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at > clock_timestamp() LIMIT 1",
-        vec![tenant_id.into(), resource_id.into()],
-    )
-    .await?;
-    if active.is_some() || active_job.is_some() {
+    if active.is_some() {
         return Err(MaintenanceError::Conflict(
             "an Operation or Job is running on this Resource; Maintenance can start after it finishes",
         ));
@@ -1836,8 +1830,8 @@ async fn refresh_work_plan_conflicts_in(
             JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.id=r.protection_owner_id
             WHERE r.policy_snapshot->>'operations:apply' IN ('deny','warn')
             UNION ALL
-            SELECT m.id,t.resource_id,NULL::uuid,'operation_lock','critical_warning',
-                   jsonb_build_object('run_id',l.run_id,'lease_expires_at',l.lease_expires_at)
+            SELECT m.id,t.resource_id,NULL::uuid,'resource_execution_owner','critical_warning',
+                   jsonb_build_object('owner_kind',l.owner_kind,'job_id',l.job_id,'job_attempt_number',l.job_attempt_number,'job_generation',l.job_generation,'operation_plan_id',l.operation_plan_id,'run_id',l.operation_run_id,'work_plan_id',l.work_plan_id,'task_id',l.task_id,'ownership_generation',l.ownership_generation,'lease_expires_at',l.lease_expires_at,'ownership_state',l.state)
             FROM current_targets t
             LEFT JOIN LATERAL (
                 SELECT m.id FROM maintenances m
@@ -1845,8 +1839,8 @@ async fn refresh_work_plan_conflicts_in(
                   AND m.status IN ('scheduled','confirmation_pending','active','interrupted')
                 ORDER BY m.id LIMIT 1
             ) m ON true
-            JOIN operation_resource_locks l
-              ON l.tenant_id=$1 AND l.resource_id=t.resource_id AND l.lease_expires_at>clock_timestamp()
+            JOIN resource_execution_ownerships l
+              ON l.tenant_id=$1 AND l.resource_id=t.resource_id
         )
         SELECT maintenance_id,resource_id,affected_work_plan_id,rule_code,severity,details
         FROM candidates ORDER BY rule_code,resource_id NULLS LAST,affected_work_plan_id NULLS LAST,maintenance_id NULLS LAST

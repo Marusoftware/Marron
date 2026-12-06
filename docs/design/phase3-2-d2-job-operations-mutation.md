@@ -1,12 +1,12 @@
 # Phase 3.2-D.2 — Job / Operations Mutation Integration
 
-**Status:** Design review completed; implementation deferred.
+**Status:** D.2-A design accepted. D.2-B ownership and direct Operations recovery implementation is verified on PostgreSQL 18 in open Draft PR #12. The extended multi-process failure matrix remains a release gate. D.2-C Job-to-Operations handoff is deferred.
 
 **Baseline:** `main` at `d96faf37f473b8a3415ed68d1c5e054db8a10328`; D.1 implementation at `683d7c007e7e4970825ca3bb12bb80003e120ca2`.
 
 **Related Draft PR:** [#12](https://github.com/Marusoftware/Marron/pull/12).
 
-This document records the current implementation findings, the recommended Resource ownership model, the required Job / Operations contract, and the work that must precede a mutating Job Handler. No mutation Handler or schema migration is implemented by this increment.
+This document records the implementation findings, the accepted Resource ownership model, the Job / Operations contract, and the work that must precede a mutating Job Handler. The D.2-B implementation is tracked separately in [Resource Execution Ownership Registry and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md). No mutating Job Handler is enabled by D.2-B.
 
 ## 1. Decision
 
@@ -16,7 +16,9 @@ The recommended target is a PostgreSQL-backed **Resource Execution Ownership Reg
 
 The registry alone is not sufficient. Operations Runs also need durable lease fencing, crash recovery, and an Indeterminate state that retains Resource ownership. The present Operations Run lifecycle does not provide those guarantees. Implementing the handoff before that recovery contract would allow an expired Operations lock to be reused while the previous Run remains unresolved.
 
-## 2. Current implementation findings
+## 2. Implementation findings at the D.2-A baseline
+
+This section is a snapshot of the code before D.2-B. The follow-up implementation and current owner model are described in [the D.2-B record](./phase3-2-d2-b-resource-execution-ownership-recovery.md).
 
 ### 2.1 Job / Worker
 
@@ -179,16 +181,16 @@ Required state behavior:
 
 ## 7. Migration and compatibility requirements
 
-The registry migration must account for existing Job and Operation lock rows. It must fail rather than choose an owner if conflicting live rows exist for one Resource. Expired Operation locks associated with `running` Runs must be reconciled or migrated as Indeterminate; they must not be silently discarded. Existing Job Indeterminate leases remain fenced.
+Migration `0022_resource_execution_ownership` accounts for existing Job and Operation lock rows. It fails rather than choose an owner if both legacy lock tables contain the same Tenant / Resource, and it fails when a legacy Operation lock points to a terminal Run. An expired or incomplete legacy Operation lock set becomes Indeterminate and every Plan target is retained as a fenced owner. Existing Job and Attempt Indeterminate state is preserved.
 
-The Up migration must preserve Tenant-composite foreign keys, Resource uniqueness, owner generation, and unresolved state. The Down migration must refuse while registry ownership, linked Runs, or resolution history cannot be represented by the old tables. It must not delete Job / Operation history or release an owner to make rollback succeed.
+The Up migration preserves Tenant-composite foreign keys, Resource uniqueness, a persistent per-Resource generation counter, and unresolved state. Legacy lock names remain read-only compatibility views. The Down migration refuses while Registry rows, generation history, resolution history, Operation Run fencing / external-effect history, or new unified-owner conflict records cannot be represented by the old schema. It does not delete Job / Operation history or release an owner to make rollback succeed.
 
 All lock consumers must migrate together: Job acquisition / renewal / recovery / resolution, Operations Apply / Verify / Rollback, manual Protection, Maintenance start / resume, and any conflict queries. `resource.state.collect` must continue using the same Resource-scoped boundary and remain read-only. Unregistered Task kinds remain fail-closed.
 
 ## 8. Implementation sequence
 
-1. **D.2-A — Design (this document):** record the shared ownership direction, authorization contract, crash behavior, state mapping, and migration constraints.
-2. **D.2-B — Ownership and recovery foundation:** introduce the registry and Operation Run fencing / Indeterminate / resolution lifecycle; migrate all existing lock readers and writers; prove crash recovery and direct Operations compatibility.
+1. **D.2-A — Design (this document):** accepted shared ownership direction, authorization contract, crash behavior, state mapping, and migration constraints.
+2. **D.2-B — Ownership and recovery foundation (implemented):** Draft PR #12 adds the Registry, persistent Resource generations, legacy-lock migration / read-only views, direct Operation Run fencing / Indeterminate / resolution, Core recovery worker, and unified lock readers / writers. The configured PostgreSQL 18 migration and runtime integration suite passes. Multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates.
 3. **D.2-C — Operations Job API:** add the transactional Job-to-Run handoff and atomic return, keep ownership across Apply / Verify / Rollback, and connect Job / Run resolution and Audit / Outbox evidence.
 4. **D.2-D — First mutating Handler:** enable one explicitly typed Task kind using an existing current Plan and human Approval. Keep arbitrary Adapter commands and automatic Approval out of the Handler contract.
 
@@ -207,7 +209,7 @@ Do not start D.2-D until D.2-B and D.2-C pass the concurrency, multi-Core, stale
 - Cancellation before and after handoff; retry and replay rules; Task Verification and WorkPlan close-out.
 - Audit, Outbox, Job Attempt, Operation Run Step, evidence, and migration Down refusal with unresolved ownership.
 
-No application tests were run for this design-only increment because it adds no executable code or migration. The documentation diff is checked before commit.
+For the D.2-B implementation status and actual verification results, see [the D.2-B implementation record](./phase3-2-d2-b-resource-execution-ownership-recovery.md). Its PostgreSQL 18 integration results cover the listed migration / runtime cases; multi-process failure campaigns and the D.2-C handoff remain release gates.
 
 ## 10. Plugin Handler boundary
 
@@ -215,7 +217,7 @@ Future Plugin Handlers must call the same Core-owned Operations Execution servic
 
 ## 11. Deferred implementation details
 
-- The exact SQL representation of the registry and compatibility treatment of legacy lock tables must be finalized during D.2-B against all current lock consumers.
+- The D.2-B SQL representation is in Migration `0022`: `resource_execution_ownerships` is the sole writable owner table, while the old lock names are read-only compatibility views. Any remaining external reader must be checked before deployment.
 - A Job approval-wait state is not present. Initial Job mutation is restricted to an already prepared and approved Plan; asynchronous approval waiting is a separate extension.
-- The exact Operation Run resolution API and its coordination with Job resolution must be implemented as one reviewed lifecycle. Neither resolver may release a Resource while the other side remains Indeterminate.
+- Direct Operations Run resolution is implemented in D.2-B. Job-originated Run resolution and its atomic coordination with Job resolution are deferred to D.2-C. The D.2-B API refuses Job-originated Runs, and neither resolver may release a Resource while the other side remains Indeterminate.
 - Device-side fencing is adapter / protocol dependent. Until an already dispatched command can be proven stopped or completed, the Core must retain Indeterminate ownership and require observation / evidence.

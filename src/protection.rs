@@ -20,7 +20,7 @@ use crate::{
 pub const DEFAULT_POLICY_KEY: &str = "protection.default";
 pub const DEFAULT_POLICY_VERSION: i32 = 1;
 
-pub const PROTECTION_ACTIONS: [&str; 20] = [
+pub const PROTECTION_ACTIONS: [&str; 21] = [
     "discovery:read",
     "discovery:ingest",
     "devices:backup",
@@ -36,6 +36,7 @@ pub const PROTECTION_ACTIONS: [&str; 20] = [
     "operations:apply",
     "operations:verify",
     "operations:rollback",
+    "operations:resolve",
     "operations:manual_change",
     "operations:auto_repair",
     "jobs:execute",
@@ -60,6 +61,7 @@ pub fn default_policy_snapshot() -> JsonValue {
         "operations:apply": "deny",
         "operations:verify": "deny",
         "operations:rollback": "deny",
+        "operations:resolve": "deny",
         "operations:manual_change": "deny",
         "operations:auto_repair": "deny",
         "jobs:execute": "deny",
@@ -390,18 +392,11 @@ async fn ensure_no_operation_lock(
 ) -> Result<(), OperationsError> {
     let active: Option<LegacyRequestId> = fetch_one(
         db,
-        "SELECT run_id AS id FROM operation_resource_locks \
-         WHERE tenant_id = $1 AND resource_id = $2 AND lease_expires_at > clock_timestamp()",
+        "SELECT resource_id AS id FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 LIMIT 1",
         vec![tenant_id.into(), resource_id.into()],
     )
     .await?;
-    let active_job: Option<LegacyRequestId> = fetch_one(
-        db,
-        "SELECT job_id AS id FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at > clock_timestamp() LIMIT 1",
-        vec![tenant_id.into(), resource_id.into()],
-    )
-    .await?;
-    if active.is_some() || active_job.is_some() {
+    if active.is_some() {
         return Err(OperationsError::Conflict(
             "an Operation or Job is currently operating on this Resource; Protection can start after it finishes",
         ));
@@ -1256,6 +1251,15 @@ mod tests {
         assert_eq!(
             Effect::parse(snapshot.get("operations:apply").and_then(JsonValue::as_str)),
             Effect::Deny
+        );
+        assert_eq!(
+            Effect::parse(
+                snapshot
+                    .get("operations:resolve")
+                    .and_then(JsonValue::as_str)
+            ),
+            Effect::Deny,
+            "human recovery must remain explicitly denied by default"
         );
         assert_eq!(
             Effect::parse(

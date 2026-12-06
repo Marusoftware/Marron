@@ -474,8 +474,15 @@ async fn request_cancellation_inner(
     let transaction = db.begin().await?;
     let state: Option<CancelState> = fetch_one(
         &transaction,
-        "SELECT status, cancel_requested_at FROM jobs \
-         WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT job.status,job.cancel_requested_at, \
+                COALESCE(attempt.external_started_at IS NOT NULL,false) AS external_operation_started \
+         FROM jobs job \
+         LEFT JOIN LATERAL ( \
+             SELECT external_started_at FROM job_attempts \
+              WHERE tenant_id=job.tenant_id AND job_id=job.id \
+              ORDER BY attempt_number DESC LIMIT 1 \
+         ) attempt ON true \
+         WHERE job.tenant_id = $1 AND job.id = $2 FOR UPDATE OF job",
         vec![tenant_id.into(), job_id.into()],
     )
     .await?;
@@ -486,6 +493,40 @@ async fn request_cancellation_inner(
         authorize_job_action(&transaction, context, job_id, "jobs:cancel").await?;
     }
     let outcome = match state.status.as_str() {
+        "queued" | "retry_waiting" if state.external_operation_started => {
+            execute(
+                &transaction,
+                "UPDATE jobs SET status='indeterminate',cancel_requested_at=COALESCE(cancel_requested_at,now()), \
+                        manual_retry_authorized=false,lease_owner=NULL,lease_until=NULL, \
+                        completed_at=NULL,updated_at=now(),last_error_code='external_outcome_unknown', \
+                        last_error_message='Cancellation stopped further retries; the previous external result requires reconciliation' \
+                 WHERE tenant_id=$1 AND id=$2 AND status IN ('queued','retry_waiting')",
+                vec![tenant_id.into(), job_id.into()],
+            )
+            .await?;
+            execute(
+                &transaction,
+                "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() \
+                 WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
+                vec![tenant_id.into(), job_id.into()],
+            )
+            .await?;
+            append_raw_job_event(
+                &transaction,
+                tenant_id,
+                job_id,
+                &format!("job:{job_id}:indeterminate:cancel-after-external"),
+                "job.indeterminate",
+                json!({
+                    "job_id":job_id,
+                    "status":"indeterminate",
+                    "reason":"cancellation_after_external_operation_start",
+                    "external_operation_started":true
+                }),
+            )
+            .await?;
+            CancellationOutcome::IndeterminateRequiresResolution
+        }
         "queued" | "retry_waiting" => {
             execute(
                 &transaction,
@@ -506,7 +547,7 @@ async fn request_cancellation_inner(
             .await?;
             execute(
                 &transaction,
-                "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
                 vec![tenant_id.into(), job_id.into()],
             )
             .await?;
@@ -568,6 +609,7 @@ async fn request_cancellation_inner(
 struct CancelState {
     status: String,
     cancel_requested_at: Option<DateTime<Utc>>,
+    external_operation_started: bool,
 }
 
 #[derive(FromQueryResult)]
@@ -741,6 +783,29 @@ async fn resolve_indeterminate_job_inner(
             "only an indeterminate Job with a frozen retry policy can be resolved",
         ));
     }
+
+    // D.2-C will coordinate Job and Operation Run resolution in one
+    // transaction. Until that contract exists, resolving one side must never
+    // release a Resource while a linked Run or its Registry owner remains.
+    let linked_operation: Option<Exists> = fetch_one(
+        &transaction,
+        "SELECT EXISTS(SELECT 1 FROM operation_runs run \
+           WHERE run.tenant_id=$1 AND run.job_id=$2 \
+             AND (run.status IN ('running','indeterminate') \
+                  OR EXISTS(SELECT 1 FROM resource_execution_ownerships owner \
+                             WHERE owner.tenant_id=run.tenant_id \
+                               AND owner.owner_kind='operation' \
+                               AND owner.operation_run_id=run.id))) AS exists",
+        vec![tenant_id.into(), job_id.into()],
+    )
+    .await?;
+    if linked_operation.is_some_and(|row| row.exists) {
+        transaction.rollback().await?;
+        return Err(JobsError::Invalid(
+            "Job resolution is blocked while a linked Operation Run or Resource owner remains unresolved",
+        ));
+    }
+
     let retry_safety = JobRetrySafety::parse(state.retry_safety.as_deref().unwrap_or_default())?;
     let resolution_id = Uuid::new_v4();
     execute(
@@ -790,14 +855,14 @@ async fn resolve_indeterminate_job_inner(
     if decision == "authorize_replay" {
         execute(
             &transaction,
-            "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+            "UPDATE resource_execution_ownerships SET state='active',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
             vec![tenant_id.into(), job_id.into()],
         )
         .await?;
     } else {
         execute(
             &transaction,
-            "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+            "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
             vec![tenant_id.into(), job_id.into()],
         )
         .await?;
@@ -1261,7 +1326,7 @@ async fn begin_work_plan_resource_operation(
         }
         let operation_lock: Option<Exists> = fetch_one(
             &transaction,
-            "SELECT EXISTS(SELECT 1 FROM operation_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND lease_expires_at>clock_timestamp()) AS exists",
+            "SELECT EXISTS(SELECT 1 FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='operation') AS exists",
             vec![lease.tenant_id.into(), (*resource_id).into()],
         )
         .await?;
@@ -1277,7 +1342,7 @@ async fn begin_work_plan_resource_operation(
         // Resource protected until reconciliation or a safe new attempt.
         let inserted = execute(
             &transaction,
-            "INSERT INTO job_resource_locks (tenant_id,resource_id,job_id,attempt_number,generation,lease_owner,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'infinity'::timestamptz) ON CONFLICT (tenant_id,resource_id) DO UPDATE SET job_id=EXCLUDED.job_id,attempt_number=EXCLUDED.attempt_number,generation=EXCLUDED.generation,lease_owner=EXCLUDED.lease_owner,lease_expires_at=EXCLUDED.lease_expires_at,acquired_at=clock_timestamp() WHERE job_resource_locks.lease_expires_at<=clock_timestamp() OR (job_resource_locks.job_id=EXCLUDED.job_id AND job_resource_locks.generation<EXCLUDED.generation)",
+            "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,work_plan_id,task_id,acquired_at,heartbeat_at,lease_expires_at) VALUES ($1,$2,'job',$3,$4,$5,$6,resource_execution_next_generation($1,$2),'active',(SELECT link.work_plan_id FROM work_plan_task_jobs link WHERE link.tenant_id=$1 AND link.job_id=$3),(SELECT link.task_id FROM work_plan_task_jobs link WHERE link.tenant_id=$1 AND link.job_id=$3),clock_timestamp(),clock_timestamp(),'infinity'::timestamptz) ON CONFLICT (tenant_id,resource_id) DO UPDATE SET job_attempt_number=EXCLUDED.job_attempt_number,job_generation=EXCLUDED.job_generation,job_lease_owner=EXCLUDED.job_lease_owner,ownership_generation=EXCLUDED.ownership_generation,state='active',work_plan_id=EXCLUDED.work_plan_id,task_id=EXCLUDED.task_id,acquired_at=clock_timestamp(),heartbeat_at=clock_timestamp(),lease_expires_at='infinity'::timestamptz WHERE resource_execution_ownerships.owner_kind='job' AND resource_execution_ownerships.job_id=EXCLUDED.job_id AND resource_execution_ownerships.job_generation<EXCLUDED.job_generation AND resource_execution_ownerships.state='active'",
             vec![lease.tenant_id.into(), (*resource_id).into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into()],
         )
         .await?;
@@ -1799,7 +1864,7 @@ async fn claim_next_job(
                 .await?;
                 execute(
                     &transaction,
-                    "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+                    "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
                     vec![candidate.tenant_id.into(), candidate.id.into()],
                 )
                 .await?;
@@ -1840,7 +1905,7 @@ async fn claim_next_job(
                 .await?;
                 execute(
                     &transaction,
-                    "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                    "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
                     vec![candidate.tenant_id.into(), candidate.id.into()],
                 )
                 .await?;
@@ -1875,7 +1940,7 @@ async fn claim_next_job(
                 .await?;
                 execute(
                     &transaction,
-                    "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                    "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
                     vec![candidate.tenant_id.into(), candidate.id.into()],
                 )
                 .await?;
@@ -1911,14 +1976,14 @@ async fn claim_next_job(
             if candidate.external_operation_started {
                 execute(
                     &transaction,
-                    "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+                    "UPDATE resource_execution_ownerships SET state='active',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
                     vec![candidate.tenant_id.into(), candidate.id.into()],
                 )
                 .await?;
             } else {
                 execute(
                     &transaction,
-                    "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
+                    "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
                     vec![candidate.tenant_id.into(), candidate.id.into()],
                 )
                 .await?;
@@ -2055,14 +2120,66 @@ async fn renew_job_lease(
         transaction.rollback().await?;
         return Ok(None);
     };
-    execute(
+    let resource_owner_state: Option<ResourceOwnerState> = fetch_one(
         &transaction,
-        "UPDATE job_resource_locks SET lease_expires_at=now()+($5::bigint*interval '1 millisecond') WHERE tenant_id=$1 AND job_id=$2 AND lease_owner=$3 AND generation=$4",
-        vec![lease.tenant_id.into(), lease.job_id.into(), lease.lease_owner.into(), lease.generation.into(), duration_millis(duration).into()],
+        "SELECT \
+           (SELECT count(*) FROM work_plan_task_jobs link \
+             JOIN work_plan_resource_targets target \
+               ON target.tenant_id=link.tenant_id AND target.work_plan_id=link.work_plan_id \
+            WHERE link.tenant_id=$1 AND link.job_id=$2) AS expected, \
+           (SELECT count(*) FROM resource_execution_ownerships owner \
+             WHERE owner.tenant_id=$1 AND owner.owner_kind='job' AND owner.job_id=$2 \
+               AND owner.job_lease_owner=$3 AND owner.job_generation=$4 \
+               AND owner.job_attempt_number=$5) AS current",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.lease_owner.into(),
+            lease.generation.into(),
+            lease.attempt_number.into(),
+        ],
     )
     .await?;
+    let resource_owner_state = resource_owner_state.ok_or(JobsError::LeaseLost)?;
+    if resource_owner_state.expected != resource_owner_state.current {
+        transaction.rollback().await?;
+        return Ok(None);
+    }
+    let ownership_renewed = execute(
+        &transaction,
+        "UPDATE resource_execution_ownerships SET lease_expires_at=clock_timestamp()+($6::bigint*interval '1 millisecond'),heartbeat_at=clock_timestamp() \
+         WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2 AND job_lease_owner=$3 \
+           AND job_generation=$4 AND job_attempt_number=$5 AND state='active' \
+           AND EXISTS (SELECT 1 FROM work_plan_task_jobs link \
+             JOIN work_plan_resource_targets target \
+               ON target.tenant_id=link.tenant_id AND target.work_plan_id=link.work_plan_id \
+            WHERE link.tenant_id=resource_execution_ownerships.tenant_id \
+              AND link.job_id=resource_execution_ownerships.job_id \
+              AND link.work_plan_id=resource_execution_ownerships.work_plan_id \
+              AND link.task_id=resource_execution_ownerships.task_id \
+              AND target.resource_id=resource_execution_ownerships.resource_id)",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.lease_owner.into(),
+            lease.generation.into(),
+            lease.attempt_number.into(),
+            duration_millis(duration).into(),
+        ],
+    )
+    .await?;
+    if ownership_renewed.rows_affected() != resource_owner_state.expected as u64 {
+        transaction.rollback().await?;
+        return Ok(None);
+    }
     transaction.commit().await?;
     Ok(Some(renewed.cancel_requested))
+}
+
+#[derive(FromQueryResult)]
+struct ResourceOwnerState {
+    expected: i64,
+    current: i64,
 }
 
 #[derive(FromQueryResult)]
@@ -2142,8 +2259,8 @@ async fn complete_claim(
     }
     execute(
         &transaction,
-        "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
-        vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+        "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2 AND job_lease_owner=$3 AND job_generation=$4",
+        vec![claim.lease.tenant_id.into(), claim.lease.job_id.into(), claim.lease.lease_owner.into(), claim.lease.generation.into()],
     )
     .await?;
     append_raw_job_event(
@@ -2347,18 +2464,25 @@ async fn fail_claim(
             return Ok(None);
         }
     }
-    if indeterminate || (retry && guard.external_operation_started) {
+    if indeterminate {
         execute(
             &transaction,
-            "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+            "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+        )
+        .await?;
+    } else if retry && guard.external_operation_started {
+        execute(
+            &transaction,
+            "UPDATE resource_execution_ownerships SET state='active',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
             vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
         )
         .await?;
     } else {
         execute(
             &transaction,
-            "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
-            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+            "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2 AND job_lease_owner=$3 AND job_generation=$4",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into(), claim.lease.lease_owner.into(), claim.lease.generation.into()],
         )
         .await?;
     }
@@ -2495,15 +2619,15 @@ async fn cancel_claim(
     if status == "indeterminate" {
         execute(
             &transaction,
-            "UPDATE job_resource_locks SET lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND job_id=$2",
+            "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2",
             vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
         )
         .await?;
     } else {
         execute(
             &transaction,
-            "DELETE FROM job_resource_locks WHERE tenant_id=$1 AND job_id=$2",
-            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into()],
+            "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2 AND job_lease_owner=$3 AND job_generation=$4",
+            vec![claim.lease.tenant_id.into(), claim.lease.job_id.into(), claim.lease.lease_owner.into(), claim.lease.generation.into()],
         )
         .await?;
     }
@@ -2763,7 +2887,7 @@ fn validate_event_envelope(
     Ok(())
 }
 
-fn contains_sensitive_key(value: &JsonValue) -> bool {
+pub(crate) fn contains_sensitive_key(value: &JsonValue) -> bool {
     match value {
         JsonValue::Object(object) => object
             .iter()

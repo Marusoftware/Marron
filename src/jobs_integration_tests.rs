@@ -574,6 +574,103 @@ async fn phase3_jobs_worker_outbox_postgres_integration() {
         CancellationOutcome::AlreadyFinished
     );
 
+    // An idempotent external attempt may be scheduled for retry while its
+    // Resource owner remains fenced. Cancelling that retry must turn the Job
+    // Indeterminate and retain the owner until explicit reconciliation.
+    let retry_cancel_job = enqueue_job(
+        &db,
+        tenant_id,
+        job(
+            "test.retry-cancel-after-external",
+            "retry-cancel-after-external",
+        ),
+    )
+    .await
+    .expect("enqueue retryable external Job for cancellation test");
+    let mut retry_cancel_registry = JobRegistry::new();
+    retry_cancel_registry
+        .register(
+            "test.retry-cancel-after-external",
+            JobRetrySafety::Idempotent,
+            ExternalTimeout,
+        )
+        .expect("register retryable external timeout handler");
+    let retry_cancel_worker =
+        JobWorker::new(db.clone(), retry_cancel_registry, short_worker_config())
+            .expect("build retryable external Worker");
+    assert!(matches!(
+        retry_cancel_worker
+            .run_once()
+            .await
+            .expect("schedule retry after the external boundary"),
+        WorkerTick::Processed {
+            status: "retry_scheduled",
+            ..
+        }
+    ));
+    let retry_cancel_attempts = list_job_attempts(&db, tenant_id, retry_cancel_job.job.id, 10)
+        .await
+        .expect("read retryable external Attempt");
+    assert_eq!(retry_cancel_attempts.len(), 1);
+    assert!(retry_cancel_attempts[0].external_started_at.is_some());
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','retry-cancel-resource-owner')",
+        vec![resource_id.into(), tenant_id.into()],
+    ))
+    .await
+    .expect("create Resource for retry cancellation ownership");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resource_execution_ownerships \
+         (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
+         VALUES ($1,$2,'job',$3,$4,$5,$6,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),'infinity'::timestamptz)",
+        vec![
+            tenant_id.into(),
+            resource_id.into(),
+            retry_cancel_job.job.id.into(),
+            retry_cancel_attempts[0].attempt_number.into(),
+            retry_cancel_attempts[0].generation.into(),
+            retry_cancel_attempts[0].lease_owner.into(),
+        ],
+    ))
+    .await
+    .expect("seed the Resource owner retained by the retrying Job");
+    assert_eq!(
+        request_cancellation(&db, tenant_id, retry_cancel_job.job.id)
+            .await
+            .expect("cancel retry after an external effect"),
+        CancellationOutcome::IndeterminateRequiresResolution
+    );
+    let retry_cancel_record = get_job(&db, tenant_id, retry_cancel_job.job.id)
+        .await
+        .expect("read cancelled retry Job")
+        .expect("retry Job exists");
+    assert_eq!(retry_cancel_record.status, "indeterminate");
+    let retained_owner = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT state,lease_expires_at='infinity'::timestamptz AS fenced \
+             FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND job_id=$3",
+            vec![tenant_id.into(), resource_id.into(), retry_cancel_job.job.id.into()],
+        ))
+        .await
+        .expect("inspect retained Job Resource owner")
+        .expect("Indeterminate Job keeps its Resource owner");
+    assert_eq!(
+        retained_owner
+            .try_get_by::<String, _>("state")
+            .expect("read Registry state"),
+        "indeterminate"
+    );
+    assert!(
+        retained_owner
+            .try_get_by::<bool, _>("fenced")
+            .expect("read Registry fencing"),
+        "a cancelled retry with an external effect must retain an infinite Resource fence"
+    );
+
     // An expired lease after an external operation has started is not proof
     // of failure. Reconcilable and non-replayable kinds become Indeterminate
     // and are not ordinary Worker claim candidates.

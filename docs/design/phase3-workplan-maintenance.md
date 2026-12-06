@@ -553,11 +553,11 @@ Require:
 - a non-empty reason;
 - explicit actor and current time;
 - validation that the Resource belongs to the same Tenant;
-- the same Resource row lock and operation_resource_locks check as ordinary Protection creation;
+- the same Resource row lock and Resource Execution Ownership Registry check as ordinary Protection creation;
 - atomic activation of Maintenance and its Maintenance-owned Protection Requests;
 - Audit Event and Outbox event in the same transaction.
 
-This path must not bypass an active Operation Run lock. If an operation is currently executing on the Resource, immediate Maintenance start fails with a conflict and can be retried after the run closes.
+This path must not bypass any Resource Execution Ownership row, including an expired or Indeterminate owner. If another execution owns the Resource, immediate Maintenance start fails with a conflict and can be retried after the owner is reconciled.
 
 ## 7. Protection Request and Effective Protection
 
@@ -701,7 +701,7 @@ The required flow for a Protection mutation is:
 1. Lock its business owner roots first (WorkPlan, then linked Maintenance, then Task / dependency rows when applicable), in stable UUID order.
 2. Lock all affected Resource rows in ascending UUID order.
 3. Lock / insert the typed Owner Registry rows and then the Request rows in stable UUID order. For a new Request, create Owner Registry and Request in the same transaction.
-4. Check existing unexpired Operation Resource locks, validate owner scope / status / expiry and Policy, and mutate only the selected Request.
+4. Check for any `resource_execution_ownerships` row for the Resource, including expired and Indeterminate owners. An existing execution owner blocks conflicting Protection start / resume; expiry alone never releases it. Validate owner scope / status / expiry and Policy, then mutate only the selected Request.
 5. Append domain history, Audit, and Outbox in the same transaction; commit.
 
 Plan creation now locks its target Resources and calls the shared evaluator for `operations:plan`. Preview performs an early check for feedback and a fresh check before saving its result; the final Run guard remains authoritative if state changes after Preview. Approval evaluates `operations:approve` while holding its target Resource locks. Apply, Verify, and Rollback check the phase-specific action before and after acquiring all target Resource locks, then insert the Operation Run and persisted Resource locks in the same transaction. Apply, Verify, and Rollback are authoritative and must:
@@ -710,10 +710,10 @@ Plan creation now locks its target Resources and calls the shared evaluator for 
 2. Revalidate Plan status, digest, approval, and other current preconditions.
 3. Perform the early Protection query if desired, then lock all target Resource rows in ascending UUID order.
 4. Issue a separate Protection query after the Resource locks are acquired. Under PostgreSQL's default `READ COMMITTED` isolation this statement receives a fresh snapshot after any lock wait. Apply must deny if any target is denied.
-5. Create the Operation Run and the distinct persisted `operation_resource_locks` rows in that same transaction. If any Resource lease cannot be acquired, roll back the entire transaction.
+5. Create the Operation Run and its `resource_execution_ownerships` rows in that same transaction. The Registry primary key enforces one owner per Tenant / Resource across Jobs and Operations. If any Resource owner cannot be acquired, roll back the entire transaction.
 6. Commit before invoking any Adapter or external API. The persisted lock / lease prevents a Protection creator from starting while the operation is executing.
 
-Task-backed mutation Jobs lock WorkPlan -> Task -> Operation Plan (if used) -> Job / Attempt lease rows -> all target Resources -> Protection projection -> Operation Run / Operations Resource lock. Validate Job owner UUID, Generation, Attempt identity, and unexpired lease; then evaluate Effective Protection and write `external_started_at` in the same transaction. The Job Lease proves which Worker may advance the Job; the Operations Resource lock serializes infrastructure changes. Neither substitutes for the other. A mutation-capable Task must use the Operations execution path or an equivalent shared Resource lock; a Job Lease alone is insufficient.
+Task-backed mutation Jobs lock WorkPlan -> Task -> Operation Plan (if used) -> Job / Attempt lease rows -> all target Resources -> Protection projection -> Resource Execution Ownership -> Operation Run. Validate Job owner UUID, Generation, Attempt identity, and unexpired lease; then evaluate Effective Protection and write `external_started_at` in the same transaction. The Job Lease proves which Worker may advance the Job; the Registry serializes infrastructure changes. Neither substitutes for the other. A mutation-capable Task must use the Operations execution path or an equivalent shared Resource owner; a Job Lease alone is insufficient.
 
 **Global row-lock order for future cross-domain transactions** (omit categories not involved; sort IDs within each category):
 
@@ -727,26 +727,26 @@ Task-backed mutation Jobs lock WorkPlan -> Task -> Operation Plan (if used) -> J
 8. Operation Run and persisted Operations Resource-lock rows.
 9. Append-only domain history, Audit, and Outbox inserts.
 
-The current Phase 2 Operations paths do not lock WorkPlan / Task rows. A WorkPlan completion / cancellation transaction must not lock an Operations Plan row after it has locked a Resource; it only inspects the operation-lock projection while holding the Resource gate. This avoids a reverse Plan / Resource ordering. The current `release_protection` locks the legacy Protection row but not the Resource row; Phase 3.2-B must change owner-scoped Request activation / release / expiry to acquire the Resource row first. When a transaction participates in multiple domains, it must acquire earlier categories before later ones and must not acquire an earlier category after a later category.
+The direct Operations paths do not lock WorkPlan / Task rows. A WorkPlan completion / cancellation transaction must not lock an Operations Plan row after it has locked a Resource; it inspects the Resource Execution Ownership Registry while holding the Resource gate. This avoids a reverse Plan / Resource ordering. When a transaction participates in multiple domains, it must acquire earlier categories before later ones and must not acquire an earlier category after a later category.
 
 The Phase 3.2-B Apply vs Protection creation paths are linearized as follows:
 
 - If the Protection transaction obtains the Resource row first, Apply waits. After the Protection commit, Apply obtains the Resource row and reads the newly active Request in a fresh statement snapshot, so Apply is denied.
-- If Apply obtains the Resource row first, it evaluates the current Request set and creates the Operation Run / persisted Resource lock before commit. A concurrent Protection create / activation waits; after Apply commits, the Protection transaction sees the unexpired Operation Resource lock and fails with a conflict. It cannot create a gap between a preflight check and the external operation.
+- If Apply obtains the Resource row first, it evaluates the current Request set and creates the Operation Run / Resource Execution Ownership row before commit. A concurrent Protection create / activation waits; after Apply commits, the Protection transaction sees the Registry owner and fails with a conflict. It cannot create a gap between a preflight check and the external operation.
 - Request release / activation and WorkPlan completion use the same Resource gate. WorkPlan completion locks the WorkPlan first; a new WorkPlan-owned Request must also lock that WorkPlan, so a terminal WorkPlan cannot acquire a new Request after close-out. A different owner's Request serializes on the Resource and remains independently effective; releasing it never removes another owner's Request.
 - Multi-Resource Operations lock the entire validated set in ascending UUID order and make the decision atomically. If any target is denied or any lock cannot be acquired, no partial Run / external marker is committed.
 
 No external API, Adapter, device call, Chat / Calendar delivery, or other network side effect may occur inside a DB transaction. Commit the Operation Run / Resource lock / external-start marker first, call the external system after commit, then persist outcome in a separately fenced transaction. On uncertain outcome, use Indeterminate rather than blind replay.
 
-The code uses `DatabaseConnection::begin()` and PostgreSQL's default `READ COMMITTED` isolation. The Phase 3.2-B Apply / Verify / Rollback path performs an early shared-evaluator check, locks the Operation Plan and target Resources, then performs the final action-specific evaluator check before inserting `operation_runs` and `operation_resource_locks` in the same transaction. The Adapter call starts only after `start_run` commits. Protection creation / activation / release locks the Resource row before checking persisted Operation Resource locks. Plan creation and Approval now lock Resources while evaluating; Preview rechecks before it saves. This is the implemented shared Effective Protection boundary.
+The code uses `DatabaseConnection::begin()` and PostgreSQL's default `READ COMMITTED` isolation. The Phase 3.2-D.2-B Apply / Verify / Rollback path performs an early shared-evaluator check, locks the Operation Plan and target Resources, then performs the final action-specific evaluator check before inserting `operation_runs` and `resource_execution_ownerships` in the same transaction. The Adapter call starts only after `start_run` commits. Protection creation / activation / release locks the Resource row before checking the Registry. Plan creation and Approval lock Resources while evaluating; Preview rechecks before it saves. The complete Registry / Recovery contract is recorded in [D.2-B](./phase3-2-d2-b-resource-execution-ownership-recovery.md).
 
 For SQLSTATE `40P01` (deadlock) or `40001` (serialization failure), roll back and retry the entire transaction at most three times with bounded jitter, retaining the same idempotency key. Retry only while no external-start marker or external side effect has been committed. After an external start, do not replay the action as a transaction retry; reconcile through the Job / Operation outcome protocol.
 
 ### 7.7 Lock ownership and scheduler safety
 
-- A database row lock is a short transaction-scoped serialization gate. An Operations Resource lock is a durable, expiring execution lease that remains after the transaction commits while an Adapter operation is in progress.
-- A Job Lease is a Worker ownership / generation fence. It does not reserve a Resource, make Protection ineffective, or replace an Operations Resource lock.
-- A WorkPlan / Maintenance / Protection transition must check persisted Operation Resource locks after locking the Resource. Apply must check Protection after locking the same Resource. This is the shared race boundary across all Core instances.
+- A database Resource row lock is a short transaction-scoped serialization gate. A Resource Execution Ownership row is the durable owner record that remains after the transaction commits while work is in progress. It carries a lease for active owner monitoring and an Indeterminate state that does not expire automatically.
+- A Job Lease is a Worker ownership / generation fence. It does not reserve a Resource, make Protection ineffective, or replace the Resource Execution Ownership row.
+- A WorkPlan / Maintenance / Protection transition must check the Resource Execution Ownership Registry after locking the Resource. Apply must check Protection after locking the same Resource. The unique Tenant / Resource key is the shared owner boundary across all Core instances.
 - Multi-Core schedulers use PostgreSQL predicates and row locks (for example, `FOR UPDATE SKIP LOCKED`) plus a unique idempotency key for due transitions / Outbox events. A process-local mutex or one designated scheduler process is not an authority. Duplicate schedulers must converge on one transition and one event.
 - The current design does not claim multi-Core HA, distributed fencing outside PostgreSQL, or protection against an external device that ignores operation fencing.
 
@@ -770,7 +770,7 @@ Evaluate at least:
 - overlap between one WorkPlan's impacted/dependency targets and another WorkPlan's direct targets;
 - Maintenance still awaiting confirmation after planned_start_at;
 - existing Effective Protection on a target;
-- an Operation Run lock or other current execution that may delay Maintenance start.
+- any Resource Execution Ownership row, including Job / Attempt and Operation Run owners, that may delay Maintenance start.
 
 ### 8.2 Severity and presentation
 
@@ -778,7 +778,7 @@ Proposed severity:
 
 - info — shared target or informational dependency overlap;
 - warning — overlapping Maintenance windows or assignee schedules;
-- critical warning — overdue confirmation, active Operation Run, or a protection restriction that will block a planned action.
+- critical warning — overdue confirmation, active or Indeterminate execution owner, or a protection restriction that will block a planned action.
 
 “Critical warning” remains a WorkPlan UI label. It does not replace an Operations authorization or protection decision.
 
@@ -995,7 +995,7 @@ Implemented test coverage includes Protection snapshot / aggregation unit tests,
 - Deny dominates warning/allow across policy snapshots.
 - Concurrent Protection creation and Apply serialize on the same Resource row.
 - Apply rechecks Effective Protection under lock immediately before acquiring the operation Run lock.
-- An active Operation Run prevents new Maintenance/Protection activation.
+- Any Resource Execution Ownership row, including an expired or Indeterminate owner, prevents new Maintenance / Protection activation until it is reconciled.
 - Read-only Discovery and monitoring remain available.
 - Existing Operations Plan / Preview / Apply / Verify / Rollback behavior is regression-tested against the action matrix.
 - Generic legacy DELETE cannot release a source-owned Request.
@@ -1084,7 +1084,7 @@ The Phase 3.2-D implementation is recorded on `codex/phase3-2-d-workplan-job`, b
 - The Outbox projection worker consumes only Job events linked to a WorkPlan Task. The consumer receipt, Task / WorkPlan version changes, Domain History and Audit writes share a transaction. Duplicate delivery does not rewrite an unchanged projection, and only the latest Task execution updates the Task projection.
 - Resource-targeted handlers must call `JobContext::begin_external_operation_for_resources`. It locks the WorkPlan and Task, validates the exact live Job lease, checks requester authorization for each WorkPlan target, recognizes an active Maintenance-owned Protection request for `maintenance:execute`, evaluates Effective Protection, checks active Operations Resource locks, acquires Job Resource leases, and records the external-start marker before committing. Generic external start is rejected for WorkPlan Jobs that have Resource targets.
 - The Resource lease is initially stored with an infinite expiry in the same transaction as the external-start marker. A healthy Worker renews the Job lease and mirrors that expiry to the Resource lease. If the Worker stops after the external marker commits, the Resource remains fenced even after the Worker lease expires; stale-lease recovery or explicit reconciliation decides when it can be released or transferred. This closes the interval in which the Worker lease could expire before recovery marks the Job Indeterminate.
-- Operations Apply / Verify / Rollback check active Job Resource leases while holding Resource row locks. Maintenance start / resume and manual Protection checks also observe active Job leases. Indeterminate or post-marker retry retains the Resource lease; explicit terminal reconciliation releases it, and an authorized replay transfers the lease to the next Job generation.
+- Operations Apply / Verify / Rollback, Maintenance start / resume, and manual Protection check the canonical Resource Execution Ownership Registry while holding Resource row locks. Indeterminate or post-marker retry retains the Resource owner; explicit terminal reconciliation releases it, and an authorized replay transfers it to the next Job generation.
 - The WorkPlan projection worker owns delivery acknowledgement for Task-linked Job lifecycle events in the current Core runtime. The generic Outbox dispatcher is not started by Core. The shared `event_outbox` delivery lease is currently single-owner state; a future second subscriber (for example, a broker dispatcher) needs consumer-specific delivery / lease state before it can independently consume the same Job events.
 - Projection-generated WorkPlan history and Audit entries are system actions (`actor_principal_id` is null). The original Job requester remains recorded on the immutable Task-to-Job link and is copied into event / Audit metadata; the Worker does not impersonate that user.
 - Worker timeouts use the existing Job outcome model. A timeout before the external-start marker follows the Job retry policy and eventually becomes Failed when retries are exhausted. A non-idempotent timeout after the marker becomes Indeterminate and retains its Resource lease for reconciliation. There is no separate `timed_out` Task status; the Task reflects Failed or Indeterminate according to whether the external outcome is known.
@@ -1101,20 +1101,20 @@ Phase 3.2-D.1 adds the first registered Core Job kind on `codex/phase3-2-d-workp
 - Input rejects unknown fields, non-object or oversized targets, tenant / Resource identity overrides, and sensitive key names. Job results are bounded to 64 KiB; Adapter credential redaction and Job result secret-key validation remain in force. Handler errors use bounded generic messages rather than raw adapter output.
 - Core uses this same non-empty `JobRegistry` for enqueue validation and Worker dispatch. Only the explicit `resource.state.collect` kind is enabled by this increment. Every other unregistered Automated Task kind continues to fail closed at enqueue.
 - No migration is needed: the existing Phase 3.1 / 3.2-D Job, Attempt, Outbox, Task-link, Resource-lease, and Task-result fields are sufficient.
-- Mutating Job handlers are not implemented. Operations Apply owns `operation_resource_locks`, while resource-targeted Jobs own `job_resource_locks`; current interlocks deliberately reject concurrent ownership in either direction. A Job must not call Apply by bypassing that lock. Device changes remain on Plan / Preview / Approval / Apply / Verify / Rollback until a reviewed shared lease hand-off and approval design exists.
+- Mutating Job handlers are not implemented. Migration `0022` replaces the two writable lock tables with one Resource Execution Ownership Registry and leaves read-only compatibility views under the legacy names. Direct Operations and resource-targeted Jobs still have separate state machines; current interlocks reject concurrent ownership in either direction. A Job must not call Apply by bypassing that boundary. Device changes remain on Plan / Preview / Approval / Apply / Verify / Rollback until the D.2-C handoff and approval contract is implemented.
 - Multiple Resource targets, streaming / long-running handlers, Job-owned approvals, Plugin Handler discovery and sandboxing, and compound handler orchestration remain future work. The focused integration test covers successful state collection, Job result / Attempt evidence, projection, and a Resource-scoped Policy denial before the Adapter call; the existing Phase 3.2-D suites cover shared lease, retry, cancellation, Protection, Maintenance, and duplicate-delivery guarantees.
 
 The full handler contract and verification scope are recorded in [Phase 3.2-D.1 — First Production Job Handler](./phase3-2-d1-production-job-handler.md).
 
-### 14.5 Phase 3.2-D.2 Job / Operations Mutation Integration design review
+### 14.5 Phase 3.2-D.2 Job / Operations Mutation Integration
 
-The D.2 review is recorded in [Phase 3.2-D.2 — Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md). The review confirms that a Job cannot currently call Operations Apply because the two independent Resource lock tables deliberately reject overlapping ownership. The Operations Run lifecycle also lacks an Indeterminate state, Job generation binding, and crash recovery; its 15-minute lock can expire while a Run remains `running`. Apply, Verify, and Rollback release their locks between phases. These gaps mean a transactional lock transfer by itself is not safe.
+The D.2 design is recorded in [Phase 3.2-D.2 — Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md). Its D.2-B implementation record is [Resource Execution Ownership and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md). Migration `0022` introduces one Tenant / Resource owner Registry, persistent Resource generations, read-only compatibility views, direct Operation Run lease fencing, Indeterminate recovery, and evidence-backed human resolution. Job and Operations state machines remain separate.
 
-The recommended target is one PostgreSQL Resource Execution Ownership Registry with one owner per Tenant / Resource, while Job lease and Operations Run state remain separate. The registry must retain unresolved ownership as Indeterminate and support atomic Job-to-Run / Run-to-Job transitions. This requires Operations Run recovery and resolution before any mutation Handler can be enabled.
+The Registry and direct Operations recovery foundation are implemented on Draft PR #12. It retains unresolved ownership as Indeterminate and prevents stale executors from committing results or releasing Resources. The configured PostgreSQL 18 migration and runtime integration suite passes; multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates. Atomic Job-to-Run / Run-to-Job transitions and joint Job / Run resolution remain D.2-C work.
 
-No mutating Handler, API, or migration is implemented in D.2-A. The next implementation slices are D.2-B (ownership and recovery foundation), D.2-C (Operations Job handoff API), and D.2-D (first typed mutating Handler). The first Handler is limited to a pre-existing current Plan with required human Approval; Job-owned Approval and approval waiting are not part of this increment. Existing `resource.state.collect` remains read-only and registered as before.
+No mutating Handler is enabled. D.2-B adds the Registry and direct Run recovery API; D.2-C adds the Operations Job handoff API; D.2-D may then add the first typed mutating Handler. The first Handler remains limited to a pre-existing current Plan with required human Approval; Job-owned Approval and approval waiting are not part of this increment. Existing `resource.state.collect` remains read-only and registered as before.
 
-The D.2 design review covered lock contention, Worker lease loss, Operations Run crash / restart, Approval digest invalidation, normal and Maintenance Protection, Task Verification, Rollback, Tenant boundaries, and Plugin Handler constraints. Since this slice changes documentation only, no application tests or Migration checks were run.
+The D.2 design review covered lock contention, Worker lease loss, Operations Run crash / restart, Approval digest invalidation, normal and Maintenance Protection, Task Verification, Rollback, Tenant boundaries, and Plugin Handler constraints. D.2-B compile, default test, and PostgreSQL 18 integration verification results are recorded in its implementation document.
 
 ## 15. Plugin, Chat/Calendar, and Core HA / Jam relationship
 

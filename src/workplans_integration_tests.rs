@@ -1760,7 +1760,7 @@ async fn phase3_workplan_migration_up_down_up_is_safe() {
     Migrator::up(&scoped_db, None)
         .await
         .expect("migrate isolated schema up");
-    Migrator::down(&scoped_db, Some(4))
+    Migrator::down(&scoped_db, Some(5))
         .await
         .expect("empty Protection and WorkPlan migrations can roll back safely");
     let removed = scoped_db

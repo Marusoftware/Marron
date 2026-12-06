@@ -110,9 +110,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .expect("default Job worker configuration is valid");
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
     let job_worker_handle = tokio::spawn(job_worker.run(worker_shutdown_rx.clone()));
+    let operation_recovery_handle = tokio::spawn(operations::run_recovery_worker(
+        db.clone(),
+        worker_shutdown_rx.clone(),
+    ));
     let projection_worker_handle = tokio::spawn(workplan_jobs::run_projection_worker(
         db.clone(),
-        worker_shutdown_rx,
+        worker_shutdown_rx.clone(),
     ));
 
     let listener = TcpListener::bind(config.listen_addr).await?;
@@ -137,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     let _ = worker_shutdown_tx.send(true);
     let _ = job_worker_handle.await;
+    let _ = operation_recovery_handle.await;
     let _ = projection_worker_handle.await;
     serve_result?;
     Ok(())
