@@ -15,6 +15,10 @@ mod jam;
 pub mod jobs;
 #[cfg(test)]
 mod jobs_integration_tests;
+mod maintenance;
+mod maintenance_httpapi;
+#[cfg(test)]
+mod maintenance_integration_tests;
 mod map_groups;
 pub mod maps;
 mod migration;
@@ -61,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     migration::Migrator::up(&db, None).await?;
     protection::start_expiry_sweeper(db.clone());
+    maintenance::start_due_worker(db.clone());
 
     let bootstrap_created =
         auth::bootstrap_admin(&db, config.bootstrap_username, config.bootstrap_password).await?;

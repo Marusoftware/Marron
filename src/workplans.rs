@@ -43,6 +43,20 @@ impl From<DbErr> for WorkPlanError {
     }
 }
 
+async fn refresh_maintenance_conflicts_best_effort(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+) {
+    if let Err(error) =
+        crate::maintenance::refresh_work_plan_conflicts(db, tenant_id, work_plan_id).await
+    {
+        // Conflict evaluations are warnings. A refresh failure must not reject
+        // the WorkPlan operation that was already committed.
+        tracing::warn!(%error, %work_plan_id, "Maintenance conflict refresh failed");
+    }
+}
+
 #[derive(Clone, Debug, Serialize, FromQueryResult)]
 pub struct WorkPlan {
     pub id: Uuid,
@@ -843,6 +857,7 @@ pub async fn update_work_plan(
     )
     .await?;
     tx.commit().await?;
+    refresh_maintenance_conflicts_best_effort(db, context.tenant_id, work_plan_id).await;
     get_work_plan_record(db, context.tenant_id, work_plan_id).await
 }
 
@@ -913,6 +928,7 @@ pub async fn assign_work_plan(
     )
     .await?;
     tx.commit().await?;
+    refresh_maintenance_conflicts_best_effort(db, context.tenant_id, work_plan_id).await;
     fetch_one(
         db,
         "SELECT id,principal_id,assignment_kind,assigned_by_principal_id,assigned_at,ended_at,ended_by_principal_id,end_reason FROM work_plan_assignments WHERE tenant_id=$1 AND id=$2",
@@ -966,6 +982,7 @@ pub async fn add_resource_target(
     )
     .await?;
     tx.commit().await?;
+    refresh_maintenance_conflicts_best_effort(db, context.tenant_id, work_plan_id).await;
     fetch_one(db,"SELECT id,resource_id,target_role,created_by_principal_id,created_at FROM work_plan_resource_targets WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),id.into()]).await?.ok_or(WorkPlanError::NotFound)
 }
 
@@ -2138,6 +2155,7 @@ pub async fn transition_work_plan(
     )
     .await?;
     tx.commit().await?;
+    refresh_maintenance_conflicts_best_effort(db, context.tenant_id, work_plan_id).await;
     get_work_plan_record(db, context.tenant_id, work_plan_id).await
 }
 
@@ -2249,6 +2267,7 @@ pub async fn complete_work_plan(
     )
     .await?;
     tx.commit().await?;
+    refresh_maintenance_conflicts_best_effort(db, context.tenant_id, work_plan_id).await;
     get_work_plan_record(db, context.tenant_id, work_plan_id).await
 }
 

@@ -555,6 +555,7 @@ pub fn router_with_components(
 
     let ipam_routes = crate::ipam_httpapi::router(state.db.clone());
     let workplan_routes = crate::workplans_httpapi::router(state.db.clone());
+    let maintenance_routes = crate::maintenance_httpapi::router(state.db.clone());
     Router::new()
         .route("/healthz", get(liveness))
         .route("/readyz", get(readiness))
@@ -566,6 +567,7 @@ pub fn router_with_components(
         .with_state(state)
         .merge(ipam_routes)
         .merge(workplan_routes)
+        .merge(maintenance_routes)
 }
 
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
