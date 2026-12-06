@@ -647,7 +647,7 @@ pub async fn resolve_task_job(
     Ok(jobs::resolve_indeterminate_job_by(db, context, job_id, resolution).await?)
 }
 
-async fn project_job_event(
+pub(crate) async fn project_job_event(
     db: &DatabaseConnection,
     event: &OutboxEvent,
 ) -> Result<(), WorkPlanJobError> {

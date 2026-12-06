@@ -2459,6 +2459,45 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
         resource_lock_was_infinite.load(std::sync::atomic::Ordering::SeqCst),
         "Resource lease must remain fenced independently of the Worker lease after the external-effect marker commits"
     );
+
+    // Simulate at-least-once delivery after the projection transaction commits
+    // but before acknowledgement. Replaying the same immutable event must hit
+    // the existing consumer receipt and skip all projection side effects.
+    let first_delivery = crate::jobs::claim_job_outbox_event(&db, Duration::from_secs(30))
+        .await
+        .expect("claim first delivery before acknowledgement")
+        .expect("a Task-linked Job event is pending");
+    crate::workplan_jobs::project_job_event(&db, &first_delivery)
+        .await
+        .expect("commit first delivery projection");
+    let first_projection_version = crate::workplans::get_task(&db, owner.tenant_id, task_id)
+        .await
+        .expect("load Task after first delivery")
+        .version;
+    crate::workplan_jobs::project_job_event(&db, &first_delivery)
+        .await
+        .expect("duplicate delivery is suppressed by the consumer receipt");
+    let delivery_lease = crate::jobs::OutboxLease {
+        event_id: first_delivery.id,
+        tenant_id: first_delivery.tenant_id,
+        lease_owner: first_delivery.lease_owner,
+        generation: first_delivery.generation,
+        lease_until: first_delivery.lease_until,
+    };
+    assert!(
+        crate::jobs::acknowledge_outbox_event(&db, &delivery_lease)
+            .await
+            .expect("acknowledge delivery after duplicate receipt check")
+    );
+    let duplicate_projection_version = crate::workplans::get_task(&db, owner.tenant_id, task_id)
+        .await
+        .expect("load Task after duplicate delivery")
+        .version;
+    assert_eq!(
+        duplicate_projection_version, first_projection_version,
+        "duplicate delivery must not repeat the Task projection"
+    );
+
     while crate::workplan_jobs::process_next_job_event(&db)
         .await
         .expect("project second Job lifecycle events")
@@ -2604,10 +2643,7 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
     )
     .await;
     assert_eq!(plan_response.status(), StatusCode::OK);
-    assert_eq!(
-        json_body(plan_response).await["work_plan"]["status"],
-        "verification"
-    );
+    assert_eq!(json_body(plan_response).await["status"], "verification");
 
     // Automated Job success advances the WorkPlan to Verification, but the
     // separate human Verification Task remains an explicit operation.
@@ -2677,35 +2713,4 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
         .await
         .expect("load stable Task projection");
     assert_eq!(stable_task.version, stable_version);
-
-    let succeeded_event_id: Uuid = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT id FROM event_outbox WHERE tenant_id=$1 AND aggregate_type='job' AND aggregate_id=$2 AND event_type='job.succeeded'",
-            vec![owner.tenant_id.into(), second_job_id.into()],
-        ))
-        .await
-        .expect("query succeeded Job outbox event")
-        .expect("succeeded Job event exists")
-        .try_get_by::<Uuid, _>("id")
-        .expect("decode succeeded Job event ID");
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "UPDATE event_outbox SET delivered_at=NULL,lease_owner=NULL,lease_until=NULL,available_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
-        vec![owner.tenant_id.into(), succeeded_event_id.into()],
-    ))
-    .await
-    .expect("make a previously consumed Job event available for duplicate delivery");
-    assert!(
-        crate::workplan_jobs::process_next_job_event(&db)
-            .await
-            .expect("duplicate Job event is acknowledged")
-    );
-    let replayed_task = crate::workplans::get_task(&db, owner.tenant_id, task_id)
-        .await
-        .expect("load Task after duplicate event delivery");
-    assert_eq!(
-        replayed_task.version, stable_version,
-        "duplicate Outbox delivery must not change an already projected Task"
-    );
 }

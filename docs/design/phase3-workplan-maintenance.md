@@ -1,6 +1,6 @@
 # Phase 3.2 — WorkPlan, Maintenance, and Protection Design
 
-**Document status (2026-12-06):** Phase 3.2-A WorkPlan Core is merged by PR #8 (merge commit `0168f30`). Phase 3.2-B Protection Multi-owner Registry and Phase 3.2-C Maintenance lifecycle are included in the merged baseline after PR #11 (`d96faf3`). PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are also merged. Phase 3.2-D Task-to-Job integration is implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`); formatting, test-target compilation, and the default test suite pass (61 passed, 19 PostgreSQL / environment-dependent tests ignored). PostgreSQL integration execution and Draft PR review remain. Sections labelled Proposed describe accepted follow-on contracts and future extensions, not unimplemented status for completed slices.
+**Document status (2026-12-06):** Phase 3.2-A WorkPlan Core is merged by PR #8 (merge commit `0168f30`). Phase 3.2-B Protection Multi-owner Registry and Phase 3.2-C Maintenance lifecycle are included in the merged baseline after PR #11 (`d96faf3`). PR #6 (Job / Worker / Outbox foundation) and PR #7 (WorkPlan design) are also merged. Phase 3.2-D Task-to-Job integration is implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`); formatting, test-target compilation, the default test suite (61 passed), Clippy, and all 18 PostgreSQL integration cases in `scripts/test-integration.sh` pass. Draft PR #12 is open for review. Sections labelled Proposed describe accepted follow-on contracts and future extensions, not unimplemented status for completed slices.
 **Reviewed:** 2026-12-06
 **Main baseline:** `d96faf37f473b8a3415ed68d1c5e054db8a10328` (PR #11 merge; Phase 3.2-A/B/C included).
 **Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6) merged by `e0046b1`; PR [#7](https://github.com/Marusoftware/Marron/pull/7) and PR [#8](https://github.com/Marusoftware/Marron/pull/8) are also present in `main`.
@@ -427,13 +427,13 @@ With the PR #6 foundation now merged:
 - Add the Task-to-Job FK/junction in a later migration.
 - Use enqueue_job_in when the Task and Job creation must commit atomically.
 - Use the frozen retry-safety declaration for every handler kind.
-- Call begin_external_operation before the first external side effect.
+- For Resource-targeted WorkPlan Jobs, call `begin_external_operation_for_resources` before the first external side effect; the generic `begin_external_operation` path rejects those Jobs.
 - Revalidate Tenant, Resource, policy, target identity, and Job lease before each consequential phase.
 - Use record_outbox_consumption in the same transaction as Task projection updates.
 
 ### 5.4 Required Job / Protection atomicity gap
 
-The merged PR #6 `begin_external_operation` validates and fences a Job lease and persists the external-start marker in its Job transaction, but it does not atomically coordinate target Resource locking and Effective Protection evaluation. This gap remains an explicit Phase 3.2-D implementation requirement.
+The merged PR #6 `begin_external_operation` validates and fences a Job lease and persists the external-start marker in its Job transaction, but it did not atomically coordinate target Resource locking and Effective Protection evaluation. Phase 3.2-D closes this gap with `begin_external_operation_for_resources`; the implementation and current lock semantics are recorded in Section 14.3.
 
 A future handler must not perform a separate Protection preflight followed by `begin_external_operation`. Another owner could add or activate a Protection Request between those operations.
 
@@ -448,7 +448,7 @@ Before any mutation-capable Automated Task is enabled, provide a transaction-awa
 
 Only after commit may the handler call an external API or Adapter. The external call must not occur inside the DB transaction. After the call, persist its result through a separately fenced transaction; uncertain external outcomes become Indeterminate. A read-only Job may follow its own read authorization path, but it cannot declare a mutation safe by merely holding a Job Lease.
 
-The atomic transaction is a Phase 3.2-D implementation prerequisite; it is not a feature provided by the merged PR #6 foundation. No local queue, in-memory mutex, or separate “Protection check then mark” sequence is an acceptable substitute.
+The atomic transaction is implemented in Phase 3.2-D; it is not a feature provided by the merged PR #6 foundation. No local queue, in-memory mutex, or separate “Protection check then mark” sequence is an acceptable substitute.
 
 ### 5.5 Task retry, cancellation, and evidence
 
@@ -1041,7 +1041,7 @@ The implementation status below is current as of 2026-12-06; later slices remain
 | 3.2-A — WorkPlan core | WorkPlan, Resource targets, assignments, Tasks, Task DAG, lifecycle, manual progress, history, Policy, Audit, basic API. Automated Tasks are not executable. | Implemented in base branch `codex/phase3-workplan-core` (`c4bf40e`). |
 | 3.2-B — Protection migration | Typed owners, multiple Protection Requests, Effective Protection service, legacy API compatibility barrier, Operations guard migration and PostgreSQL integration tests. | Merged into `main` in the baseline after PR #11. |
 | 3.2-C — Maintenance | Resource Maintenance, due-to-confirmation transition, responsible-person confirmation, emergency start, schedule history, Protection integration, conflict warnings. | Merged into `main` by PR #11. |
-| 3.2-D — Job integration | Task-to-Job link, typed WorkPlan Job adapter, Outbox Task projection, retry/Indeterminate handling, atomic Resource Protection check at external-start boundary. | Implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`); formatting, test-target compilation, and 61 default tests pass. PostgreSQL integration execution and Draft PR review remain. |
+| 3.2-D — Job integration | Task-to-Job link, typed WorkPlan Job adapter, Outbox Task projection, retry/Indeterminate handling, atomic Resource Protection check at external-start boundary. | Implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`); formatting, test-target compilation, 61 default tests, Clippy, and all 18 PostgreSQL integration cases pass. Draft PR #12 is open. |
 | 3.2-E — External extensions | Chat/Calendar connectors, notification delivery, Plugin integration, richer evidence attachments, non-Resource targets. | Future extension. |
 
 The WorkPlan Job adapter now uses the merged Phase 3.1 Job foundation. Task Job requests create immutable execution links; Job state reaches Tasks through the Outbox consumer receipt. Resource-targeted handlers must call the Resource-scoped external-start method, which rechecks the requester Policy, Maintenance-aware Effective Protection, Operations locks, Job lease, and Resource lock in one transaction. Core starts the Job Worker and projection consumer, but its production Job registry is currently empty; Task enqueue therefore fails closed until a concrete handler is registered for the Task kind. This branch adds the handler-registration path to the HTTP router and Worker, but does not invent placeholder production handlers.
@@ -1088,7 +1088,7 @@ The Phase 3.2-D implementation is recorded on `codex/phase3-2-d-workplan-job`, b
 - Projection-generated WorkPlan history and Audit entries are system actions (`actor_principal_id` is null). The original Job requester remains recorded on the immutable Task-to-Job link and is copied into event / Audit metadata; the Worker does not impersonate that user.
 - Worker timeouts use the existing Job outcome model. A timeout before the external-start marker follows the Job retry policy and eventually becomes Failed when retries are exhausted. A non-idempotent timeout after the marker becomes Indeterminate and retains its Resource lease for reconciliation. There is no separate `timed_out` Task status; the Task reflects Failed or Indeterminate according to whether the external outcome is known.
 - Core starts the Job Worker and Task projection worker with graceful shutdown and shares a single `JobRegistry` with the API. The current Core registry is intentionally empty because this branch contains no concrete production domain handler. Task enqueue fails closed until a handler for the Task kind is registered. The integration test uses an explicit fixture handler and does not imply production automation is enabled.
-- `src/workplans_integration_tests.rs` adds PostgreSQL integration coverage for duplicate enqueue, execution history, pre-effect failure, explicit retry, queued cancellation, cross-Tenant isolation, Resource-scoped external start, persistent Resource fencing, Task projection, duplicate Outbox delivery, human Verification, and terminal lock release. The test is ignored by default and requires the disposable PostgreSQL database configured by `MARRON_TEST_DATABASE_URL`.
+- `src/workplans_integration_tests.rs` adds PostgreSQL integration coverage for duplicate enqueue, execution history, pre-effect failure, explicit retry, queued cancellation, cross-Tenant isolation, Resource-scoped external start, persistent Resource fencing, Task projection, duplicate Outbox delivery, human Verification, and terminal lock release. The test is ignored by default; `scripts/test-integration.sh` provisions the disposable PostgreSQL database and all 18 integration cases passed.
 
 ## 15. Plugin, Chat/Calendar, and Core HA / Jam relationship
 
@@ -1151,4 +1151,4 @@ Future extensions include:
 
 ---
 
-**Implementation status:** This document records the accepted design and implementation status by slice. Phase 3.2-A, 3.2-B, and 3.2-C are merged into `main` (PR #11 includes the Maintenance lifecycle). Phase 3.2-D implementation is on `codex/phase3-2-d-workplan-job`; formatting, test-target compilation, and the default test suite pass (61 passed, 19 PostgreSQL / environment-dependent tests ignored). PostgreSQL integration verification and Draft PR review remain. Core currently has no production Job handlers registered, and the existing Job foundation has no dedicated streaming log store. Chat / Calendar, recurring Maintenance, non-Resource targets, and other later extensions remain unimplemented.
+**Implementation status:** This document records the accepted design and implementation status by slice. Phase 3.2-A, 3.2-B, and 3.2-C are merged into `main` (PR #11 includes the Maintenance lifecycle). Phase 3.2-D implementation is on `codex/phase3-2-d-workplan-job`; formatting, test-target compilation, the default test suite (61 passed), Clippy, and all 18 PostgreSQL integration cases pass. Draft PR #12 is open. Core currently has no production Job handlers registered, and the existing Job foundation has no dedicated streaming log store. Chat / Calendar, recurring Maintenance, non-Resource targets, and other later extensions remain unimplemented.
