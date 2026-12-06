@@ -6,7 +6,7 @@
 **Phase 3.1 dependency:** PR [#6](https://github.com/Marusoftware/Marron/pull/6) merged by `e0046b1`.
 **Scope:** Internal engineering design and implementation status (2026-12-06). Phase 3.2-A WorkPlan Core and Phase 3.2-C Maintenance are merged into `main` (PRs #8 and #11). Phase 3.2-B Protection Multi-owner Registry is present in the merged baseline. Phase 3.2-D WorkPlan Job integration is implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`) and is under verification / review.
 
-**Phase 3.2-B implementation:** Migration `0019` introduces one typed Owner Registry row per Request, independent Manual Source grouping, a minimal Maintenance identity anchor, immutable Policy snapshots, a PostgreSQL-time Effective Protection evaluator, legacy backfill / compatibility triggers, and a one-way database cutover barrier. Operations and WorkPlan routes use the shared evaluator and Resource lock boundary. The detailed implementation contract and exact API routes are in [the Phase 3.2 detailed design](phase3-workplan-maintenance.md).
+**Phase 3.2-B implementation:** Merged migration `0019` introduces one typed Owner Registry row per Request, independent Manual Source grouping, a minimal Maintenance identity anchor, immutable Policy snapshots, a PostgreSQL-time Effective Protection evaluator, legacy backfill / compatibility triggers, and a one-way database cutover barrier. Operations and WorkPlan routes use the shared evaluator and Resource lock boundary. The detailed implementation contract and exact API routes are in [the Phase 3.2 detailed design](phase3-workplan-maintenance.md).
 
 The detailed Phase 3.2 specification is [Phase 3.2 — WorkPlan, Maintenance, and Protection Design](phase3-workplan-maintenance.md). This document preserves the accepted domain direction and summarizes the recommended design boundary.
 
@@ -50,7 +50,7 @@ Migration `0010_operations.sql` created the original `resource_protections` mode
 
 The Operations implementation checks Protection during Plan creation and Preview and checks it again while acquiring the run and Resource locks for Apply, Verify, and Rollback. Protection creation locks the Resource and refuses to start while an unexpired Operation run lock exists. Protection creation/release write append-only Audit Events.
 
-The original schema could not represent independent simultaneous requests from two WorkPlans. Migration `0019` supplies the aggregate and transaction boundary; removing the old unique index alone would not have been sufficient. The implementation is on the Phase 3.2-B feature branch pending its review and rollout.
+The original schema could not represent independent simultaneous requests from two WorkPlans. Migration `0019` supplies the aggregate and transaction boundary; removing the old unique index alone would not have been sufficient. This implementation is included in the merged `main` baseline after PR #11.
 
 ### 3.2 Other existing domain models
 
@@ -211,7 +211,7 @@ The Phase 3.2-A technical contract is described in Sections 4–5 and the detail
 
 ### B. Implementation follow-up and remaining work
 
-- Phase 3.2-B implementation is recorded in the detailed specification and branch `codex/phase3-protection-multi-owner`: reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, immutable action snapshots, Effective Protection aggregation, owner-scoped release, legacy backfill, compatibility barrier, and non-lossy Down refusal.
+- Phase 3.2-B implementation is merged into `main` after PR #11: reciprocal deferred Owner Registry / Request FKs and parity triggers, typed owner checks, manual source grouping, immutable action snapshots, Effective Protection aggregation, owner-scoped release, legacy backfill, compatibility barrier, and non-lossy Down refusal.
 - Phase 3.2-C is implemented and merged in PR #11: Maintenance lifecycle, explicit start confirmation, emergency start, schedule and handover history, new-assignee acceptance, conflict warnings, and Policy action mapping.
 - Phase 3.2-D is implemented on `codex/phase3-2-d-workplan-job`: Task-to-Job history, Task Job API, Resource-scoped Job leases, Outbox projection, explicit retry / cancellation / Indeterminate resolution, and Protection / Operations / Maintenance lock interlocks. Core currently starts an empty Job registry; Automated Task enqueue remains fail-closed until a concrete handler is registered for the Task kind. Job lifecycle event history and reconciliation Evidence are available through Task Job read routes. The existing Job model has no dedicated streaming log store; Attempt results / errors and retained lifecycle events are exposed without introducing a second log subsystem. PostgreSQL integration verification and PR review remain.
 
@@ -250,4 +250,4 @@ The first release continues to omit a combined Hybrid progress number and automa
 
 ---
 
-**Implementation status:** Phase 3.2-A and Phase 3.2-C are merged into `main` by PRs #8 and #11. Phase 3.2-B Protection Request ownership / aggregation is included in the merged baseline. Phase 3.2-D implementation is on `codex/phase3-2-d-workplan-job`; its API, Job linkage, Worker / Outbox projection, retry / cancellation / reconciliation, and Resource safety gates are implemented. Core has no production Job handlers registered yet, so Automated Task enqueue remains fail-closed until a matching handler is supplied. PostgreSQL integration verification and Draft PR review remain.
+**Implementation status:** Phase 3.2-A and Phase 3.2-C are merged into `main` by PRs #8 and #11. Phase 3.2-B Protection Request ownership / aggregation is included in the merged baseline. Phase 3.2-D implementation is on `codex/phase3-2-d-workplan-job`; its API, Job linkage, Worker / Outbox projection, retry / cancellation / reconciliation, and Resource safety gates are implemented. Formatting, test-target compilation, and the default test suite pass (61 passed, 19 PostgreSQL / environment-dependent tests ignored). Core has no production Job handlers registered yet, so Automated Task enqueue remains fail-closed until a matching handler is supplied. PostgreSQL integration verification and Draft PR review remain.

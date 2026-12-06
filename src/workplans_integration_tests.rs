@@ -2119,6 +2119,8 @@ async fn phase3_workplan_protection_owners_http_api_integration() {
 struct FailBeforeEffectOnce {
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     resource_id: Uuid,
+    db: sea_orm::DatabaseConnection,
+    resource_lock_was_infinite: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -2142,6 +2144,20 @@ impl crate::jobs::JobHandler for FailBeforeEffectOnce {
                 ),
             ));
         }
+        match context.begin_external_operation().await {
+            Err(crate::jobs::JobsError::Invalid(
+                "WorkPlan Jobs with Resource targets must use begin_external_operation_for_resources",
+            )) => {}
+            _ => {
+                return Err(crate::jobs::JobHandlerError::Failed(
+                    crate::jobs::JobExecutionError::new(
+                        "fixture_generic_boundary_not_rejected",
+                        "generic external-operation boundary was not rejected for a Resource-targeted WorkPlan Job",
+                        false,
+                    ),
+                ));
+            }
+        }
         context
             .begin_external_operation_for_resources(&[self.resource_id])
             .await
@@ -2152,6 +2168,36 @@ impl crate::jobs::JobHandler for FailBeforeEffectOnce {
                     false,
                 ))
             })?;
+        let lock = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT (lease_expires_at='infinity'::timestamptz) AS fenced FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2 AND job_id=$3",
+                vec![context.lease().tenant_id.into(), self.resource_id.into(), context.lease().job_id.into()],
+            ))
+            .await
+            .map_err(|error| {
+                crate::jobs::JobHandlerError::Failed(crate::jobs::JobExecutionError::new(
+                    "fixture_resource_lock_read",
+                    error.to_string(),
+                    false,
+                ))
+            })?;
+        let fenced = lock
+            .as_ref()
+            .and_then(|row| row.try_get_by::<bool, _>("fenced").ok())
+            .unwrap_or(false);
+        self.resource_lock_was_infinite
+            .store(fenced, Ordering::SeqCst);
+        if !fenced {
+            return Err(crate::jobs::JobHandlerError::Failed(
+                crate::jobs::JobExecutionError::new(
+                    "fixture_resource_lock_not_fenced",
+                    "Resource lease was not retained independently of the Worker lease",
+                    false,
+                ),
+            ));
+        }
         Ok(json!({"applied":true,"call":call+1}))
     }
 }
@@ -2187,6 +2233,7 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
             "workplans:plan",
             "workplans:start",
             "workplans:task_start",
+            "workplans:task_verify",
             "jobs:read",
             "jobs:execute",
             "jobs:retry",
@@ -2206,6 +2253,7 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
     .expect("create WorkPlan Job test Resource");
 
     let calls = Arc::new(AtomicUsize::new(0));
+    let resource_lock_was_infinite = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut registry = crate::jobs::JobRegistry::new();
     registry
         .register(
@@ -2214,6 +2262,8 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
             FailBeforeEffectOnce {
                 calls: calls.clone(),
                 resource_id,
+                db: db.clone(),
+                resource_lock_was_infinite: resource_lock_was_infinite.clone(),
             },
         )
         .expect("register Task Job handler");
@@ -2231,13 +2281,41 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
     )
     .await;
     let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let verification_task = create_task(
+        &app,
+        &owner.token,
+        work_plan_id,
+        work_plan_version + 1,
+        "human verification",
+        "verification",
+    )
+    .await;
+    let verification_task_id = Uuid::parse_str(verification_task["id"].as_str().unwrap()).unwrap();
+    let optional_task_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version+2,
+            "title":"optional automated action",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":work_plan_version+2,
+            "required":false
+        })),
+    )
+    .await;
+    assert_eq!(optional_task_response.status(), StatusCode::CREATED);
+    let optional_task = json_body(optional_task_response).await;
+    let optional_task_id = Uuid::parse_str(optional_task["id"].as_str().unwrap()).unwrap();
 
     let planned = request(
         &app,
         Method::POST,
         &format!("/api/v1/work-plans/{work_plan_id}/plan"),
         Some(&owner.token),
-        Some(json!({"expected_version":work_plan_version+1})),
+        Some(json!({"expected_version":work_plan_version+3})),
     )
     .await;
     assert_eq!(planned.status(), StatusCode::OK);
@@ -2282,6 +2360,31 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
     let repeated = json_body(repeated).await;
     assert_eq!(repeated["job_id"], enqueue["job_id"]);
 
+    let optional_enqueue = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{optional_task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":optional_task["version"]})),
+    )
+    .await;
+    assert_eq!(optional_enqueue.status(), StatusCode::ACCEPTED);
+    let optional_enqueue = json_body(optional_enqueue).await;
+    let optional_job_id = Uuid::parse_str(optional_enqueue["job_id"].as_str().unwrap()).unwrap();
+    let cancelled = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{optional_task_id}/jobs/{optional_job_id}/cancel"),
+        Some(&owner.token),
+        Some(json!({"reason":"optional work is no longer needed"})),
+    )
+    .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(cancelled).await["outcome"],
+        "cancelled_before_start"
+    );
+
     let worker =
         crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
             .expect("create WorkPlan Task Job worker");
@@ -2299,6 +2402,20 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
         .await
         .expect("project first Job lifecycle events")
     {}
+
+    let optional_task_response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{optional_task_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(optional_task_response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(optional_task_response).await["status"],
+        "cancelled"
+    );
 
     let failed_task_response = request(
         &app,
@@ -2338,6 +2455,10 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
             ..
         }
     ));
+    assert!(
+        resource_lock_was_infinite.load(std::sync::atomic::Ordering::SeqCst),
+        "Resource lease must remain fenced independently of the Worker lease after the external-effect marker commits"
+    );
     while crate::workplan_jobs::process_next_job_event(&db)
         .await
         .expect("project second Job lifecycle events")
@@ -2412,6 +2533,34 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
             .is_empty()
     );
 
+    let optional_jobs_response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{optional_task_id}/jobs"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(optional_jobs_response.status(), StatusCode::OK);
+    let optional_jobs = json_body(optional_jobs_response).await;
+    assert_eq!(
+        optional_jobs["items"][0]["job_id"],
+        optional_job_id.to_string()
+    );
+    assert_eq!(optional_jobs["items"][0]["status"], "cancelled");
+
+    // A different Tenant cannot enumerate another Tenant's Task Job history.
+    let foreign = create_identity(&db, None, "foreign-job-reader").await;
+    let foreign_read = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&foreign.token),
+        None,
+    )
+    .await;
+    assert_eq!(foreign_read.status(), StatusCode::NOT_FOUND);
+
     let completed_task_response = request(
         &app,
         Method::GET,
@@ -2422,6 +2571,83 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
     .await;
     let completed_task = json_body(completed_task_response).await;
     assert_eq!(completed_task["status"], "succeeded");
+
+    let projection_attribution = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT actor_principal_id IS NULL AS is_system,metadata->>'requested_by_principal_id' AS requested_by FROM work_plan_events WHERE tenant_id=$1 AND work_plan_id=$2 AND object_kind='task' AND object_id=$3 AND event_type='automated_task_job_state_projected' ORDER BY created_at DESC LIMIT 1",
+            vec![owner.tenant_id.into(), work_plan_id.into(), task_id.into()],
+        ))
+        .await
+        .expect("query projection event attribution")
+        .expect("projection event exists");
+    assert!(
+        projection_attribution
+            .try_get_by::<bool, _>("is_system")
+            .expect("decode projection event actor"),
+        "projection history must identify the system as the actor"
+    );
+    assert_eq!(
+        projection_attribution
+            .try_get_by::<String, _>("requested_by")
+            .expect("decode original Job requester"),
+        owner.principal_id.to_string(),
+        "projection history must retain the original Job requester"
+    );
+
+    let plan_response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plans/{work_plan_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(plan_response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(plan_response).await["work_plan"]["status"],
+        "verification"
+    );
+
+    // Automated Job success advances the WorkPlan to Verification, but the
+    // separate human Verification Task remains an explicit operation.
+    let verification_start = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{verification_task_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":verification_task["version"]})),
+    )
+    .await;
+    assert_eq!(verification_start.status(), StatusCode::CREATED);
+    let verification_running = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/work-plan-tasks/{verification_task_id}"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let verification_running = json_body(verification_running).await;
+    assert_eq!(verification_running["status"], "running");
+    let verification_complete = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{verification_task_id}/verify"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":verification_running["version"],
+            "outcome":"succeeded",
+            "result_summary":"Human verification completed",
+            "result":{"confirmed":true}
+        })),
+    )
+    .await;
+    assert_eq!(verification_complete.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(verification_complete).await["status"],
+        "succeeded"
+    );
 
     let active_lock: (bool,) = db
         .query_one_raw(Statement::from_sql_and_values(
@@ -2451,4 +2677,35 @@ async fn phase3_workplan_automated_job_lifecycle_integration() {
         .await
         .expect("load stable Task projection");
     assert_eq!(stable_task.version, stable_version);
+
+    let succeeded_event_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM event_outbox WHERE tenant_id=$1 AND aggregate_type='job' AND aggregate_id=$2 AND event_type='job.succeeded'",
+            vec![owner.tenant_id.into(), second_job_id.into()],
+        ))
+        .await
+        .expect("query succeeded Job outbox event")
+        .expect("succeeded Job event exists")
+        .try_get_by::<Uuid, _>("id")
+        .expect("decode succeeded Job event ID");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE event_outbox SET delivered_at=NULL,lease_owner=NULL,lease_until=NULL,available_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![owner.tenant_id.into(), succeeded_event_id.into()],
+    ))
+    .await
+    .expect("make a previously consumed Job event available for duplicate delivery");
+    assert!(
+        crate::workplan_jobs::process_next_job_event(&db)
+            .await
+            .expect("duplicate Job event is acknowledged")
+    );
+    let replayed_task = crate::workplans::get_task(&db, owner.tenant_id, task_id)
+        .await
+        .expect("load Task after duplicate event delivery");
+    assert_eq!(
+        replayed_task.version, stable_version,
+        "duplicate Outbox delivery must not change an already projected Task"
+    );
 }

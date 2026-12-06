@@ -766,17 +766,17 @@ async fn project_job_event(
         .await?;
         execute(
             &transaction,
-            "INSERT INTO work_plan_events (tenant_id,work_plan_id,actor_principal_id,event_type,object_kind,object_id,metadata) VALUES ($1,$2,$3,'automated_task_job_state_projected','task',$4,$5)",
-            vec![event.tenant_id.into(), link.work_plan_id.into(), link.requested_by_principal_id.into(), link.task_id.into(), json!({"job_id":event.aggregate_id,"execution_number":link.execution_number,"job_event_type":event.event_type,"job_status":job.status,"projection_changed_task":true}).into()],
+            "INSERT INTO work_plan_events (tenant_id,work_plan_id,actor_principal_id,event_type,object_kind,object_id,metadata) VALUES ($1,$2,NULL,'automated_task_job_state_projected','task',$3,$4)",
+            vec![event.tenant_id.into(), link.work_plan_id.into(), link.task_id.into(), json!({"job_id":event.aggregate_id,"execution_number":link.execution_number,"job_event_type":event.event_type,"job_status":job.status,"requested_by_principal_id":link.requested_by_principal_id,"projection_changed_task":true}).into()],
         )
         .await?;
         auth::append_audit(
             &transaction,
             event.tenant_id,
-            Some(link.requested_by_principal_id),
+            None,
             None,
             "workplans.automated_task_job_state_projected",
-            json!({"work_plan_id":link.work_plan_id,"task_id":link.task_id,"job_id":event.aggregate_id,"execution_number":link.execution_number,"job_event_type":event.event_type,"job_status":job.status}),
+            json!({"work_plan_id":link.work_plan_id,"task_id":link.task_id,"job_id":event.aggregate_id,"execution_number":link.execution_number,"job_event_type":event.event_type,"job_status":job.status,"requested_by_principal_id":link.requested_by_principal_id}),
         )
         .await?;
     }
@@ -807,17 +807,17 @@ async fn project_job_event(
             .await?;
             execute(
                 &transaction,
-                "INSERT INTO work_plan_events (tenant_id,work_plan_id,actor_principal_id,event_type,object_kind,object_id,metadata) VALUES ($1,$2,$3,'verification_started','work_plan',$2,$4)",
-                vec![event.tenant_id.into(), link.work_plan_id.into(), link.requested_by_principal_id.into(), json!({"reason":"required non-Verification Tasks are complete"}).into()],
+                "INSERT INTO work_plan_events (tenant_id,work_plan_id,actor_principal_id,event_type,object_kind,object_id,metadata) VALUES ($1,$2,NULL,'verification_started','work_plan',$2,$3)",
+                vec![event.tenant_id.into(), link.work_plan_id.into(), json!({"reason":"required non-Verification Tasks are complete","requested_by_principal_id":link.requested_by_principal_id,"triggering_job_id":event.aggregate_id}).into()],
             )
             .await?;
             auth::append_audit(
                 &transaction,
                 event.tenant_id,
-                Some(link.requested_by_principal_id),
+                None,
                 None,
                 "workplans.verification_started",
-                json!({"work_plan_id":link.work_plan_id,"reason":"required non-Verification Tasks are complete"}),
+                json!({"work_plan_id":link.work_plan_id,"reason":"required non-Verification Tasks are complete","requested_by_principal_id":link.requested_by_principal_id,"triggering_job_id":event.aggregate_id}),
             )
             .await?;
         }

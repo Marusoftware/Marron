@@ -1270,9 +1270,14 @@ async fn begin_work_plan_resource_operation(
                 "an Operation currently holds this Resource",
             ));
         }
+        // The external-effect marker and Resource lease commit together. Keep
+        // the Resource fenced even if this Worker's Job lease expires before
+        // another Worker can classify the old attempt. A live Worker renewal
+        // replaces infinity with its renewed Job lease; a crash leaves the
+        // Resource protected until reconciliation or a safe new attempt.
         let inserted = execute(
             &transaction,
-            "INSERT INTO job_resource_locks (tenant_id,resource_id,job_id,attempt_number,generation,lease_owner,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,(SELECT lease_until FROM jobs WHERE tenant_id=$1 AND id=$3)) ON CONFLICT (tenant_id,resource_id) DO UPDATE SET job_id=EXCLUDED.job_id,attempt_number=EXCLUDED.attempt_number,generation=EXCLUDED.generation,lease_owner=EXCLUDED.lease_owner,lease_expires_at=EXCLUDED.lease_expires_at,acquired_at=clock_timestamp() WHERE job_resource_locks.lease_expires_at<=clock_timestamp() OR (job_resource_locks.job_id=EXCLUDED.job_id AND job_resource_locks.generation<EXCLUDED.generation)",
+            "INSERT INTO job_resource_locks (tenant_id,resource_id,job_id,attempt_number,generation,lease_owner,lease_expires_at) VALUES ($1,$2,$3,$4,$5,$6,'infinity'::timestamptz) ON CONFLICT (tenant_id,resource_id) DO UPDATE SET job_id=EXCLUDED.job_id,attempt_number=EXCLUDED.attempt_number,generation=EXCLUDED.generation,lease_owner=EXCLUDED.lease_owner,lease_expires_at=EXCLUDED.lease_expires_at,acquired_at=clock_timestamp() WHERE job_resource_locks.lease_expires_at<=clock_timestamp() OR (job_resource_locks.job_id=EXCLUDED.job_id AND job_resource_locks.generation<EXCLUDED.generation)",
             vec![lease.tenant_id.into(), (*resource_id).into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into()],
         )
         .await?;
