@@ -1106,6 +1106,16 @@ Phase 3.2-D.1 adds the first registered Core Job kind on `codex/phase3-2-d-workp
 
 The full handler contract and verification scope are recorded in [Phase 3.2-D.1 — First Production Job Handler](./phase3-2-d1-production-job-handler.md).
 
+### 14.5 Phase 3.2-D.2 Job / Operations Mutation Integration design review
+
+The D.2 review is recorded in [Phase 3.2-D.2 — Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md). The review confirms that a Job cannot currently call Operations Apply because the two independent Resource lock tables deliberately reject overlapping ownership. The Operations Run lifecycle also lacks an Indeterminate state, Job generation binding, and crash recovery; its 15-minute lock can expire while a Run remains `running`. Apply, Verify, and Rollback release their locks between phases. These gaps mean a transactional lock transfer by itself is not safe.
+
+The recommended target is one PostgreSQL Resource Execution Ownership Registry with one owner per Tenant / Resource, while Job lease and Operations Run state remain separate. The registry must retain unresolved ownership as Indeterminate and support atomic Job-to-Run / Run-to-Job transitions. This requires Operations Run recovery and resolution before any mutation Handler can be enabled.
+
+No mutating Handler, API, or migration is implemented in D.2-A. The next implementation slices are D.2-B (ownership and recovery foundation), D.2-C (Operations Job handoff API), and D.2-D (first typed mutating Handler). The first Handler is limited to a pre-existing current Plan with required human Approval; Job-owned Approval and approval waiting are not part of this increment. Existing `resource.state.collect` remains read-only and registered as before.
+
+The D.2 design review covered lock contention, Worker lease loss, Operations Run crash / restart, Approval digest invalidation, normal and Maintenance Protection, Task Verification, Rollback, Tenant boundaries, and Plugin Handler constraints. Since this slice changes documentation only, no application tests or Migration checks were run.
+
 ## 15. Plugin, Chat/Calendar, and Core HA / Jam relationship
 
 - Core owns WorkPlan identity, Tenant isolation, Policy, Audit, Operations safety, Job authorization, and final state.
