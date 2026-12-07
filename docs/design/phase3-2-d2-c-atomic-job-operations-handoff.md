@@ -1,6 +1,6 @@
 # Phase 3.2-D.2-C — Atomic Job to Operations Ownership Handoff
 
-**Status:** Implemented and verified locally. Formatting, `cargo check --all-targets --locked`, the standard Rust test suite, and all 21 PostgreSQL 18 integration cases in `scripts/test-integration.sh` pass. Publication to Draft PR #12 remains pending.
+**Status:** Implemented and verified; included in [Draft PR #13](https://github.com/Marusoftware/Marron/pull/13), which is open and not merged. PR #12 contains the D.1 / D.2-A / D.2-B predecessor work and is already merged. Formatting, `cargo check --all-targets --locked`, the standard Rust test suite, and all 21 PostgreSQL 18 integration cases in `scripts/test-integration.sh` passed for this implementation.
 
 **Date:** 2026-12-08
 
@@ -107,4 +107,4 @@ The PostgreSQL integration case `phase3_job_operations_atomic_handoff_integratio
 
 This milestone does not prove device-side fencing after an Adapter command has been accepted. A database lease can prevent stale database writes and subsequent Core work, but it cannot recall a command already accepted by an external device. If the outcome cannot be established, ownership remains Indeterminate until observed state and human evidence support resolution.
 
-Not implemented in D.2-C: a production mutating Job Handler, arbitrary command execution, Job-driven Plan creation / approval wait, adapter-side distributed fencing, or a long-duration multi-host Core crash campaign. Those remain separate work and release gates.
+Not implemented in D.2-C: a production mutating Job Handler, automatic Approval, arbitrary command execution, Job-driven Plan creation / approval wait, adapter-side distributed fencing, or a long-duration multi-host Core crash campaign. Those remain separate work and release gates.

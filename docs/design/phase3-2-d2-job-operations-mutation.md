@@ -1,10 +1,10 @@
 # Phase 3.2-D.2 — Job / Operations Mutation Integration
 
-**Status:** D.2-A design accepted. D.2-B ownership / direct Operations recovery and D.2-C Job-to-Operations handoff are implemented and verified locally. The full PostgreSQL 18 integration script passes all 21 configured cases, including D.2-C. Publication to Draft PR #12 and the extended multi-process failure matrix remain pending.
+**Status:** D.2-A design accepted. D.2-B ownership / direct Operations recovery was delivered in merged PR #12. D.2-C Job-to-Operations handoff is implemented and verified in the branch for Draft PR #13. The full PostgreSQL 18 integration script passes all 21 configured cases, including D.2-C. The extended multi-process / multi-Core failure matrix remains a release gate.
 
 **Baseline:** `main` at `d96faf37f473b8a3415ed68d1c5e054db8a10328`; D.1 implementation at `683d7c007e7e4970825ca3bb12bb80003e120ca2`.
 
-**Related Draft PR:** [#12](https://github.com/Marusoftware/Marron/pull/12).
+**Related implementation PRs:** [#12 — merged; D.1 / D.2-A / D.2-B](https://github.com/Marusoftware/Marron/pull/12) · [#13 — Draft; D.2-C](https://github.com/Marusoftware/Marron/pull/13).
 
 This document records the implementation findings, the accepted Resource ownership model, the Job / Operations contract, and the work that must precede a mutating Job Handler. D.2-B is recorded in [Resource Execution Ownership Registry and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md); D.2-C is recorded in [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md). No mutating Job Handler is enabled by these increments.
 
@@ -190,7 +190,7 @@ All lock consumers must migrate together: Job acquisition / renewal / recovery /
 ## 8. Implementation sequence
 
 1. **D.2-A — Design (this document):** accepted shared ownership direction, authorization contract, crash behavior, state mapping, and migration constraints.
-2. **D.2-B — Ownership and recovery foundation (implemented):** Draft PR #12 adds the Registry, persistent Resource generations, legacy-lock migration / read-only views, direct Operation Run fencing / Indeterminate / resolution, Core recovery worker, and unified lock readers / writers. The configured PostgreSQL 18 migration and runtime integration suite passes. Multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates.
+2. **D.2-B — Ownership and recovery foundation (implemented; merged in PR #12):** adds the Registry, persistent Resource generations, legacy-lock migration / read-only views, direct Operation Run fencing / Indeterminate / resolution, Core recovery worker, and unified lock readers / writers. The configured PostgreSQL 18 migration and runtime integration suite passed for that increment. Multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates.
 3. **D.2-C — Operations Job API (implemented and integration-verified):** adds the transactional Job-to-Run handoff and atomic return, keeps ownership across Apply / Verify / Rollback, and connects Job / Run resolution and Audit / Outbox evidence. The PostgreSQL integration case also verifies that a failed Verify is recorded independently and proceeds to Rollback while the Job retains the complete Resource set between phases. All 21 configured PostgreSQL integration cases pass against the disposable PostgreSQL 18 container.
 4. **D.2-D — First mutating Handler:** enable one explicitly typed Task kind using an existing current Plan and human Approval. Keep arbitrary Adapter commands and automatic Approval out of the Handler contract.
 

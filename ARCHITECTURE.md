@@ -94,7 +94,7 @@ Effective Protection evaluates every active, effective, unexpired Request using 
 
 The rollout begins with `protection_migration_control.authority='legacy'`: legacy writes are mirrored into the Request model in the same transaction and every legacy row is backfilled as a manual owner, regardless of its historical `kind`. The database barrier blocks authority cutover while any Operation Run or Resource execution lock remains active. After all Core instances have the updated code, the one-way switch to `requests` makes the old table read-only and prevents older Core binaries from creating an Operation Run without the Request-model transaction marker. Down refuses any state that cannot be represented without losing an Owner, Request, policy, or release history.
 
-Phase 3.2-C Maintenance lifecycle is merged by PR #11. Phase 3.2-D.1 adds the read-only `resource.state.collect` production Handler. Phase 3.2-D.2-A/B/C are implemented in the current D.2 work branch: Migration `0021` adds immutable Task-to-Job history, `0022` adds the Resource Execution Ownership Registry and direct Operations recovery, and `0023` binds Job-origin Operation Runs to the exact Job Attempt while preserving the same Registry row through atomic ownership handoff and return. D.2-C provides internal Apply / Verify / Rollback service entry points for future mutation handlers; it does not register a production mutating Handler. The full PostgreSQL 18 integration script passes all 21 configured cases. See [the D.2-C implementation record](docs/design/phase3-2-d2-c-atomic-job-operations-handoff.md) for transaction, recovery, human resolution, verification state, and limits. Other unregistered Task kinds remain fail-closed. Internal implementation records stay in this repository; Marron-docs remains the user-facing guide site.
+Phase 3.2-C Maintenance lifecycle is merged by PR #11. Phase 3.2-D.1 adds the read-only `resource.state.collect` production Handler. The D.2-A design and D.2-B Resource Execution Ownership Registry / direct Operations recovery were delivered in PR #12, which is merged. D.2-C is implemented in the current follow-up branch and tracked by Draft PR #13: Migration `0023` binds Job-origin Operation Runs to the exact Job Attempt while preserving the same Registry row through atomic ownership handoff and return. D.2-C provides internal Apply / Verify / Rollback service entry points for future mutation handlers; it does not register a production mutating Handler. The full PostgreSQL 18 integration script passes all 21 configured cases. See [the D.2-C implementation record](docs/design/phase3-2-d2-c-atomic-job-operations-handoff.md) for transaction, recovery, human resolution, verification state, and limits. Other unregistered Task kinds remain fail-closed. Internal implementation records stay in this repository; Marron-docs remains the user-facing guide site.
 
 ## IPAM Provider and external synchronization design
 
@@ -167,7 +167,7 @@ WorkPlan / Task / Maintenance / Protection, Reconciliation, IPAM Provider, Plugi
 
 ## ADR 0006: Phase 3.2-D.2-C atomic Job to Operations ownership handoff
 
-- **Status:** Implemented and verified locally; publication to Draft PR #12 is pending.
+- **Status:** Implemented and verified; included in Draft PR #13 (open, not merged). PR #12, containing the D.1 / D.2-A / D.2-B predecessor work, is merged.
 - **Date:** 2026-12-08
 
 ### Decision
