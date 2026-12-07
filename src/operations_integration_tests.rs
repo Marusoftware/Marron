@@ -42,6 +42,7 @@ use crate::{
         BackupReference, BackupReport, CapabilityReport, OperationsAdapterBridge, ValidationResult,
     },
     operations::{self, ApprovePlan, CreatePlan, CreateProtection, ExecutePlan, OperationsError},
+    workplans_httpapi,
 };
 
 struct Identity {
@@ -181,6 +182,8 @@ struct FakeOperationsBridge {
     verify_calls: Arc<AtomicUsize>,
     rollback_calls: Arc<AtomicUsize>,
     apply_gate: Option<Arc<ApplyGate>>,
+    verify_fails: bool,
+    rollback_fails: bool,
 }
 
 struct ApplyGate {
@@ -341,9 +344,14 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
     ) -> Result<AdapterVerifyReport, AdapterError> {
         self.verify_calls.fetch_add(1, Ordering::SeqCst);
         Ok(AdapterVerifyReport {
-            verified: true,
-            summary: "fake verification succeeded".into(),
-            result: json!({"matches_desired_state": true}),
+            verified: !self.verify_fails,
+            summary: if self.verify_fails {
+                "fake verification found drift"
+            } else {
+                "fake verification succeeded"
+            }
+            .into(),
+            result: json!({"matches_desired_state": !self.verify_fails}),
             steps: successful_steps(request),
         })
     }
@@ -358,12 +366,823 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
                 "rollback did not receive the stored backup payload".into(),
             ));
         }
+        if self.rollback_fails {
+            return Err(AdapterError::Failed(
+                "fake Adapter returned an uncertain Rollback outcome".into(),
+            ));
+        }
         Ok(AdapterExecutionReport {
             adapter_run_id: Some("fake-rollback-run".into()),
             summary: "fake rollback succeeded".into(),
             steps: successful_steps(request),
         })
     }
+}
+
+#[derive(Clone)]
+struct ApplyOperationsJobHandler {
+    db: sea_orm::DatabaseConnection,
+    bridge: Arc<FakeOperationsBridge>,
+    resource_ids: Vec<Uuid>,
+    ownership_returned: Arc<AtomicUsize>,
+    force_handoff_rollback_once: bool,
+    compete_first_handoff: bool,
+}
+
+#[async_trait]
+impl crate::jobs::JobHandler for ApplyOperationsJobHandler {
+    async fn execute(
+        &self,
+        context: crate::jobs::JobContext,
+        payload: Value,
+    ) -> Result<Value, crate::jobs::JobHandlerError> {
+        let fail = |message: String| {
+            crate::jobs::JobHandlerError::Failed(crate::jobs::JobExecutionError::new(
+                "operations_job_handoff_failed",
+                message,
+                false,
+            ))
+        };
+        let task_payload = payload
+            .get("task_payload")
+            .ok_or_else(|| fail("WorkPlan Task payload is missing".into()))?;
+        let plan_id = task_payload
+            .get("operation_plan_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| fail("Operation Plan ID is missing or invalid".into()))?;
+        let plan_digest = task_payload
+            .get("plan_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("Operation Plan digest is missing".into()))?
+            .to_owned();
+
+        if self.force_handoff_rollback_once {
+            // Fail the second sorted Resource transfer after the Run row and
+            // first Resource update have executed. The single handoff
+            // transaction must roll both back.
+            self.db
+                .execute_unprepared(
+                    "DROP TRIGGER IF EXISTS phase3_test_reject_job_handoff ON resource_execution_ownerships",
+                )
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            self.db
+                .execute_unprepared("DROP FUNCTION IF EXISTS phase3_test_reject_job_handoff()")
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            self.db
+                .execute_unprepared(&format!(
+                    "CREATE FUNCTION phase3_test_reject_job_handoff() RETURNS trigger \
+                     LANGUAGE plpgsql AS $$ BEGIN \
+                       IF NEW.owner_kind='operation' AND NEW.job_id IS NOT NULL \
+                          AND NEW.resource_id='{}'::uuid THEN \
+                         RAISE EXCEPTION 'injected second Resource handoff failure' USING ERRCODE='23514'; \
+                       END IF; RETURN NEW; END $$",
+                    self.resource_ids[1]
+                ))
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            self.db
+                .execute_unprepared(
+                    "CREATE TRIGGER phase3_test_reject_job_handoff \
+                     BEFORE UPDATE OF owner_kind ON resource_execution_ownerships \
+                     FOR EACH ROW EXECUTE FUNCTION phase3_test_reject_job_handoff()",
+                )
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+
+            context
+                .reserve_resources_for_operations(&self.resource_ids)
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            let before: Vec<(Uuid, i64)> = self
+                .db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+                     WHERE tenant_id=$1 AND job_id=$2 AND job_attempt_number=$3 \
+                       AND job_generation=$4 AND job_lease_owner=$5 ORDER BY resource_id",
+                    vec![
+                        context.lease().tenant_id.into(),
+                        context.lease().job_id.into(),
+                        context.lease().attempt_number.into(),
+                        context.lease().generation.into(),
+                        context.lease().lease_owner.into(),
+                    ],
+                ))
+                .await
+                .map_err(|error| fail(error.to_string()))?
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.try_get_by("resource_id").expect("Resource owner ID"),
+                        row.try_get_by("ownership_generation")
+                            .expect("Resource ownership generation"),
+                    )
+                })
+                .collect();
+            let failed_handoff = operations::apply_plan_for_job(
+                &self.db,
+                self.bridge.as_ref(),
+                context.lease(),
+                plan_id,
+                ExecutePlan {
+                    plan_digest: plan_digest.clone(),
+                },
+            )
+            .await;
+            assert!(
+                failed_handoff.is_err(),
+                "injected Resource transfer must abort the handoff"
+            );
+            let persisted_runs: i64 = self.db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 \
+                     AND execution_origin='job' AND job_id=$2 AND job_attempt_number=$3 AND job_generation=$4",
+                    vec![context.lease().tenant_id.into(), context.lease().job_id.into(), context.lease().attempt_number.into(), context.lease().generation.into()],
+                ))
+                .await
+                .map_err(|error| fail(error.to_string()))?
+                .expect("Job Operation Run count")
+                .try_get_by("count")
+                .expect("read Job Operation Run count");
+            let after: Vec<(Uuid, i64)> = self
+                .db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+                     WHERE tenant_id=$1 AND job_id=$2 AND job_attempt_number=$3 \
+                       AND job_generation=$4 AND job_lease_owner=$5 ORDER BY resource_id",
+                    vec![
+                        context.lease().tenant_id.into(),
+                        context.lease().job_id.into(),
+                        context.lease().attempt_number.into(),
+                        context.lease().generation.into(),
+                        context.lease().lease_owner.into(),
+                    ],
+                ))
+                .await
+                .map_err(|error| fail(error.to_string()))?
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.try_get_by("resource_id").expect("Resource owner ID"),
+                        row.try_get_by("ownership_generation")
+                            .expect("Resource ownership generation"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                persisted_runs, 0,
+                "failed handoff must roll back its Run row"
+            );
+            assert_eq!(
+                after, before,
+                "failed handoff must roll back every Resource owner and generation"
+            );
+            self.db
+                .execute_unprepared(
+                    "DROP TRIGGER phase3_test_reject_job_handoff ON resource_execution_ownerships",
+                )
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            self.db
+                .execute_unprepared("DROP FUNCTION phase3_test_reject_job_handoff()")
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+        }
+
+        let mut run_ids = Vec::new();
+        for phase in ["apply", "verify", "rollback"] {
+            context
+                .reserve_resources_for_operations(&self.resource_ids)
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            let response = match phase {
+                "apply" => {
+                    if self.compete_first_handoff {
+                        let gate = self.bridge.apply_gate.as_ref()
+                            .expect("competing handoff test needs an Apply gate")
+                            .clone();
+                        let started = gate.started.notified();
+                        let db = self.db.clone();
+                        let bridge = self.bridge.clone();
+                        let lease = context.lease().clone();
+                        let digest = plan_digest.clone();
+                        let first = tokio::spawn(async move {
+                            operations::apply_plan_for_job(
+                                &db,
+                                bridge.as_ref(),
+                                &lease,
+                                plan_id,
+                                ExecutePlan { plan_digest: digest },
+                            ).await
+                        });
+                        if tokio::time::timeout(Duration::from_secs(5), started)
+                            .await
+                            .is_err()
+                        {
+                            let early_result = first.await;
+                            panic!(
+                                "first Job Operations Apply did not reach the gated Adapter; task result: {early_result:?}"
+                            );
+                        }
+
+                        let stale_job_write = context
+                            .reserve_resources_for_operations(&self.resource_ids)
+                            .await;
+                        assert!(stale_job_write.is_err(), "the old Job worker must not reacquire Operation-owned Resources");
+
+                        let competing = operations::apply_plan_for_job(
+                            &self.db,
+                            self.bridge.as_ref(),
+                            context.lease(),
+                            plan_id,
+                            ExecutePlan { plan_digest: plan_digest.clone() },
+                        ).await;
+                        assert!(competing.is_err(), "a second handoff must not start while the Plan is applying");
+                        let concurrent_state = self.db
+                            .query_one_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Postgres,
+                                "SELECT \
+                                  (SELECT count(*) FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND execution_origin='job' AND job_id=$3 AND status='running')::bigint AS runs, \
+                                  (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=$3 AND owner_kind='operation' AND state='active')::bigint AS owners",
+                                vec![context.lease().tenant_id.into(), plan_id.into(), context.lease().job_id.into()],
+                            ))
+                            .await
+                            .map_err(|error| fail(error.to_string()))?
+                            .expect("competing handoff state");
+                        assert_eq!(concurrent_state.try_get_by::<i64, _>("runs").unwrap(), 1);
+                        assert_eq!(concurrent_state.try_get_by::<i64, _>("owners").unwrap(), self.resource_ids.len() as i64);
+                        gate.release.notify_one();
+                        first.await.map_err(|error| fail(error.to_string()))?
+                    } else {
+                        operations::apply_plan_for_job(
+                            &self.db,
+                            self.bridge.as_ref(),
+                            context.lease(),
+                            plan_id,
+                            ExecutePlan { plan_digest: plan_digest.clone() },
+                        ).await
+                    }
+                }
+                "verify" => {
+                    operations::verify_plan_for_job(
+                        &self.db,
+                        self.bridge.as_ref(),
+                        context.lease(),
+                        plan_id,
+                        ExecutePlan {
+                            plan_digest: plan_digest.clone(),
+                        },
+                    )
+                    .await
+                }
+                "rollback" => {
+                    operations::rollback_plan_for_job(
+                        &self.db,
+                        self.bridge.as_ref(),
+                        context.lease(),
+                        plan_id,
+                        ExecutePlan {
+                            plan_digest: plan_digest.clone(),
+                        },
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            }
+            .map_err(|error| fail(error.to_string()))?;
+            let expected_status = if phase == "verify" && self.bridge.verify_fails {
+                "failed"
+            } else {
+                "succeeded"
+            };
+            if response.run.status != expected_status {
+                return Err(fail(format!(
+                    "Operations {phase} completed with Run status {}, expected {expected_status}",
+                    response.run.status,
+                )));
+            }
+            run_ids.push(response.run.id);
+
+            let owned_resource_rows = self
+                .db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT resource_id FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2 AND job_attempt_number=$3 AND job_generation=$4 AND job_lease_owner=$5 AND state='active' ORDER BY resource_id",
+                    vec![
+                        context.lease().tenant_id.into(),
+                        context.lease().job_id.into(),
+                        context.lease().attempt_number.into(),
+                        context.lease().generation.into(),
+                        context.lease().lease_owner.into(),
+                    ],
+                ))
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            let owned_resource_ids = owned_resource_rows
+                .iter()
+                .map(|row| {
+                    row.try_get_by::<Uuid, _>("resource_id")
+                        .expect("read Job-owned Resource ID")
+                })
+                .collect::<Vec<_>>();
+            let mut expected_resource_ids = self.resource_ids.clone();
+            expected_resource_ids.sort_unstable();
+            if owned_resource_ids != expected_resource_ids {
+                return Err(fail(format!(
+                    "Operations {phase} returned Resource owner set {owned_resource_ids:?}, expected {expected_resource_ids:?} for the current Job Attempt"
+                )));
+            }
+            self.ownership_returned.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(json!({
+            "operation_plan_id": plan_id,
+            "operation_run_ids": run_ids,
+            "phases": ["apply", "verify", "rollback"],
+        }))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_job_operations_atomic_handoff_integration() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(10)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Job Operations handoff integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations including Job Operations handoff");
+    let handoff_guard_exists: bool = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='resource_execution_ownerships_job_handoff_guard' AND NOT tgisinternal) AS exists".to_owned(),
+        ))
+        .await
+        .expect("inspect Job Operations database handoff guard")
+        .expect("handoff guard result")
+        .try_get_by("exists")
+        .expect("read handoff guard presence");
+    assert!(
+        handoff_guard_exists,
+        "Migration 0023 must install its immutable Job-to-Run binding trigger"
+    );
+
+    let owner = create_identity(&db, None, "job-operations-owner").await;
+    let approver = create_identity(&db, Some(owner.tenant_id), "job-operations-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+        "jobs:resolve",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let mut resource_ids = vec![Uuid::new_v4(), Uuid::new_v4()];
+    resource_ids.sort_unstable();
+    for (index, resource_id) in resource_ids.iter().enumerate() {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server',$3)",
+            vec![
+                (*resource_id).into(),
+                owner.tenant_id.into(),
+                format!("job-operations-handoff-resource-{index}").into(),
+            ],
+        ))
+        .await
+        .expect("create Job Operations target Resource");
+    }
+    let source_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'job-operations-source','fake-operations',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create Job Operations Discovery source");
+    let mut authorization_ids = serde_json::Map::new();
+    for (index, resource_id) in resource_ids.iter().enumerate() {
+        let authorization_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+            vec![
+                authorization_id.into(),
+                owner.tenant_id.into(),
+                source_id.into(),
+                (*resource_id).into(),
+                json!({"endpoint":format!("192.0.2.{}",71+index)}).into(),
+                owner.principal_id.into(),
+            ],
+        ))
+        .await
+        .expect("create Job Operations Discovery authorization");
+        authorization_ids.insert(resource_id.to_string(), json!(authorization_id));
+    }
+
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: Some(Arc::new(ApplyGate {
+            started: Notify::new(),
+            release: Notify::new(),
+        })),
+        verify_fails: true,
+        rollback_fails: true,
+    });
+    let operations_app = httpapi::router_with_components(
+        db.clone(),
+        adapters::default_registry(),
+        None,
+        bridge.clone(),
+    );
+    let created_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"WorkPlan managed interface change",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":resource_ids,
+            "authorization_ids":authorization_ids,
+            "desired_state":{"interface":"eth0","mtu":9000}
+        })),
+    )
+    .await;
+    assert_eq!(created_plan.status(), StatusCode::CREATED);
+    let created_plan = json_body(created_plan).await;
+    let operation_plan_id = Uuid::parse_str(created_plan["id"].as_str().unwrap()).unwrap();
+    let preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{operation_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = json_body(preview).await;
+    let plan_digest = preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["status"], "approval_required");
+    let approved = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{operation_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":plan_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    let ownership_returned = Arc::new(AtomicUsize::new(0));
+    let mut registry = crate::jobs::JobRegistry::new();
+    registry
+        .register(
+            "general",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ApplyOperationsJobHandler {
+                db: db.clone(),
+                bridge: bridge.clone(),
+                resource_ids: resource_ids.clone(),
+                ownership_returned: ownership_returned.clone(),
+                force_handoff_rollback_once: true,
+                compete_first_handoff: true,
+            },
+        )
+        .expect("register test-only Job Operations handler");
+    let workplans_app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+    let work_plan = request(
+        &workplans_app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Atomic Job Operations handoff"})),
+    )
+    .await;
+    assert_eq!(work_plan.status(), StatusCode::CREATED);
+    let work_plan = json_body(work_plan).await;
+    let work_plan_id = Uuid::parse_str(work_plan["id"].as_str().unwrap()).unwrap();
+    let assignment = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(assignment.status(), StatusCode::CREATED);
+    let target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_ids[0],"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(target.status(), StatusCode::CREATED);
+    let second_target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":3,"resource_id":resource_ids[1],"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(second_target.status(), StatusCode::CREATED);
+    let task = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":4,
+            "title":"Apply the approved Operations Plan",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":operation_plan_id,"plan_digest":plan_digest}
+        })),
+    )
+    .await;
+    assert_eq!(task.status(), StatusCode::CREATED);
+    let task = json_body(task).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let planned = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":5})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned["version"],"reason":"begin the approved automated execution"})),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+
+    let enqueued = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued = json_body(enqueued).await;
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+    let worker =
+        crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+            .expect("create Job Operations test worker");
+    assert!(matches!(
+        worker
+            .run_once()
+            .await
+            .expect("execute WorkPlan Job Operations Apply, Verify and failing Rollback"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "indeterminate" }
+            if processed == job_id
+    ));
+    assert_eq!(ownership_returned.load(Ordering::SeqCst), 2);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        bridge.rollback_calls.load(Ordering::SeqCst),
+        1,
+        "Rollback must be invoked after the Adapter reports Verify failure"
+    );
+    let failed_verify_runs: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND execution_origin='job' AND phase='verify' AND status='failed'",
+            vec![owner.tenant_id.into(), operation_plan_id.into()],
+        ))
+        .await
+        .expect("read failed Job-origin Verify Run")
+        .expect("failed Verify Run count row")
+        .try_get_by("count")
+        .unwrap();
+    assert_eq!(
+        failed_verify_runs, 1,
+        "the Verify failure remains an explicit Operation Run result"
+    );
+
+    let run_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status,execution_origin,job_id,job_attempt_number,job_generation,started_by_principal_id,external_started_at IS NOT NULL AS external_started FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND execution_origin='job' ORDER BY started_at DESC LIMIT 1",
+            vec![owner.tenant_id.into(), operation_plan_id.into()],
+        ))
+        .await
+        .expect("read Job-origin Operation Run")
+        .expect("Job-origin Operation Run exists");
+    assert_eq!(
+        run_state.try_get_by::<String, _>("status").unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        run_state
+            .try_get_by::<String, _>("execution_origin")
+            .unwrap(),
+        "job"
+    );
+    assert_eq!(run_state.try_get_by::<Uuid, _>("job_id").unwrap(), job_id);
+    assert_eq!(
+        run_state
+            .try_get_by::<Uuid, _>("started_by_principal_id")
+            .unwrap(),
+        owner.principal_id
+    );
+    assert!(run_state.try_get_by::<bool, _>("external_started").unwrap());
+    let job_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM jobs WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("read completed Job")
+        .expect("Job exists");
+    assert_eq!(
+        job_state.try_get_by::<String, _>("status").unwrap(),
+        "indeterminate"
+    );
+    let remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=$2 AND owner_kind='operation' AND state='indeterminate'",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("read final Job Resource owner count")
+        .expect("owner count row")
+        .try_get_by("count")
+        .unwrap();
+    assert_eq!(
+        remaining_owners,
+        resource_ids.len() as i64,
+        "uncertain Rollback must retain every Resource under the Indeterminate Operation Run"
+    );
+    let audit_events: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type IN ('operations.job_handoff_completed','operations.job_external_start_recorded','operations.job_phase_completed','operations.job_run_indeterminate')",
+            vec![owner.tenant_id.into()],
+        ))
+        .await
+        .expect("read Job Operations handoff Audit events")
+        .expect("Audit count row")
+        .try_get_by("count")
+        .unwrap();
+    assert_eq!(
+        audit_events, 9,
+        "Apply, Verify and Rollback must audit their handoff and external boundary; successful phases and uncertain Rollback must be audited"
+    );
+
+    let owner_context = auth::authenticate(&db, Some(&format!("Bearer {}", owner.token)))
+        .await
+        .expect("authenticate Operations resolution actor")
+        .expect("Operations resolution actor is active");
+    let unsafe_retry = crate::jobs::resolve_indeterminate_job_by(
+        &db,
+        &owner_context,
+        job_id,
+        crate::jobs::ResolveIndeterminateJob {
+            actor_principal_id: owner.principal_id,
+            rationale: "Attempt to classify the final Rollback as not applied despite an earlier successful Apply".into(),
+            evidence: json!({"source":"integration-test-reconciliation","reviewed":true}),
+            decision: crate::jobs::IndeterminateDecision::ConfirmNotApplied,
+        },
+    ).await;
+    assert!(
+        unsafe_retry.is_err(),
+        "a successful Apply earlier in the same Job Attempt must prevent whole-Job ConfirmNotApplied replay"
+    );
+    let resolved = crate::jobs::resolve_indeterminate_job_by(
+        &db,
+        &owner_context,
+        job_id,
+        crate::jobs::ResolveIndeterminateJob {
+            actor_principal_id: owner.principal_id,
+            rationale: "The adapter-side reconciliation confirmed the Rollback failed without restoring the prior configuration".into(),
+            evidence: json!({"source":"integration-test-reconciliation","observed_state":"rollback-failed","reviewed":true}),
+            decision: crate::jobs::IndeterminateDecision::ConfirmFailed {
+                code: "rollback_reconciled_failed".into(),
+                message: "Rollback failure was confirmed by reconciliation".into(),
+            },
+        },
+    )
+    .await
+    .expect("atomically resolve the linked Operation Run and Job");
+    assert_eq!(resolved.status, "failed");
+    let resolved_run = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND execution_origin='job' ORDER BY started_at DESC LIMIT 1",
+            vec![owner.tenant_id.into(), operation_plan_id.into()],
+        ))
+        .await
+        .expect("read human-resolved Operation Run")
+        .expect("human-resolved Operation Run exists");
+    assert_eq!(
+        resolved_run.try_get_by::<String, _>("status").unwrap(),
+        "failed"
+    );
+    let remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=$2",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("read resolved Job Resource owner count")
+        .expect("resolved owner count row")
+        .try_get_by("count")
+        .unwrap();
+    assert_eq!(
+        remaining_owners, 0,
+        "human resolution must release every linked Operation owner in the Job transaction"
+    );
+
+    while crate::workplan_jobs::process_next_job_event(&db)
+        .await
+        .expect("project Job Operations lifecycle events")
+    {}
+    let task_state: Option<String> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM work_plan_tasks WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), task_id.into()],
+        ))
+        .await
+        .expect("read projected WorkPlan Task state")
+        .map(|row| row.try_get_by("status").expect("read Task status"));
+    assert_eq!(task_state.as_deref(), Some("failed"));
+
+    let guarded_down = Migrator::down(&db, Some(1)).await;
+    assert!(
+        guarded_down.is_err(),
+        "Migration 0023 Down must refuse to remove Job-to-Run binding after Job-origin Run history exists"
+    );
+    let handoff_guard_after_down: bool = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgname='resource_execution_ownerships_job_handoff_guard' AND NOT tgisinternal) AS exists".to_owned(),
+        ))
+        .await
+        .expect("inspect handoff guard after rejected Down")
+        .expect("handoff guard result after rejected Down")
+        .try_get_by("exists")
+        .expect("read retained handoff guard presence");
+    assert!(
+        handoff_guard_after_down,
+        "rejected Migration 0023 Down must preserve the handoff database guard"
+    );
+
+    db.close()
+        .await
+        .expect("close Job Operations handoff integration database");
 }
 
 #[tokio::test]
@@ -432,6 +1251,8 @@ async fn phase2_operations_http_api_integration() {
         verify_calls: verify_calls.clone(),
         rollback_calls: rollback_calls.clone(),
         apply_gate: None,
+        verify_fails: false,
+        rollback_fails: false,
     });
     let app = httpapi::router_with_components(
         db.clone(),
@@ -894,6 +1715,8 @@ async fn phase2_operations_http_api_integration() {
         verify_calls: Arc::new(AtomicUsize::new(0)),
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: Some(apply_gate.clone()),
+        verify_fails: false,
+        rollback_fails: false,
     };
     let apply_started = apply_gate.started.notified();
     let reverse_apply = {
@@ -1004,6 +1827,8 @@ async fn phase2_operations_http_api_integration() {
         verify_calls: Arc::new(AtomicUsize::new(0)),
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: Some(recovery_gate.clone()),
+        verify_fails: false,
+        rollback_fails: false,
     };
     let recovery_apply_started = recovery_gate.started.notified();
     let recovery_apply = {

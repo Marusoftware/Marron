@@ -1,6 +1,6 @@
 # Phase 3.2-D.2-B — Resource Execution Ownership Registry and Operations Recovery
 
-**Status:** Implemented and verified on the open Draft PR #12 branch. PostgreSQL 18 migration, Recovery, stale-executor, and regression integration checks pass; the broader multi-Core failure matrix remains a D.2-C / release gate.
+**Status:** D.2-B implementation and its PostgreSQL 18 migration / Recovery integration checks were delivered in merged PR #12. D.2-C subsequently adds the Job-to-Operations handoff and joint Job / Run resolution in Draft PR #13; see the [D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md). The broader multi-Core failure matrix remains a release gate.
 
 **Parent design:** [Phase 3.2-D.2 — Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md).
 
@@ -8,7 +8,7 @@
 
 ## 1. Scope
 
-D.2-B establishes one durable database owner for each `(tenant_id, resource_id)` and makes direct Operations Runs recoverable. Job scheduling / Attempt state and Operations Run state remain separate state machines. This increment does not perform a Job-to-Run handoff and does not enable a mutating Job Handler; those changes belong to D.2-C and D.2-D.
+D.2-B establishes one durable database owner for each `(tenant_id, resource_id)` and makes direct Operations Runs recoverable. Job scheduling / Attempt state and Operations Run state remain separate state machines. D.2-C extends this Registry with an atomic Job-to-Run handoff and joint Job / Run resolution. A production mutating Job Handler remains deferred to D.2-D.
 
 ## 2. Canonical Resource owner
 
@@ -60,7 +60,7 @@ The direct Operations recovery endpoints are:
 
 The request carries one of `confirmed_succeeded`, `confirmed_failed`, or `confirmed_not_applied`, a non-empty rationale of at most 2,000 characters, and a non-empty JSON evidence object of at most 64 KiB. Credential / secret / token / password / private-key fields are rejected. Both Tenant Policy authorization and Effective Protection must allow `operations:resolve` on every target Resource; the default Protection snapshot denies it. Resolution records bind the Tenant, Run, actor, decision, rationale, evidence, and timestamp. Database triggers make resolution history append-only and reject a resolution unless the Run is Indeterminate.
 
-The resolution transaction locks Plan, all target Resources, and the Run in the shared order. It verifies that every target still has an Indeterminate owner for this Run, appends the resolution and Audit record, updates Run / Plan status, and removes the full owner set atomically. Partial release is rejected. D.2-B recovery scans direct Runs only and refuses resolution for a Job-originated Run. Job resolution also refuses to proceed while a linked Run is active / Indeterminate or still has an Operation owner. D.2-C must coordinate Job and Operation resolution as one lifecycle.
+The direct Operations resolution transaction locks Plan, all target Resources, and the Run in the shared order. It verifies that every target still has an Indeterminate owner for this Run, appends the resolution and Audit record, updates Run / Plan status, and removes the full owner set atomically. Partial release is rejected. D.2-B recovery scans direct Runs only. Job-originated Run recovery and resolution were added in D.2-C and are recorded in the [D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md).
 
 ## 7. Other Resource owner consumers
 
@@ -85,4 +85,4 @@ The PostgreSQL Recovery test exercises two concurrent Recovery calls against the
 
 ## 9. D.2-C boundary
 
-D.2-C must add the atomic WorkPlan / Task / Job Attempt to Operation Run handoff and the atomic return between phases. It must bind the exact Job / Attempt generation to the Operation Run, preserve the original requester and Worker executor identities, check Operations action permissions and Effective Protection, keep one Registry owner across Apply / Verify / Rollback, and coordinate Job / Run recovery and resolution. Until then, D.2-B deliberately rejects Job-originated Run resolution and no mutating Job Handler is registered.
+D.2-C implements the atomic WorkPlan / Task / Job Attempt to Operation Run handoff and the atomic return between phases. It binds the exact Job / Attempt generation to the Operation Run, preserves the original requester and Worker executor identities, checks phase-specific Operations permissions and Effective Protection, retains one Registry owner across Apply / Verify / Rollback, and coordinates Job / Run recovery and resolution. A production mutating Job Handler is still not registered; that belongs to D.2-D.

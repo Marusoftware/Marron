@@ -1,12 +1,12 @@
 # Phase 3.2-D.2 — Job / Operations Mutation Integration
 
-**Status:** D.2-A design accepted. D.2-B ownership and direct Operations recovery implementation is verified on PostgreSQL 18 in open Draft PR #12. The extended multi-process failure matrix remains a release gate. D.2-C Job-to-Operations handoff is deferred.
+**Status:** D.2-A design accepted. D.2-B ownership / direct Operations recovery was delivered in merged PR #12. D.2-C Job-to-Operations handoff is implemented and verified in the branch for Draft PR #13. The full PostgreSQL 18 integration script passes all 21 configured cases, including D.2-C. The extended multi-process / multi-Core failure matrix remains a release gate.
 
 **Baseline:** `main` at `d96faf37f473b8a3415ed68d1c5e054db8a10328`; D.1 implementation at `683d7c007e7e4970825ca3bb12bb80003e120ca2`.
 
-**Related Draft PR:** [#12](https://github.com/Marusoftware/Marron/pull/12).
+**Related implementation PRs:** [#12 — merged; D.1 / D.2-A / D.2-B](https://github.com/Marusoftware/Marron/pull/12) · [#13 — Draft; D.2-C](https://github.com/Marusoftware/Marron/pull/13).
 
-This document records the implementation findings, the accepted Resource ownership model, the Job / Operations contract, and the work that must precede a mutating Job Handler. The D.2-B implementation is tracked separately in [Resource Execution Ownership Registry and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md). No mutating Job Handler is enabled by D.2-B.
+This document records the implementation findings, the accepted Resource ownership model, the Job / Operations contract, and the work that must precede a mutating Job Handler. D.2-B is recorded in [Resource Execution Ownership Registry and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md); D.2-C is recorded in [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md). No mutating Job Handler is enabled by these increments.
 
 ## 1. Decision
 
@@ -190,8 +190,8 @@ All lock consumers must migrate together: Job acquisition / renewal / recovery /
 ## 8. Implementation sequence
 
 1. **D.2-A — Design (this document):** accepted shared ownership direction, authorization contract, crash behavior, state mapping, and migration constraints.
-2. **D.2-B — Ownership and recovery foundation (implemented):** Draft PR #12 adds the Registry, persistent Resource generations, legacy-lock migration / read-only views, direct Operation Run fencing / Indeterminate / resolution, Core recovery worker, and unified lock readers / writers. The configured PostgreSQL 18 migration and runtime integration suite passes. Multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates.
-3. **D.2-C — Operations Job API:** add the transactional Job-to-Run handoff and atomic return, keep ownership across Apply / Verify / Rollback, and connect Job / Run resolution and Audit / Outbox evidence.
+2. **D.2-B — Ownership and recovery foundation (implemented; merged in PR #12):** adds the Registry, persistent Resource generations, legacy-lock migration / read-only views, direct Operation Run fencing / Indeterminate / resolution, Core recovery worker, and unified lock readers / writers. The configured PostgreSQL 18 migration and runtime integration suite passed for that increment. Multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates.
+3. **D.2-C — Operations Job API (implemented and integration-verified):** adds the transactional Job-to-Run handoff and atomic return, keeps ownership across Apply / Verify / Rollback, and connects Job / Run resolution and Audit / Outbox evidence. The PostgreSQL integration case also verifies that a failed Verify is recorded independently and proceeds to Rollback while the Job retains the complete Resource set between phases. All 21 configured PostgreSQL integration cases pass against the disposable PostgreSQL 18 container.
 4. **D.2-D — First mutating Handler:** enable one explicitly typed Task kind using an existing current Plan and human Approval. Keep arbitrary Adapter commands and automatic Approval out of the Handler contract.
 
 Do not start D.2-D until D.2-B and D.2-C pass the concurrency, multi-Core, stale-generation, crash-recovery, Protection / Maintenance, Approval invalidation, rollback, Indeterminate, and Tenant-isolation checks below.
@@ -209,7 +209,7 @@ Do not start D.2-D until D.2-B and D.2-C pass the concurrency, multi-Core, stale
 - Cancellation before and after handoff; retry and replay rules; Task Verification and WorkPlan close-out.
 - Audit, Outbox, Job Attempt, Operation Run Step, evidence, and migration Down refusal with unresolved ownership.
 
-For the D.2-B implementation status and actual verification results, see [the D.2-B implementation record](./phase3-2-d2-b-resource-execution-ownership-recovery.md). Its PostgreSQL 18 integration results cover the listed migration / runtime cases; multi-process failure campaigns and the D.2-C handoff remain release gates.
+For D.2-B implementation status and verification history, see [the D.2-B implementation record](./phase3-2-d2-b-resource-execution-ownership-recovery.md). For the D.2-C transaction and verification results, see [the D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md). Multi-process failure campaigns remain release gates.
 
 ## 10. Plugin Handler boundary
 
@@ -219,5 +219,5 @@ Future Plugin Handlers must call the same Core-owned Operations Execution servic
 
 - The D.2-B SQL representation is in Migration `0022`: `resource_execution_ownerships` is the sole writable owner table, while the old lock names are read-only compatibility views. Any remaining external reader must be checked before deployment.
 - A Job approval-wait state is not present. Initial Job mutation is restricted to an already prepared and approved Plan; asynchronous approval waiting is a separate extension.
-- Direct Operations Run resolution is implemented in D.2-B. Job-originated Run resolution and its atomic coordination with Job resolution are deferred to D.2-C. The D.2-B API refuses Job-originated Runs, and neither resolver may release a Resource while the other side remains Indeterminate.
+- Direct Operations Run resolution is implemented in D.2-B. D.2-C adds Job-originated Run recovery and atomic coordination with Job resolution. The direct Operations resolver continues to refuse Job-originated Runs, and neither resolver may release a Resource while the other side remains Indeterminate.
 - Device-side fencing is adapter / protocol dependent. Until an already dispatched command can be proven stopped or completed, the Core must retain Indeterminate ownership and require observation / evidence.

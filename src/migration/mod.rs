@@ -20,6 +20,7 @@ pub mod m20261206_000019_protection_multi_owner;
 pub mod m20261206_000020_phase3_maintenance;
 pub mod m20261206_000021_workplan_job_integration;
 pub mod m20261207_000022_resource_execution_ownership;
+pub mod m20261207_000023_job_operations_handoff;
 
 use sea_orm_migration::prelude::*;
 
@@ -51,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000020_phase3_maintenance::Migration),
             Box::new(m20261206_000021_workplan_job_integration::Migration),
             Box::new(m20261207_000022_resource_execution_ownership::Migration),
+            Box::new(m20261207_000023_job_operations_handoff::Migration),
         ]
     }
 }

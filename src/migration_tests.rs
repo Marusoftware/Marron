@@ -60,6 +60,7 @@ mod tests {
                 "m20261206_000020_phase3_maintenance",
                 "m20261206_000021_workplan_job_integration",
                 "m20261207_000022_resource_execution_ownership",
+                "m20261207_000023_job_operations_handoff",
             ]
         );
     }
@@ -143,6 +144,30 @@ mod tests {
         ))
         .await
         .expect("create Resource Execution test Resource");
+        let principal_id = Uuid::new_v4();
+        let work_plan_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO principals (id,tenant_id,kind) VALUES ($1,$2,'user')",
+            vec![principal_id.into(), tenant_id.into()],
+        ))
+        .await
+        .expect("create immutable WorkPlan Job requester fixture");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO work_plans (id,tenant_id,title,status,created_by_principal_id) VALUES ($1,$2,'Resource owner fixture','in_progress',$3)",
+            vec![work_plan_id.into(), tenant_id.into(), principal_id.into()],
+        ))
+        .await
+        .expect("create WorkPlan owner fixture");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO work_plan_tasks (id,tenant_id,work_plan_id,task_type,task_kind,title,ordinal,status) VALUES ($1,$2,$3,'automated','general','Resource owner fixture',1,'running')",
+            vec![task_id.into(), tenant_id.into(), work_plan_id.into()],
+        ))
+        .await
+        .expect("create WorkPlan Task owner fixture");
 
         let first: i64 = db
             .query_one_raw(Statement::from_sql_and_values(
@@ -190,12 +215,19 @@ mod tests {
             ))
             .await
             .expect("create Job Attempt owner fixture");
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO work_plan_task_jobs (tenant_id,work_plan_id,task_id,job_id,execution_number,requested_by_principal_id) VALUES ($1,$2,$3,$4,$5,$6)",
+                vec![tenant_id.into(), work_plan_id.into(), task_id.into(), job_ids[index].into(), ((index + 1) as i32).into(), principal_id.into()],
+            ))
+            .await
+            .expect("create immutable Job-to-WorkPlan Task link fixture");
         }
         let first_owner = db
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
-                 VALUES ($1,$2,'job',$3,1,1,$4,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),'infinity'::timestamptz)",
+                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,work_plan_id,task_id,acquired_at,heartbeat_at,lease_expires_at) \
+                 VALUES ($1,$2,'job',$3,1,1,$4,resource_execution_next_generation($1,$2),'active',(SELECT work_plan_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$3),(SELECT task_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$3),clock_timestamp(),clock_timestamp(),'infinity'::timestamptz)",
                 vec![tenant_id.into(),resource_id.into(),job_ids[0].into(),lease_owners[0].into()],
             ))
             .await
@@ -204,8 +236,8 @@ mod tests {
         let competing_owner = db
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
-                 VALUES ($1,$2,'job',$3,1,1,$4,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),'infinity'::timestamptz) ON CONFLICT (tenant_id,resource_id) DO NOTHING",
+                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,work_plan_id,task_id,acquired_at,heartbeat_at,lease_expires_at) \
+                 VALUES ($1,$2,'job',$3,1,1,$4,resource_execution_next_generation($1,$2),'active',(SELECT work_plan_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$3),(SELECT task_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$3),clock_timestamp(),clock_timestamp(),'infinity'::timestamptz) ON CONFLICT (tenant_id,resource_id) DO NOTHING",
                 vec![tenant_id.into(),resource_id.into(),job_ids[1].into(),lease_owners[1].into()],
             ))
             .await
@@ -240,6 +272,22 @@ mod tests {
         assert_eq!(
             legacy_view_count, 1,
             "the old lock view must project the canonical owner"
+        );
+
+        Migrator::down(&db, Some(1))
+            .await
+            .expect("empty Job Operations binding history should permit Migration 0023 Down");
+        let handoff_guard_removed = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM pg_trigger trigger_row JOIN pg_class relation ON relation.oid=trigger_row.tgrelid JOIN pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname=current_schema() AND relation.relname='resource_execution_ownerships' AND trigger_row.tgname='resource_execution_ownerships_job_handoff_guard' AND NOT trigger_row.tgisinternal".to_owned(),
+            ))
+            .await
+            .expect("inspect handoff trigger after empty Migration 0023 Down")
+            .is_some();
+        assert!(
+            !handoff_guard_removed,
+            "empty Migration 0023 Down must remove its handoff guard"
         );
 
         let down_with_generation_history = Migrator::down(&db, Some(1)).await;
@@ -1272,7 +1320,14 @@ mod tests {
         )
         .await
         .expect("restore the immutable Request guard after rollback fixture update");
-        Migrator::down(&db, Some(4))
+        let applied = Migrator::get_applied_migrations(&db)
+            .await
+            .expect("read Protection migration history before Down");
+        let protection_and_later_steps = applied
+            .iter()
+            .filter(|migration| migration.name() >= "m20261206_000019_protection_multi_owner")
+            .count();
+        Migrator::down(&db, Some(protection_and_later_steps as u32))
             .await
             .expect("Down projects all representable Requests back to legacy history");
         for (legacy_id, resource_id) in [
@@ -1406,7 +1461,14 @@ mod tests {
         )
         .await
         .expect("restore the immutable Request guard after rollback fixture update");
-        let down_refused = Migrator::down(&db, Some(4)).await;
+        let applied = Migrator::get_applied_migrations(&db)
+            .await
+            .expect("read Protection migration history before guarded Down");
+        let protection_and_later_steps = applied
+            .iter()
+            .filter(|migration| migration.name() >= "m20261206_000019_protection_multi_owner")
+            .count();
+        let down_refused = Migrator::down(&db, Some(protection_and_later_steps as u32)).await;
         assert!(
             down_refused.is_err(),
             "Down must refuse multiple effective Requests on one Resource"

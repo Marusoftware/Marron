@@ -245,8 +245,10 @@ pub struct ExecutionResponse {
 #[derive(Debug)]
 struct ActiveRun {
     id: Uuid,
+    phase: String,
     lease_owner: Uuid,
     lease_generation: i64,
+    job_lease: Option<crate::jobs::JobLease>,
     plan: OperationPlan,
     resource_ids: Vec<Uuid>,
     request: AdapterExecutionRequest,
@@ -964,6 +966,42 @@ pub async fn apply_plan(
     plan_id: Uuid,
     input: ExecutePlan,
 ) -> Result<ExecutionResponse, OperationsError> {
+    apply_plan_inner(db, registry, tenant_id, principal_id, plan_id, input, None).await
+}
+
+/// Execute an existing, current and approved Plan on behalf of a WorkPlan Job.
+/// The Job Attempt must already own every target Resource in the shared
+/// Execution Ownership Registry. The first transaction atomically transfers
+/// those same rows to the Operation Run.
+#[allow(dead_code)] // Consumed by the separately scoped D.2-D production Job handler.
+pub async fn apply_plan_for_job(
+    db: &DatabaseConnection,
+    registry: &dyn OperationsAdapterBridge,
+    lease: &crate::jobs::JobLease,
+    plan_id: Uuid,
+    input: ExecutePlan,
+) -> Result<ExecutionResponse, OperationsError> {
+    apply_plan_inner(
+        db,
+        registry,
+        lease.tenant_id,
+        Uuid::nil(),
+        plan_id,
+        input,
+        Some(lease),
+    )
+    .await
+}
+
+async fn apply_plan_inner(
+    db: &DatabaseConnection,
+    registry: &dyn OperationsAdapterBridge,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    plan_id: Uuid,
+    input: ExecutePlan,
+    job_lease: Option<&crate::jobs::JobLease>,
+) -> Result<ExecutionResponse, OperationsError> {
     let active = start_run(
         db,
         tenant_id,
@@ -971,18 +1009,21 @@ pub async fn apply_plan(
         plan_id,
         "apply",
         &input.plan_digest,
+        job_lease,
     )
     .await?;
     let run_id = active.id;
-    let _heartbeat = start_lock_heartbeat(
-        db.clone(),
-        tenant_id,
-        plan_id,
-        run_id,
-        active.lease_owner,
-        active.lease_generation,
-        active.resource_ids.len(),
-    );
+    let _heartbeat = active.job_lease.is_none().then(|| {
+        start_lock_heartbeat(
+            db.clone(),
+            tenant_id,
+            plan_id,
+            run_id,
+            active.lease_owner,
+            active.lease_generation,
+            active.resource_ids.len(),
+        )
+    });
     let result = async {
         let capabilities = registry
             .get_capabilities(
@@ -1001,6 +1042,12 @@ pub async fn apply_plan(
         let mut execution_request = active.request.clone();
         if active.plan.backup_supported {
             require_capability(&capabilities, "config.backup")?;
+            if let Some(job_lease) = active.job_lease.as_ref() {
+                // A backup is external I/O too. Re-check the delegated
+                // requester before asking an Adapter to collect it; Apply
+                // then performs the same check again at its write boundary.
+                validate_job_run_before_external_start(db, &active, job_lease).await?;
+            }
             let backup = registry
                 .backup_config(&active.request)
                 .await
@@ -1061,6 +1108,11 @@ pub async fn apply_plan(
         Err(error) => {
             let indeterminate =
                 finish_run_failure(db, &active, "apply", &error.to_string()).await?;
+            if active.job_lease.is_some() {
+                // The Job-specific failure transaction already updated the
+                // Plan, Run, Resource owners, Audit, and Outbox together.
+                return Err(error);
+            }
             if indeterminate {
                 set_plan_last_error(db, tenant_id, plan_id, &error.to_string()).await?;
             } else {
@@ -1070,6 +1122,16 @@ pub async fn apply_plan(
             return Err(error);
         }
     };
+    if active.job_lease.is_some() {
+        // finish_job_run atomically committed the Plan status, Run result,
+        // Resource return to the Job, and Audit / Outbox records. The direct
+        // Operations post-processing below assumes an authenticated HTTP
+        // Principal and would otherwise attribute a nil worker Principal.
+        return Ok(ExecutionResponse {
+            plan: get_plan(db, tenant_id, plan_id).await?,
+            run: get_run(db, tenant_id, plan_id, run_id).await?,
+        });
+    }
     let plan_status = match final_status.as_str() {
         "succeeded" => "applied",
         "partial" => "partially_applied",
@@ -1100,6 +1162,38 @@ pub async fn verify_plan(
     plan_id: Uuid,
     input: ExecutePlan,
 ) -> Result<ExecutionResponse, OperationsError> {
+    verify_plan_inner(db, registry, tenant_id, principal_id, plan_id, input, None).await
+}
+
+#[allow(dead_code)] // Consumed by the separately scoped D.2-D production Job handler.
+pub async fn verify_plan_for_job(
+    db: &DatabaseConnection,
+    registry: &dyn OperationsAdapterBridge,
+    lease: &crate::jobs::JobLease,
+    plan_id: Uuid,
+    input: ExecutePlan,
+) -> Result<ExecutionResponse, OperationsError> {
+    verify_plan_inner(
+        db,
+        registry,
+        lease.tenant_id,
+        Uuid::nil(),
+        plan_id,
+        input,
+        Some(lease),
+    )
+    .await
+}
+
+async fn verify_plan_inner(
+    db: &DatabaseConnection,
+    registry: &dyn OperationsAdapterBridge,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    plan_id: Uuid,
+    input: ExecutePlan,
+    job_lease: Option<&crate::jobs::JobLease>,
+) -> Result<ExecutionResponse, OperationsError> {
     let active = start_run(
         db,
         tenant_id,
@@ -1107,18 +1201,21 @@ pub async fn verify_plan(
         plan_id,
         "verify",
         &input.plan_digest,
+        job_lease,
     )
     .await?;
     let run_id = active.id;
-    let _heartbeat = start_lock_heartbeat(
-        db.clone(),
-        tenant_id,
-        plan_id,
-        run_id,
-        active.lease_owner,
-        active.lease_generation,
-        active.resource_ids.len(),
-    );
+    let _heartbeat = active.job_lease.is_none().then(|| {
+        start_lock_heartbeat(
+            db.clone(),
+            tenant_id,
+            plan_id,
+            run_id,
+            active.lease_owner,
+            active.lease_generation,
+            active.resource_ids.len(),
+        )
+    });
     let result = async {
         let capabilities = registry
             .get_capabilities(
@@ -1173,6 +1270,9 @@ pub async fn verify_plan(
         Err(error) => {
             let indeterminate =
                 finish_run_failure(db, &active, "verify", &error.to_string()).await?;
+            if active.job_lease.is_some() {
+                return Err(error);
+            }
             if indeterminate {
                 set_plan_last_error(db, tenant_id, plan_id, &error.to_string()).await?;
             } else {
@@ -1189,6 +1289,12 @@ pub async fn verify_plan(
             return Err(error);
         }
     };
+    if active.job_lease.is_some() {
+        return Ok(ExecutionResponse {
+            plan: get_plan(db, tenant_id, plan_id).await?,
+            run: get_run(db, tenant_id, plan_id, run_id).await?,
+        });
+    }
     set_plan_status(db, tenant_id, plan_id, status, None).await?;
     release_locks(db, tenant_id, plan_id, run_id).await?;
     auth::append_audit(
@@ -1214,6 +1320,38 @@ pub async fn rollback_plan(
     plan_id: Uuid,
     input: ExecutePlan,
 ) -> Result<ExecutionResponse, OperationsError> {
+    rollback_plan_inner(db, registry, tenant_id, principal_id, plan_id, input, None).await
+}
+
+#[allow(dead_code)] // Consumed by the separately scoped D.2-D production Job handler.
+pub async fn rollback_plan_for_job(
+    db: &DatabaseConnection,
+    registry: &dyn OperationsAdapterBridge,
+    lease: &crate::jobs::JobLease,
+    plan_id: Uuid,
+    input: ExecutePlan,
+) -> Result<ExecutionResponse, OperationsError> {
+    rollback_plan_inner(
+        db,
+        registry,
+        lease.tenant_id,
+        Uuid::nil(),
+        plan_id,
+        input,
+        Some(lease),
+    )
+    .await
+}
+
+async fn rollback_plan_inner(
+    db: &DatabaseConnection,
+    registry: &dyn OperationsAdapterBridge,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    plan_id: Uuid,
+    input: ExecutePlan,
+    job_lease: Option<&crate::jobs::JobLease>,
+) -> Result<ExecutionResponse, OperationsError> {
     let active = start_run(
         db,
         tenant_id,
@@ -1221,18 +1359,21 @@ pub async fn rollback_plan(
         plan_id,
         "rollback",
         &input.plan_digest,
+        job_lease,
     )
     .await?;
     let run_id = active.id;
-    let _heartbeat = start_lock_heartbeat(
-        db.clone(),
-        tenant_id,
-        plan_id,
-        run_id,
-        active.lease_owner,
-        active.lease_generation,
-        active.resource_ids.len(),
-    );
+    let _heartbeat = active.job_lease.is_none().then(|| {
+        start_lock_heartbeat(
+            db.clone(),
+            tenant_id,
+            plan_id,
+            run_id,
+            active.lease_owner,
+            active.lease_generation,
+            active.resource_ids.len(),
+        )
+    });
     let result = async {
         if !active.plan.rollback_supported {
             return Err(OperationsError::Conflict("this plan cannot be rolled back by its Adapter"));
@@ -1277,6 +1418,11 @@ pub async fn rollback_plan(
             return Err(OperationsError::Conflict("the Adapter Registry returned no rollback step results"));
         }
         let status = step_status.as_str();
+        if active.job_lease.is_some() && status != "succeeded" {
+            return Err(OperationsError::Adapter(AdapterError::Failed(
+                format!("Job-origin Rollback returned {status}; human reconciliation is required"),
+            )));
+        }
         finish_run(db, &active, "rollback", status, report.adapter_run_id.as_deref(), Some(&report.summary), json!({ "steps": report.steps })).await?;
         Ok(match status {
             "succeeded" => "rolled_back",
@@ -1289,6 +1435,9 @@ pub async fn rollback_plan(
         Err(error) => {
             let indeterminate =
                 finish_run_failure(db, &active, "rollback", &error.to_string()).await?;
+            if active.job_lease.is_some() {
+                return Err(error);
+            }
             if indeterminate {
                 set_plan_last_error(db, tenant_id, plan_id, &error.to_string()).await?;
             } else {
@@ -1298,6 +1447,12 @@ pub async fn rollback_plan(
             return Err(error);
         }
     };
+    if active.job_lease.is_some() {
+        return Ok(ExecutionResponse {
+            plan: get_plan(db, tenant_id, plan_id).await?,
+            run: get_run(db, tenant_id, plan_id, run_id).await?,
+        });
+    }
     set_plan_status(db, tenant_id, plan_id, status, None).await?;
     release_locks(db, tenant_id, plan_id, run_id).await?;
     auth::append_audit(
@@ -1322,7 +1477,11 @@ async fn start_run(
     plan_id: Uuid,
     phase: &str,
     digest: &str,
+    job_lease: Option<&crate::jobs::JobLease>,
 ) -> Result<ActiveRun, OperationsError> {
+    if let Some(lease) = job_lease {
+        return start_job_run(db, lease, plan_id, phase, digest).await;
+    }
     // Lock the Plan row before examining its state. Resource leases alone leave
     // a narrow window where a second request can reuse a stale status after
     // the first request finishes and releases its leases.
@@ -1514,8 +1673,580 @@ async fn start_run(
     tx.commit().await?;
     Ok(ActiveRun {
         id: run_id,
+        phase: phase.to_owned(),
         lease_owner,
         lease_generation,
+        job_lease: None,
+        plan: details.plan,
+        resource_ids: details.resource_ids,
+        request,
+    })
+}
+
+#[derive(FromQueryResult)]
+struct JobOperationBinding {
+    work_plan_id: Uuid,
+    task_id: Uuid,
+    requested_by_principal_id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct JobOperationEligibility {
+    status: String,
+    task_type: String,
+    work_plan_status: String,
+}
+
+#[derive(FromQueryResult)]
+struct JobOperationClaim {
+    cancel_requested: bool,
+    lease_until: DateTime<Utc>,
+}
+
+#[derive(FromQueryResult)]
+struct JobOperationOwnerSet {
+    matching: i64,
+    unexpected: i64,
+}
+
+#[derive(FromQueryResult)]
+struct OperationsJobPrincipal {
+    kind: String,
+    is_system_admin: bool,
+    disabled: bool,
+}
+
+#[derive(FromQueryResult)]
+struct ActiveMaintenanceRoot {
+    id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct JobRunOwnerGeneration {
+    resource_id: Uuid,
+    ownership_generation: i64,
+}
+
+fn job_operation_required_actions(
+    phase: &str,
+    backup_supported: bool,
+) -> Result<(&'static str, Vec<&'static str>), OperationsError> {
+    let action = match phase {
+        "apply" => "operations:apply",
+        "verify" => "operations:verify",
+        "rollback" => "operations:rollback",
+        _ => {
+            return Err(OperationsError::Conflict(
+                "unsupported Job Operations phase",
+            ));
+        }
+    };
+    let mut required = vec![action];
+    match phase {
+        "apply" => required.extend(["discovery:read", "devices:apply", "devices:config"]),
+        "verify" => required.push("devices:verify"),
+        "rollback" => required.extend([
+            "discovery:read",
+            "devices:apply",
+            "devices:config",
+            "devices:backup",
+        ]),
+        _ => unreachable!("phase was validated above"),
+    }
+    if phase == "apply" && backup_supported {
+        required.push("devices:backup");
+    }
+    required.sort_unstable();
+    required.dedup();
+    Ok((action, required))
+}
+
+async fn start_job_run(
+    db: &DatabaseConnection,
+    lease: &crate::jobs::JobLease,
+    plan_id: Uuid,
+    phase: &str,
+    digest: &str,
+) -> Result<ActiveRun, OperationsError> {
+    // D.2-A lock order: WorkPlan, matching Maintenance owner roots, Task,
+    // Job/Attempt, Operation Plan, sorted Resource rows, then Registry rows.
+    let tx = db.begin().await?;
+    let binding: JobOperationBinding = fetch_one(
+        &tx,
+        "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
+        vec![lease.tenant_id.into(), lease.job_id.into()],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Job-origin Operations require an immutable WorkPlan Task Job link",
+    ))?;
+    let work_plan: Option<PlanRunGuard> = fetch_one(
+        &tx,
+        "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into()],
+    )
+    .await?;
+    if work_plan.is_none() {
+        return Err(OperationsError::Conflict(
+            "WorkPlan is no longer eligible for Job execution",
+        ));
+    }
+
+    let work_plan_targets: Vec<PlanResourceId> = fetch_all(
+        &tx,
+        "SELECT resource_id FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into()],
+    )
+    .await?;
+    let target_ids = work_plan_targets
+        .into_iter()
+        .map(|row| row.resource_id)
+        .collect::<Vec<_>>();
+    if target_ids.is_empty() || target_ids.len() > MAX_PLAN_RESOURCES {
+        return Err(OperationsError::Conflict(
+            "Job Operations require a bounded, non-empty WorkPlan Resource target set",
+        ));
+    }
+
+    let mut maintenance_roots = Vec::new();
+    for resource_id in &target_ids {
+        let roots: Vec<ActiveMaintenanceRoot> = fetch_all(
+            &tx,
+            "SELECT m.id FROM maintenances m \
+             JOIN protection_request_owners owner ON owner.tenant_id=m.tenant_id \
+               AND owner.maintenance_owner_root_id=m.id AND owner.owner_kind='maintenance' \
+             JOIN protection_requests request ON request.tenant_id=owner.tenant_id \
+               AND request.id=owner.protection_request_id \
+             WHERE m.tenant_id=$1 AND m.work_plan_id=$2 AND m.resource_id=$3 \
+               AND m.status='active' AND request.status='active' \
+               AND request.effective_from<=clock_timestamp() \
+               AND (request.expires_at IS NULL OR request.expires_at>clock_timestamp()) \
+             ORDER BY m.id FOR UPDATE OF m,owner,request",
+            vec![
+                lease.tenant_id.into(),
+                binding.work_plan_id.into(),
+                (*resource_id).into(),
+            ],
+        )
+        .await?;
+        maintenance_roots.extend(roots.into_iter().map(|row| row.id));
+    }
+    maintenance_roots.sort_unstable();
+    maintenance_roots.dedup();
+
+    let eligibility: Option<JobOperationEligibility> = fetch_one(
+        &tx,
+        "SELECT task.status,task.task_type,task.task_kind,plan.status AS work_plan_status \
+         FROM work_plan_tasks task JOIN work_plans plan \
+           ON plan.tenant_id=task.tenant_id AND plan.id=task.work_plan_id \
+         WHERE task.tenant_id=$1 AND task.work_plan_id=$2 AND task.id=$3 \
+         FOR UPDATE OF task",
+        vec![
+            lease.tenant_id.into(),
+            binding.work_plan_id.into(),
+            binding.task_id.into(),
+        ],
+    )
+    .await?;
+    if !eligibility.is_some_and(|row| {
+        row.status == "running"
+            && row.task_type == "automated"
+            && matches!(
+                row.work_plan_status.as_str(),
+                "in_progress" | "verification"
+            )
+    }) {
+        return Err(OperationsError::Conflict(
+            "WorkPlan Task is no longer an eligible running Automated Task",
+        ));
+    }
+
+    let claim: Option<JobOperationClaim> = fetch_one(
+        &tx,
+        "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested,job.lease_until \
+         FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id \
+           AND attempt.job_id=job.id AND attempt.attempt_number=$3 \
+           AND attempt.lease_owner=$4 AND attempt.generation=$5 \
+         WHERE job.tenant_id=$1 AND job.id=$2 AND job.status='running' \
+           AND job.lease_owner=$4 AND job.generation=$5 AND job.lease_until>clock_timestamp() \
+           AND attempt.status='running' FOR UPDATE OF job,attempt",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.lease_owner.into(),
+            lease.generation.into(),
+        ],
+    )
+    .await?;
+    let Some(claim) = claim else {
+        return Err(OperationsError::Conflict(
+            "the exact Job Attempt lease is no longer current",
+        ));
+    };
+    if claim.cancel_requested {
+        return Err(OperationsError::Conflict(
+            "Job cancellation was requested before Operations handoff",
+        ));
+    }
+
+    let principal: OperationsJobPrincipal = fetch_one(
+        &tx,
+        "SELECT principal.kind,principal.is_system_admin, \
+                COALESCE(local_user.disabled_at IS NOT NULL,false) AS disabled \
+         FROM principals principal LEFT JOIN local_users local_user \
+           ON local_user.principal_id=principal.id \
+         WHERE principal.tenant_id=$1 AND principal.id=$2",
+        vec![
+            lease.tenant_id.into(),
+            binding.requested_by_principal_id.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::PermissionDenied)?;
+    if principal.disabled {
+        return Err(OperationsError::PermissionDenied);
+    }
+    let plan_guard: Option<PlanRunGuard> = fetch_one(
+        &tx,
+        "SELECT id FROM operation_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![lease.tenant_id.into(), plan_id.into()],
+    )
+    .await?;
+    if plan_guard.is_none() {
+        return Err(OperationsError::NotFound);
+    }
+    let details = get_plan(&tx, lease.tenant_id, plan_id).await?;
+    if details.plan.requested_by_principal_id != binding.requested_by_principal_id {
+        return Err(OperationsError::Conflict(
+            "Operation Plan requester does not match the immutable WorkPlan Job requester",
+        ));
+    }
+    if details.resource_ids != target_ids {
+        return Err(OperationsError::Conflict(
+            "Operation Plan Resources must exactly match every WorkPlan target Resource",
+        ));
+    }
+    let digest = validate_digest(digest)?;
+    if details.plan.plan_digest.as_deref() != Some(digest.as_str()) {
+        return Err(OperationsError::Conflict(
+            "the supplied plan digest is stale",
+        ));
+    }
+    let calculated_digest = plan_digest(
+        &details.plan,
+        &details.resource_ids,
+        &details.plan.adapter_preview,
+        &details.plan.capabilities,
+        &details.plan.preconditions,
+    )?;
+    if calculated_digest != digest {
+        return Err(OperationsError::Conflict(
+            "saved Plan content no longer matches its immutable digest",
+        ));
+    }
+    if details
+        .plan
+        .expires_at
+        .is_some_and(|expiry| expiry <= Utc::now())
+    {
+        return Err(OperationsError::Conflict(
+            "the Plan preview expired; create a new Preview before execution",
+        ));
+    }
+    let allowed = match phase {
+        "apply" => matches!(details.plan.status.as_str(), "previewed" | "approved"),
+        "verify" => matches!(
+            details.plan.status.as_str(),
+            "applied" | "partially_applied" | "verification_failed"
+        ),
+        "rollback" => matches!(
+            details.plan.status.as_str(),
+            "applied" | "partially_applied" | "verified" | "verification_failed" | "failed"
+        ),
+        _ => false,
+    };
+    if !allowed {
+        return Err(OperationsError::Conflict(
+            "the Plan is not in a state that permits this Job Operations phase",
+        ));
+    }
+    if phase == "apply" {
+        if details.plan.approval_required {
+            let approved = details.approvals.iter().any(|approval| {
+                approval.decision == "approved"
+                    && approval.plan_digest == digest
+                    && approval.approver_principal_id != details.plan.requested_by_principal_id
+            });
+            if !approved || details.plan.status != "approved" {
+                return Err(OperationsError::Conflict(
+                    "this Plan requires a current human Approval from another Principal",
+                ));
+            }
+        }
+        if details.plan.validation.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("passed").and_then(JsonValue::as_bool) == Some(false))
+        }) {
+            return Err(OperationsError::Conflict(
+                "validation contains a failed check; Apply was blocked",
+            ));
+        }
+    }
+
+    let (action, required_actions) =
+        job_operation_required_actions(phase, details.plan.backup_supported)?;
+    for resource_id in &details.resource_ids {
+        for required in &required_actions {
+            if !auth::authorize_principal(
+                &tx,
+                lease.tenant_id,
+                binding.requested_by_principal_id,
+                &principal.kind,
+                principal.is_system_admin,
+                required,
+                Some(*resource_id),
+            )
+            .await?
+            {
+                return Err(OperationsError::PermissionDenied);
+            }
+        }
+        let maintenance: Option<ActiveMaintenanceRoot> = fetch_one(
+            &tx,
+            "SELECT m.id FROM maintenances m JOIN protection_request_owners owner \
+               ON owner.tenant_id=m.tenant_id AND owner.maintenance_owner_root_id=m.id AND owner.owner_kind='maintenance' \
+             JOIN protection_requests request ON request.tenant_id=owner.tenant_id AND request.id=owner.protection_request_id \
+             WHERE m.tenant_id=$1 AND m.work_plan_id=$2 AND m.resource_id=$3 AND m.status='active' \
+               AND request.status='active' AND request.effective_from<=clock_timestamp() \
+               AND (request.expires_at IS NULL OR request.expires_at>clock_timestamp()) \
+             ORDER BY m.id LIMIT 1",
+            vec![lease.tenant_id.into(), binding.work_plan_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        let protection_action = if maintenance.is_some() {
+            "maintenance:execute"
+        } else {
+            action
+        };
+        ensure_action_allowed(&tx, lease.tenant_id, &[*resource_id], protection_action).await?;
+    }
+
+    // Resource rows serialize Job / direct Operations acquisition. The
+    // Registry check happens only after these locks have been acquired.
+    lock_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+    ensure_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+    let expected_owners: Option<JobOperationOwnerSet> = fetch_one(
+        &tx,
+        "SELECT \
+           (SELECT count(*) FROM resource_execution_ownerships owner \
+             WHERE owner.tenant_id=$1 AND owner.owner_kind='job' AND owner.job_id=$2 \
+               AND owner.job_attempt_number=$3 AND owner.job_generation=$4 \
+               AND owner.job_lease_owner=$5 AND owner.state='active' \
+               AND owner.work_plan_id=$6 AND owner.task_id=$7 \
+               AND EXISTS (SELECT 1 FROM work_plan_resource_targets target \
+                 WHERE target.tenant_id=owner.tenant_id AND target.work_plan_id=owner.work_plan_id \
+                   AND target.resource_id=owner.resource_id)) AS matching, \
+           (SELECT count(*) FROM resource_execution_ownerships owner \
+             WHERE owner.tenant_id=$1 AND owner.owner_kind='job' AND owner.job_id=$2 \
+               AND owner.job_attempt_number=$3 AND owner.job_generation=$4 \
+               AND owner.job_lease_owner=$5 \
+               AND (owner.work_plan_id IS DISTINCT FROM $6 OR owner.task_id IS DISTINCT FROM $7 \
+                    OR NOT EXISTS (SELECT 1 FROM work_plan_resource_targets target \
+                      WHERE target.tenant_id=owner.tenant_id AND target.work_plan_id=$6 \
+                        AND target.resource_id=owner.resource_id))) AS unexpected",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.generation.into(),
+            lease.lease_owner.into(),
+            binding.work_plan_id.into(),
+            binding.task_id.into(),
+        ],
+    )
+    .await?;
+    if expected_owners
+        .as_ref()
+        .map(|row| row.matching)
+        .unwrap_or_default() as usize
+        != details.resource_ids.len()
+        || expected_owners
+            .as_ref()
+            .is_none_or(|row| row.unexpected != 0)
+    {
+        return Err(OperationsError::Conflict(
+            "the exact Job Attempt does not currently own the complete WorkPlan Resource set",
+        ));
+    }
+
+    let adapter_plan: AdapterPlan = serde_json::from_value(details.plan.adapter_preview.clone())
+        .map_err(|_| OperationsError::Conflict("the saved Adapter Preview is invalid"))?;
+    let authorization_ids: BTreeMap<Uuid, Uuid> =
+        serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
+            OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
+        })?;
+    let authorization_snapshot = authorization_target_snapshot(
+        &tx,
+        lease.tenant_id,
+        &details.plan.adapter_id,
+        &details.resource_ids,
+        &authorization_ids,
+    )
+    .await?;
+    let expected_fingerprints: BTreeMap<Uuid, String> = details
+        .plan
+        .preconditions
+        .get("authorization_target_fingerprints")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            OperationsError::Conflict("the saved Discovery authorization target binding is invalid")
+        })?
+        .unwrap_or_default();
+    if authorization_snapshot.fingerprints != expected_fingerprints {
+        return Err(OperationsError::Conflict(
+            "a Discovery authorization target changed after Preview; generate a new Preview",
+        ));
+    }
+    let request = AdapterExecutionRequest {
+        plan_id,
+        plan_digest: digest,
+        // The immutable requester is retained as backup provenance because
+        // backup records require a tenant Principal FK. Policy evaluation and
+        // Audit actor attribution remain in the Core / Job execution context.
+        actor_principal_id: binding.requested_by_principal_id,
+        plan: AdapterPlanRequest {
+            tenant_id: lease.tenant_id,
+            adapter_id: details.plan.adapter_id.clone(),
+            operation: details.plan.operation.clone(),
+            resource_ids: details.resource_ids.clone(),
+            authorization_ids,
+            authorization_targets: authorization_snapshot.targets,
+            desired_state: details.plan.desired_state.clone(),
+            current_states: details
+                .plan
+                .preconditions
+                .get("resource_states")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        },
+        preview: adapter_plan,
+        backup_references: Vec::new(),
+        backup_payloads: None,
+    };
+
+    let run_id = Uuid::new_v4();
+    let run_lease_owner = Uuid::new_v4();
+    let run_lease_generation = 1_i64;
+    // Migration 0019 refuses new Operation Runs after Protection authority
+    // has moved to Requests unless this Core transaction explicitly declares
+    // that it evaluated the Request model above.
+    execute(
+        &tx,
+        "SELECT set_config('marron.protection_model', 'requests', true)",
+        vec![],
+    )
+    .await?;
+    execute(
+        &tx,
+        "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,started_by_principal_id,lease_owner,lease_generation,lease_until,execution_origin,job_id,job_attempt_number,job_generation) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'job',$9,$10,$11)",
+        vec![run_id.into(), lease.tenant_id.into(), plan_id.into(), phase.into(), binding.requested_by_principal_id.into(), run_lease_owner.into(), run_lease_generation.into(), claim.lease_until.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into()],
+    ).await?;
+
+    for resource_id in &details.resource_ids {
+        let transferred = execute(
+            &tx,
+            "UPDATE resource_execution_ownerships SET owner_kind='operation',operation_plan_id=$7,operation_run_id=$8, \
+                    ownership_generation=resource_execution_next_generation($1,$2),heartbeat_at=clock_timestamp(),lease_expires_at=$9 \
+             WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='job' AND job_id=$3 \
+               AND job_attempt_number=$4 AND job_generation=$5 AND job_lease_owner=$6 AND state='active' \
+               AND work_plan_id=$10 AND task_id=$11",
+            vec![lease.tenant_id.into(), (*resource_id).into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into(), plan_id.into(), run_id.into(), claim.lease_until.into(), binding.work_plan_id.into(), binding.task_id.into()],
+        ).await?;
+        if transferred.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "atomic Job-to-Operation ownership handoff could not transfer every Resource",
+            ));
+        }
+    }
+    let ownership_generations: Vec<JobRunOwnerGeneration> = fetch_all(
+        &tx,
+        "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 \
+           AND job_id=$3 AND job_attempt_number=$4 AND job_generation=$5 AND job_lease_owner=$6 \
+         ORDER BY resource_id",
+        vec![
+            lease.tenant_id.into(),
+            run_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.generation.into(),
+            lease.lease_owner.into(),
+        ],
+    )
+    .await?;
+    if ownership_generations.len() != details.resource_ids.len()
+        || ownership_generations
+            .iter()
+            .map(|row| row.resource_id)
+            .collect::<Vec<_>>()
+            != details.resource_ids
+    {
+        return Err(OperationsError::Conflict(
+            "atomic Job-to-Operation handoff could not verify every new Resource fencing generation",
+        ));
+    }
+    if phase == "apply" {
+        execute(&tx, "UPDATE operation_plans SET status='applying',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2", vec![lease.tenant_id.into(), plan_id.into()]).await?;
+    }
+    let handoff = json!({
+        "work_plan_id": binding.work_plan_id,
+        "task_id": binding.task_id,
+        "job_id": lease.job_id,
+        "attempt_number": lease.attempt_number,
+        "job_generation": lease.generation,
+        "run_id": run_id,
+        "plan_id": plan_id,
+        "phase": phase,
+        "requester_principal_id": binding.requested_by_principal_id,
+        "resource_ids": details.resource_ids,
+        "resource_ownership_generations": ownership_generations.iter().map(|row| json!({
+            "resource_id": row.resource_id,
+            "generation": row.ownership_generation,
+        })).collect::<Vec<_>>(),
+        "ownership_transferred": true,
+    });
+    auth::append_audit(
+        &tx,
+        lease.tenant_id,
+        None,
+        details.resource_ids.first().copied(),
+        "operations.job_handoff_completed",
+        handoff.clone(),
+    )
+    .await?;
+    crate::jobs::append_outbox_event(
+        &tx,
+        lease.tenant_id,
+        &format!("job:{}:operations-handoff:{}", lease.job_id, run_id),
+        "job.operations_handoff_completed",
+        "job",
+        lease.job_id,
+        handoff,
+    )
+    .await
+    .map_err(|_| OperationsError::Conflict("could not persist the Job Operations handoff event"))?;
+    tx.commit().await?;
+    Ok(ActiveRun {
+        id: run_id,
+        phase: phase.to_owned(),
+        lease_owner: run_lease_owner,
+        lease_generation: run_lease_generation,
+        job_lease: Some(lease.clone()),
         plan: details.plan,
         resource_ids: details.resource_ids,
         request,
@@ -1584,6 +2315,9 @@ async fn persist_step_results(
     let plan_id = active.plan.id;
     let run_id = active.id;
     let tx = db.begin().await?;
+    if let Some(job_lease) = active.job_lease.as_ref() {
+        lock_current_job_run(&tx, active, job_lease, true).await?;
+    }
     let lease: Option<PlanRunGuard> = fetch_one(
         &tx,
         "SELECT id FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp() FOR UPDATE",
@@ -1757,6 +2491,9 @@ async fn mark_external_start(
     db: &DatabaseConnection,
     active: &ActiveRun,
 ) -> Result<(), OperationsError> {
+    if let Some(lease) = active.job_lease.as_ref() {
+        return mark_job_external_start(db, active, lease).await;
+    }
     let tx = db.begin().await?;
     let updated = execute(
         &tx,
@@ -1784,6 +2521,472 @@ async fn mark_external_start(
     Ok(())
 }
 
+#[derive(FromQueryResult)]
+struct JobRunOwnerResource {
+    resource_id: Uuid,
+}
+
+async fn lock_current_job_run(
+    tx: &sea_orm::DatabaseTransaction,
+    active: &ActiveRun,
+    lease: &crate::jobs::JobLease,
+    allow_cancel: bool,
+) -> Result<DateTime<Utc>, OperationsError> {
+    let binding: JobOperationBinding = fetch_one(
+        tx,
+        "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
+        vec![lease.tenant_id.into(), lease.job_id.into()],
+    ).await?.ok_or(OperationsError::Conflict("Job Operations binding is missing"))?;
+    if fetch_one::<PlanRunGuard>(
+        tx,
+        "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into()],
+    ).await?.is_none() {
+        return Err(OperationsError::Conflict("WorkPlan is not eligible for the current Job Run"));
+    }
+    let current_targets: Vec<PlanResourceId> = fetch_all(
+        tx,
+        "SELECT resource_id FROM work_plan_resource_targets WHERE tenant_id=$1 AND work_plan_id=$2 ORDER BY resource_id",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into()],
+    ).await?;
+    let current_target_ids = current_targets
+        .into_iter()
+        .map(|row| row.resource_id)
+        .collect::<Vec<_>>();
+    if current_target_ids != active.resource_ids {
+        return Err(OperationsError::Conflict(
+            "WorkPlan target Resources changed after the Job Operations handoff",
+        ));
+    }
+    // Keep the D.2-A order: WorkPlan, Maintenance owner roots and their
+    // Requests, Task, Job/Attempt, Operation Plan, sorted Resources, Registry.
+    for resource_id in &current_target_ids {
+        let _maintenance_roots: Vec<ActiveMaintenanceRoot> = fetch_all(
+            tx,
+            "SELECT m.id FROM maintenances m \
+             JOIN protection_request_owners owner ON owner.tenant_id=m.tenant_id \
+               AND owner.maintenance_owner_root_id=m.id AND owner.owner_kind='maintenance' \
+             JOIN protection_requests request ON request.tenant_id=owner.tenant_id \
+               AND request.id=owner.protection_request_id \
+             WHERE m.tenant_id=$1 AND m.work_plan_id=$2 AND m.resource_id=$3 \
+               AND m.status='active' AND request.status='active' \
+               AND request.effective_from<=clock_timestamp() \
+               AND (request.expires_at IS NULL OR request.expires_at>clock_timestamp()) \
+             ORDER BY m.id FOR UPDATE OF m,owner,request",
+            vec![
+                lease.tenant_id.into(),
+                binding.work_plan_id.into(),
+                (*resource_id).into(),
+            ],
+        )
+        .await?;
+    }
+    if fetch_one::<PlanRunGuard>(
+        tx,
+        "SELECT id FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND id=$3 AND status='running' AND task_type='automated' FOR UPDATE",
+        vec![lease.tenant_id.into(), binding.work_plan_id.into(), binding.task_id.into()],
+    ).await?.is_none() {
+        return Err(OperationsError::Conflict("WorkPlan Task is not eligible for the current Job Run"));
+    }
+    let claim: Option<JobOperationClaim> = fetch_one(
+        tx,
+        "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested,job.lease_until \
+         FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id \
+           AND attempt.job_id=job.id AND attempt.attempt_number=$3 \
+           AND attempt.lease_owner=$4 AND attempt.generation=$5 \
+         WHERE job.tenant_id=$1 AND job.id=$2 AND job.status='running' \
+           AND job.lease_owner=$4 AND job.generation=$5 AND job.lease_until>clock_timestamp() \
+           AND attempt.status='running' FOR UPDATE OF job,attempt",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.lease_owner.into(),
+            lease.generation.into(),
+        ],
+    )
+    .await?;
+    let Some(claim) = claim else {
+        return Err(OperationsError::Conflict(
+            "the current Job Attempt lease was lost",
+        ));
+    };
+    if claim.cancel_requested && !allow_cancel {
+        return Err(OperationsError::Conflict(
+            "Job cancellation was requested before the next Operations phase",
+        ));
+    }
+    if fetch_one::<PlanRunGuard>(
+        tx,
+        "SELECT id FROM operation_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![lease.tenant_id.into(), active.plan.id.into()],
+    )
+    .await?
+    .is_none()
+    {
+        return Err(OperationsError::NotFound);
+    }
+    lock_resources(tx, lease.tenant_id, &active.resource_ids).await?;
+    if fetch_one::<PlanRunGuard>(
+        tx,
+        "SELECT id FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 \
+         AND status='running' AND execution_origin='job' AND job_id=$4 \
+         AND job_attempt_number=$5 AND job_generation=$6 AND lease_owner=$7 \
+         AND lease_generation=$8 AND lease_until>clock_timestamp() FOR UPDATE",
+        vec![
+            lease.tenant_id.into(),
+            active.plan.id.into(),
+            active.id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.generation.into(),
+            active.lease_owner.into(),
+            active.lease_generation.into(),
+        ],
+    )
+    .await?
+    .is_none()
+    {
+        return Err(OperationsError::Conflict("Operation Run lease was lost"));
+    }
+    let owners: Vec<JobRunOwnerResource> = fetch_all(
+        tx,
+        "SELECT resource_id FROM resource_execution_ownerships \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+           AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6 AND job_lease_owner=$7 \
+           AND state='active' AND lease_expires_at>clock_timestamp() ORDER BY resource_id FOR UPDATE",
+        vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into()],
+    ).await?;
+    let owned = owners
+        .into_iter()
+        .map(|row| row.resource_id)
+        .collect::<Vec<_>>();
+    if owned != active.resource_ids {
+        return Err(OperationsError::Conflict(
+            "complete Job-linked Operation Resource ownership was lost",
+        ));
+    }
+    Ok(claim.lease_until)
+}
+
+/// Re-evaluate the immutable requester and all execution guards using the
+/// same transaction that records the external-effect boundary. Adapter
+/// capabilities and device preconditions are checked by the caller directly
+/// before this function is reached.
+async fn revalidate_job_run_authority(
+    tx: &sea_orm::DatabaseTransaction,
+    active: &ActiveRun,
+    lease: &crate::jobs::JobLease,
+) -> Result<(), OperationsError> {
+    let binding: JobOperationBinding = fetch_one(
+        tx,
+        "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
+        vec![lease.tenant_id.into(), lease.job_id.into()],
+    ).await?.ok_or(OperationsError::Conflict("Job Operations binding is missing"))?;
+    if binding.requested_by_principal_id != active.plan.requested_by_principal_id {
+        return Err(OperationsError::Conflict(
+            "immutable Job requester changed after the Operations handoff",
+        ));
+    }
+
+    let principal: OperationsJobPrincipal = fetch_one(
+        tx,
+        "SELECT principal.kind,principal.is_system_admin, \
+                COALESCE(local_user.disabled_at IS NOT NULL,false) AS disabled \
+         FROM principals principal LEFT JOIN local_users local_user \
+           ON local_user.principal_id=principal.id \
+         WHERE principal.tenant_id=$1 AND principal.id=$2",
+        vec![
+            lease.tenant_id.into(),
+            binding.requested_by_principal_id.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::PermissionDenied)?;
+    if principal.disabled {
+        return Err(OperationsError::PermissionDenied);
+    }
+
+    let details = get_plan(tx, lease.tenant_id, active.plan.id).await?;
+    if details.plan.requested_by_principal_id != binding.requested_by_principal_id
+        || details.resource_ids != active.resource_ids
+    {
+        return Err(OperationsError::Conflict(
+            "Operation Plan requester or Resource set changed after the Job handoff",
+        ));
+    }
+    let digest = validate_digest(&active.request.plan_digest)?;
+    if details.plan.plan_digest.as_deref() != Some(digest.as_str())
+        || plan_digest(
+            &details.plan,
+            &details.resource_ids,
+            &details.plan.adapter_preview,
+            &details.plan.capabilities,
+            &details.plan.preconditions,
+        )? != digest
+    {
+        return Err(OperationsError::Conflict(
+            "Operation Plan content or digest changed after the Job handoff",
+        ));
+    }
+    if details.plan.risk_level != active.plan.risk_level
+        || details.plan.backup_supported != active.plan.backup_supported
+        || details.plan.rollback_supported != active.plan.rollback_supported
+        || details.plan.management_connection_risk != active.plan.management_connection_risk
+        || details.plan.approval_required != active.plan.approval_required
+    {
+        return Err(OperationsError::Conflict(
+            "Operation Plan execution controls changed after the Job handoff",
+        ));
+    }
+    let expiry: Option<Exists> = fetch_one(
+        tx,
+        "SELECT (expires_at IS NULL OR expires_at>clock_timestamp()) AS exists \
+         FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+        vec![lease.tenant_id.into(), active.plan.id.into()],
+    )
+    .await?;
+    if !expiry.is_some_and(|row| row.exists) {
+        return Err(OperationsError::Conflict(
+            "Operation Plan preview expired before the external operation boundary",
+        ));
+    }
+
+    let status_allowed = match active.phase.as_str() {
+        "apply" => {
+            matches!(active.plan.status.as_str(), "previewed" | "approved")
+                && details.plan.status == "applying"
+        }
+        "verify" => {
+            details.plan.status == active.plan.status
+                && matches!(
+                    details.plan.status.as_str(),
+                    "applied" | "partially_applied" | "verification_failed"
+                )
+        }
+        "rollback" => {
+            details.plan.status == active.plan.status
+                && matches!(
+                    details.plan.status.as_str(),
+                    "applied" | "partially_applied" | "verified" | "verification_failed" | "failed"
+                )
+        }
+        _ => false,
+    };
+    if !status_allowed {
+        return Err(OperationsError::Conflict(
+            "Operation Plan state changed before the external operation boundary",
+        ));
+    }
+    if active.phase == "apply" {
+        if details.plan.approval_required
+            && !details.approvals.iter().any(|approval| {
+                approval.decision == "approved"
+                    && approval.plan_digest == digest
+                    && approval.approver_principal_id != binding.requested_by_principal_id
+            })
+        {
+            return Err(OperationsError::Conflict(
+                "the current Plan digest has no approval from another Principal",
+            ));
+        }
+        if details.plan.validation.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("passed").and_then(JsonValue::as_bool) == Some(false))
+        }) {
+            return Err(OperationsError::Conflict(
+                "Plan validation contains a failed check; external Apply was blocked",
+            ));
+        }
+    }
+
+    let (action, required_actions) =
+        job_operation_required_actions(&active.phase, details.plan.backup_supported)?;
+    let authorization_ids: BTreeMap<Uuid, Uuid> =
+        serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
+            OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
+        })?;
+    let authorization_snapshot = authorization_target_snapshot(
+        tx,
+        lease.tenant_id,
+        &details.plan.adapter_id,
+        &details.resource_ids,
+        &authorization_ids,
+    )
+    .await?;
+    let expected_fingerprints: BTreeMap<Uuid, String> = details
+        .plan
+        .preconditions
+        .get("authorization_target_fingerprints")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            OperationsError::Conflict("saved Discovery authorization target binding is invalid")
+        })?
+        .unwrap_or_default();
+    if authorization_snapshot.fingerprints != expected_fingerprints {
+        return Err(OperationsError::Conflict(
+            "a Discovery authorization target changed before the external operation boundary",
+        ));
+    }
+
+    for resource_id in &active.resource_ids {
+        for required in &required_actions {
+            if !auth::authorize_principal(
+                tx,
+                lease.tenant_id,
+                binding.requested_by_principal_id,
+                &principal.kind,
+                principal.is_system_admin,
+                required,
+                Some(*resource_id),
+            )
+            .await?
+            {
+                return Err(OperationsError::PermissionDenied);
+            }
+        }
+        let maintenance: Option<ActiveMaintenanceRoot> = fetch_one(
+            tx,
+            "SELECT m.id FROM maintenances m JOIN protection_request_owners owner \
+               ON owner.tenant_id=m.tenant_id AND owner.maintenance_owner_root_id=m.id AND owner.owner_kind='maintenance' \
+             JOIN protection_requests request ON request.tenant_id=owner.tenant_id AND request.id=owner.protection_request_id \
+             WHERE m.tenant_id=$1 AND m.work_plan_id=$2 AND m.resource_id=$3 AND m.status='active' \
+               AND request.status='active' AND request.effective_from<=clock_timestamp() \
+               AND (request.expires_at IS NULL OR request.expires_at>clock_timestamp()) \
+             ORDER BY m.id LIMIT 1",
+            vec![lease.tenant_id.into(), binding.work_plan_id.into(), (*resource_id).into()],
+        ).await?;
+        let protection_action = if maintenance.is_some() {
+            "maintenance:execute"
+        } else {
+            action
+        };
+        ensure_action_allowed(tx, lease.tenant_id, &[*resource_id], protection_action).await?;
+    }
+    Ok(())
+}
+
+async fn validate_job_run_before_external_start(
+    db: &DatabaseConnection,
+    active: &ActiveRun,
+    lease: &crate::jobs::JobLease,
+) -> Result<(), OperationsError> {
+    let tx = db.begin().await?;
+    lock_current_job_run(&tx, active, lease, false).await?;
+    revalidate_job_run_authority(&tx, active, lease).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn mark_job_external_start(
+    db: &DatabaseConnection,
+    active: &ActiveRun,
+    lease: &crate::jobs::JobLease,
+) -> Result<(), OperationsError> {
+    let tx = db.begin().await?;
+    let current_lease_until = lock_current_job_run(&tx, active, lease, false).await?;
+    revalidate_job_run_authority(&tx, active, lease).await?;
+    let attempt = execute(
+        &tx,
+        "UPDATE job_attempts SET external_started_at=COALESCE(external_started_at,clock_timestamp()) \
+         WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=$3 AND lease_owner=$4 AND generation=$5 AND status='running'",
+        vec![lease.tenant_id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.lease_owner.into(), lease.generation.into()],
+    ).await?;
+    if attempt.rows_affected() != 1 {
+        return Err(OperationsError::Conflict(
+            "Job Attempt external-effect marker could not be committed",
+        ));
+    }
+    let run_update = execute(
+        &tx,
+        "UPDATE operation_runs SET external_started_at=COALESCE(external_started_at,clock_timestamp()),lease_until=$9 \
+         WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$7 \
+           AND lease_generation=$8 AND lease_until>clock_timestamp() AND execution_origin='job' \
+           AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6",
+        vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), active.lease_owner.into(), active.lease_generation.into(), current_lease_until.into()],
+    ).await?;
+    if run_update.rows_affected() != 1 {
+        return Err(OperationsError::Conflict(
+            "Operation Run external-effect marker could not be committed",
+        ));
+    }
+    let ownership = execute(
+        &tx,
+        "UPDATE resource_execution_ownerships SET heartbeat_at=clock_timestamp(),lease_expires_at=$9 \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+           AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6 AND job_lease_owner=$7 \
+           AND state='active' AND lease_expires_at>clock_timestamp()",
+        vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into(), active.lease_generation.into(), current_lease_until.into()],
+    ).await?;
+    if ownership.rows_affected() as usize != active.resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "complete Job-linked Operation Resource ownership was not present at the external boundary",
+        ));
+    }
+    let ownership_generations: Vec<JobRunOwnerGeneration> = fetch_all(
+        &tx,
+        "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+           AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6 AND job_lease_owner=$7 \
+           AND state='active' ORDER BY resource_id",
+        vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into()],
+    ).await?;
+    if ownership_generations.len() != active.resource_ids.len()
+        || ownership_generations
+            .iter()
+            .map(|row| row.resource_id)
+            .collect::<Vec<_>>()
+            != active.resource_ids
+    {
+        return Err(OperationsError::Conflict(
+            "complete Job-linked Operation ownership fencing metadata could not be verified at the external boundary",
+        ));
+    }
+    let payload = json!({
+        "job_id": lease.job_id,
+        "attempt_number": lease.attempt_number,
+        "job_generation": lease.generation,
+        "plan_id": active.plan.id,
+        "run_id": active.id,
+        "phase": active.phase,
+        "resource_ids": active.resource_ids,
+        "resource_ownership_generations": ownership_generations.iter().map(|row| json!({
+            "resource_id": row.resource_id,
+            "generation": row.ownership_generation,
+        })).collect::<Vec<_>>(),
+    });
+    auth::append_audit(
+        &tx,
+        lease.tenant_id,
+        None,
+        active.resource_ids.first().copied(),
+        "operations.job_external_start_recorded",
+        payload.clone(),
+    )
+    .await?;
+    crate::jobs::append_outbox_event(
+        &tx,
+        lease.tenant_id,
+        &format!(
+            "job:{}:operations-external-start:{}",
+            lease.job_id, active.id
+        ),
+        "job.operations_external_started",
+        "job",
+        lease.job_id,
+        payload,
+    )
+    .await
+    .map_err(|_| {
+        OperationsError::Conflict("could not persist the Job Operations external-start event")
+    })?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn finish_run(
     db: &DatabaseConnection,
     active: &ActiveRun,
@@ -1793,6 +2996,18 @@ async fn finish_run(
     summary: Option<&str>,
     result: JsonValue,
 ) -> Result<(), OperationsError> {
+    if let Some(job_lease) = active.job_lease.as_ref() {
+        return finish_job_run(
+            db,
+            active,
+            job_lease,
+            status,
+            adapter_run_id,
+            summary,
+            result,
+        )
+        .await;
+    }
     let tx = db.begin().await?;
     let updated = execute(
         &tx,
@@ -1819,6 +3034,135 @@ async fn finish_run(
     Ok(())
 }
 
+async fn finish_job_run(
+    db: &DatabaseConnection,
+    active: &ActiveRun,
+    lease: &crate::jobs::JobLease,
+    status: &str,
+    adapter_run_id: Option<&str>,
+    summary: Option<&str>,
+    result: JsonValue,
+) -> Result<(), OperationsError> {
+    let tx = db.begin().await?;
+    let job_lease_until = lock_current_job_run(&tx, active, lease, true).await?;
+    let updated = execute(
+        &tx,
+        "UPDATE operation_runs SET status=$5,adapter_run_id=$6,summary=$7,result=result||$8, \
+                completed_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL \
+         WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
+           AND lease_owner=$4 AND lease_generation=$9 AND lease_until>clock_timestamp() \
+           AND execution_origin='job' AND job_id=$10 AND job_attempt_number=$11 AND job_generation=$12",
+        vec![active.plan.tenant_id.into(), active.plan.id.into(), active.id.into(), active.lease_owner.into(), status.into(), adapter_run_id.map(str::to_owned).into(), summary.map(str::to_owned).into(), result.clone().into(), active.lease_generation.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into()],
+    ).await?;
+    if updated.rows_affected() != 1 {
+        return Err(OperationsError::Conflict(
+            "Job-linked Operation Run lease was lost before phase completion",
+        ));
+    }
+    let returned = execute(
+        &tx,
+        "UPDATE resource_execution_ownerships SET owner_kind='job',operation_plan_id=NULL,operation_run_id=NULL, \
+                ownership_generation=resource_execution_next_generation(tenant_id,resource_id), \
+                heartbeat_at=clock_timestamp(),lease_expires_at=$8,state='active' \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+           AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6 AND job_lease_owner=$7 \
+           AND state='active' AND lease_expires_at>clock_timestamp()",
+        vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into(), job_lease_until.into()],
+    ).await?;
+    if returned.rows_affected() as usize != active.resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "Job Operations phase could not return the complete Resource ownership set",
+        ));
+    }
+    let returned_generations: Vec<JobRunOwnerGeneration> = fetch_all(
+        &tx,
+        "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+         WHERE tenant_id=$1 AND owner_kind='job' AND job_id=$2 AND job_attempt_number=$3 \
+           AND job_generation=$4 AND job_lease_owner=$5 AND work_plan_id=( \
+             SELECT work_plan_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2) \
+           AND task_id=(SELECT task_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2) \
+           AND state='active' ORDER BY resource_id",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.generation.into(),
+            lease.lease_owner.into(),
+        ],
+    )
+    .await?;
+    if returned_generations.len() != active.resource_ids.len()
+        || returned_generations
+            .iter()
+            .map(|row| row.resource_id)
+            .collect::<Vec<_>>()
+            != active.resource_ids
+    {
+        return Err(OperationsError::Conflict(
+            "Job Operations phase returned an incomplete Resource fencing generation set",
+        ));
+    }
+    let plan_status = match (active.phase.as_str(), status) {
+        ("apply", "succeeded") => "applied",
+        ("apply", "partial") => "partially_applied",
+        ("apply", _) => "failed",
+        ("verify", "succeeded") => "verified",
+        ("verify", _) => "verification_failed",
+        ("rollback", "succeeded") => "rolled_back",
+        ("rollback", _) => "failed",
+        _ => "failed",
+    };
+    execute(
+        &tx,
+        "UPDATE operation_plans SET status=$3,last_error=CASE WHEN $3 IN ('failed','verification_failed','partially_applied') THEN COALESCE($4,last_error) ELSE NULL END,updated_at=clock_timestamp() \
+         WHERE tenant_id=$1 AND id=$2",
+        vec![lease.tenant_id.into(), active.plan.id.into(), plan_status.into(), summary.map(str::to_owned).into()],
+    ).await?;
+    let payload = json!({
+        "job_id": lease.job_id,
+        "attempt_number": lease.attempt_number,
+        "job_generation": lease.generation,
+        "plan_id": active.plan.id,
+        "run_id": active.id,
+        "phase": active.phase,
+        "run_status": status,
+        "plan_status": plan_status,
+        "resource_ids": active.resource_ids,
+        "resource_ownership_generations": returned_generations.iter().map(|row| json!({
+            "resource_id": row.resource_id,
+            "generation": row.ownership_generation,
+        })).collect::<Vec<_>>(),
+        "ownership_returned_to_job": true,
+    });
+    auth::append_audit(
+        &tx,
+        lease.tenant_id,
+        None,
+        active.resource_ids.first().copied(),
+        "operations.job_phase_completed",
+        payload.clone(),
+    )
+    .await?;
+    crate::jobs::append_outbox_event(
+        &tx,
+        lease.tenant_id,
+        &format!(
+            "job:{}:operations-phase-complete:{}",
+            lease.job_id, active.id
+        ),
+        "job.operations_phase_completed",
+        "job",
+        lease.job_id,
+        payload,
+    )
+    .await
+    .map_err(|_| {
+        OperationsError::Conflict("could not persist the Job Operations phase completion event")
+    })?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Returns true when an Adapter call may have taken effect and the Run must
 /// stay fenced until a human reconciles it.
 async fn finish_run_failure(
@@ -1827,6 +3171,9 @@ async fn finish_run_failure(
     phase: &str,
     message: &str,
 ) -> Result<bool, OperationsError> {
+    if let Some(job_lease) = active.job_lease.as_ref() {
+        return finish_job_run_failure(db, active, job_lease, phase, message).await;
+    }
     let safe_message: String = message.chars().take(4000).collect();
     let tx = db.begin().await?;
     let state: Option<RunFailureState> = fetch_one(
@@ -1884,6 +3231,162 @@ async fn finish_run_failure(
     Ok(state.external_started)
 }
 
+async fn finish_job_run_failure(
+    db: &DatabaseConnection,
+    active: &ActiveRun,
+    lease: &crate::jobs::JobLease,
+    phase: &str,
+    message: &str,
+) -> Result<bool, OperationsError> {
+    let safe_message: String = message.chars().take(4000).collect();
+    let tx = db.begin().await?;
+    let job_lease_until = lock_current_job_run(&tx, active, lease, true).await?;
+    let state: Option<RunFailureState> = fetch_one(
+        &tx,
+        "SELECT external_started_at IS NOT NULL AS external_started FROM operation_runs \
+         WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
+           AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp() \
+           AND execution_origin='job' AND job_id=$6 AND job_attempt_number=$7 AND job_generation=$8 FOR UPDATE",
+        vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), active.lease_owner.into(), active.lease_generation.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into()],
+    ).await?;
+    let Some(state) = state else {
+        return Err(OperationsError::Conflict(
+            "Job-linked Operation Run lease was lost while recording the Adapter result",
+        ));
+    };
+    if state.external_started {
+        let updated = execute(
+            &tx,
+            "UPDATE operation_runs SET status='indeterminate',error=$4,lease_owner=NULL,lease_until=NULL \
+             WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$5 AND lease_generation=$6",
+            vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), safe_message.clone().into(), active.lease_owner.into(), active.lease_generation.into()],
+        ).await?;
+        if updated.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "Job-linked Operation Run could not be fenced as Indeterminate",
+            ));
+        }
+        let fenced = execute(
+            &tx,
+            "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() \
+             WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+               AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6 AND job_lease_owner=$7 AND state='active'",
+            vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into()],
+        ).await?;
+        if fenced.rows_affected() as usize != active.resource_ids.len() {
+            return Err(OperationsError::Conflict(
+                "Job-linked Operation could not retain its complete Indeterminate Resource ownership set",
+            ));
+        }
+        execute(
+            &tx,
+            "UPDATE operation_plans SET last_error=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+            vec![lease.tenant_id.into(), active.plan.id.into(), safe_message.clone().into()],
+        ).await?;
+    } else {
+        let updated = execute(
+            &tx,
+            "UPDATE operation_runs SET status='failed',error=$4,completed_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL \
+             WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$5 AND lease_generation=$6",
+            vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), safe_message.clone().into(), active.lease_owner.into(), active.lease_generation.into()],
+        ).await?;
+        if updated.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "Job-linked Operation Run could not be marked failed",
+            ));
+        }
+        let returned = execute(
+            &tx,
+            "UPDATE resource_execution_ownerships SET owner_kind='job',operation_plan_id=NULL,operation_run_id=NULL, \
+                    ownership_generation=resource_execution_next_generation(tenant_id,resource_id), \
+                    heartbeat_at=clock_timestamp(),lease_expires_at=$8,state='active' \
+             WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+               AND job_id=$4 AND job_attempt_number=$5 AND job_generation=$6 AND job_lease_owner=$7 AND state='active'",
+            vec![lease.tenant_id.into(), active.plan.id.into(), active.id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into(), job_lease_until.into()],
+        ).await?;
+        if returned.rows_affected() as usize != active.resource_ids.len() {
+            return Err(OperationsError::Conflict(
+                "failed Job-linked Operation could not return its complete Resource ownership set",
+            ));
+        }
+        let plan_status = match phase {
+            "apply" => "failed",
+            "verify" => "verification_failed",
+            "rollback" => "failed",
+            _ => "failed",
+        };
+        execute(
+            &tx,
+            "UPDATE operation_plans SET status=$3,last_error=$4,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+            vec![lease.tenant_id.into(), active.plan.id.into(), plan_status.into(), safe_message.clone().into()],
+        ).await?;
+    }
+    let ownership_generations: Vec<JobRunOwnerGeneration> = fetch_all(
+        &tx,
+        "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+         WHERE tenant_id=$1 AND job_id=$2 AND job_attempt_number=$3 AND job_generation=$4 \
+           AND job_lease_owner=$5 AND ( \
+             (owner_kind='operation' AND operation_run_id=$6) OR \
+             (owner_kind='job' AND work_plan_id=(SELECT work_plan_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2) \
+               AND task_id=(SELECT task_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2))) \
+         ORDER BY resource_id",
+        vec![lease.tenant_id.into(), lease.job_id.into(), lease.attempt_number.into(), lease.generation.into(), lease.lease_owner.into(), active.id.into()],
+    ).await?;
+    if ownership_generations.len() != active.resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "Job-linked Operation failure did not preserve the complete Resource fencing generation set",
+        ));
+    }
+    let action = if state.external_started {
+        "operations.job_run_indeterminate"
+    } else {
+        "operations.job_run_failed"
+    };
+    let event_type = if state.external_started {
+        "job.operations_indeterminate"
+    } else {
+        "job.operations_phase_failed"
+    };
+    let payload = json!({
+        "job_id": lease.job_id,
+        "attempt_number": lease.attempt_number,
+        "job_generation": lease.generation,
+        "plan_id": active.plan.id,
+        "run_id": active.id,
+        "phase": phase,
+        "reason": safe_message,
+        "external_started": state.external_started,
+        "resource_ownership_retained": state.external_started,
+        "resource_ids": active.resource_ids,
+        "resource_ownership_generations": ownership_generations.iter().map(|row| json!({
+            "resource_id": row.resource_id,
+            "generation": row.ownership_generation,
+        })).collect::<Vec<_>>(),
+    });
+    auth::append_audit(
+        &tx,
+        lease.tenant_id,
+        None,
+        active.resource_ids.first().copied(),
+        action,
+        payload.clone(),
+    )
+    .await?;
+    crate::jobs::append_outbox_event(
+        &tx,
+        lease.tenant_id,
+        &format!("job:{}:operations-phase-failed:{}", lease.job_id, active.id),
+        event_type,
+        "job",
+        lease.job_id,
+        payload,
+    )
+    .await
+    .map_err(|_| OperationsError::Conflict("could not persist the Job Operations failure event"))?;
+    tx.commit().await?;
+    Ok(state.external_started)
+}
+
 #[derive(FromQueryResult)]
 struct RunFailureState {
     external_started: bool,
@@ -1894,6 +3397,25 @@ async fn record_run_result(
     active: &ActiveRun,
     result: JsonValue,
 ) -> Result<(), OperationsError> {
+    if let Some(job_lease) = active.job_lease.as_ref() {
+        let tx = db.begin().await?;
+        lock_current_job_run(&tx, active, job_lease, true).await?;
+        let updated = execute(
+            &tx,
+            "UPDATE operation_runs SET result=result||$6 WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 \
+             AND status='running' AND lease_owner=$4 AND lease_generation=$5 \
+             AND lease_until>clock_timestamp() AND execution_origin='job' \
+             AND job_id=$7 AND job_attempt_number=$8 AND job_generation=$9",
+            vec![active.plan.tenant_id.into(), active.plan.id.into(), active.id.into(), active.lease_owner.into(), active.lease_generation.into(), result.into(), job_lease.job_id.into(), job_lease.attempt_number.into(), job_lease.generation.into()],
+        ).await?;
+        if updated.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "Job-linked Operation Run lease was lost before its result could be persisted",
+            ));
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
     let updated = execute(
         db,
         "UPDATE operation_runs SET result = result || $6 WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp()",
