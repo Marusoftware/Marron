@@ -1760,7 +1760,14 @@ async fn phase3_workplan_migration_up_down_up_is_safe() {
     Migrator::up(&scoped_db, None)
         .await
         .expect("migrate isolated schema up");
-    Migrator::down(&scoped_db, Some(5))
+    let applied = Migrator::get_applied_migrations(&scoped_db)
+        .await
+        .expect("read isolated migration history");
+    let workplan_and_later_steps = applied
+        .iter()
+        .filter(|migration| migration.name() >= "m20261204_000018_phase3_workplans")
+        .count();
+    Migrator::down(&scoped_db, Some(workplan_and_later_steps as u32))
         .await
         .expect("empty Protection and WorkPlan migrations can roll back safely");
     let removed = scoped_db

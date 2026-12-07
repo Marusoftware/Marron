@@ -94,7 +94,7 @@ Effective Protection evaluates every active, effective, unexpired Request using 
 
 The rollout begins with `protection_migration_control.authority='legacy'`: legacy writes are mirrored into the Request model in the same transaction and every legacy row is backfilled as a manual owner, regardless of its historical `kind`. The database barrier blocks authority cutover while any Operation Run or Resource execution lock remains active. After all Core instances have the updated code, the one-way switch to `requests` makes the old table read-only and prevents older Core binaries from creating an Operation Run without the Request-model transaction marker. Down refuses any state that cannot be represented without losing an Owner, Request, policy, or release history.
 
-Phase 3.2-C Maintenance lifecycle is merged by PR #11. Phase 3.2-D is implemented on `codex/phase3-2-d-workplan-job` (base `d96faf3`): Migration `0021` adds immutable Task-to-Job history and Job Resource leases; the Task Job API, Worker, Outbox projection, retry / cancellation / Indeterminate resolution, and Resource interlocks are present on that branch. Phase 3.2-D.1 extends the same branch with the first registered production Handler, `resource.state.collect`. It performs read-only state collection for one WorkPlan Resource through the Operations Adapter Bridge. Other unregistered Task kinds remain fail-closed. Mutating Job handlers remain deferred until Operations Apply and Job Resource Lease ownership have a reviewed shared hand-off and approval contract. Internal implementation records stay in this repository; Marron-docs remains the user-facing guide site.
+Phase 3.2-C Maintenance lifecycle is merged by PR #11. Phase 3.2-D.1 adds the read-only `resource.state.collect` production Handler. Phase 3.2-D.2-A/B/C are implemented in the current D.2 work branch: Migration `0021` adds immutable Task-to-Job history, `0022` adds the Resource Execution Ownership Registry and direct Operations recovery, and `0023` binds Job-origin Operation Runs to the exact Job Attempt while preserving the same Registry row through atomic ownership handoff and return. D.2-C provides internal Apply / Verify / Rollback service entry points for future mutation handlers; it does not register a production mutating Handler. The full PostgreSQL 18 integration script passes all 21 configured cases. See [the D.2-C implementation record](docs/design/phase3-2-d2-c-atomic-job-operations-handoff.md) for transaction, recovery, human resolution, verification state, and limits. Other unregistered Task kinds remain fail-closed. Internal implementation records stay in this repository; Marron-docs remains the user-facing guide site.
 
 ## IPAM Provider and external synchronization design
 
@@ -123,6 +123,28 @@ The local `Marron-docs` checkout's `docs/marron-architecture-2026-11` branch def
 
 The implementation repository's previous README described Marron as an IDE with OAuth/build/publishing features, which conflicted with the current architecture. It has been replaced with the infrastructure-management description. The docs branch has English `policy.md` and `contribution.md` pages without Japanese counterparts; these are community/policy pages rather than architecture decisions.
 
+## ADR 0004: Phase 2 physical and logical network inventory
+
+- Status: Implemented on `codex/phase2-network-model`
+- Date: 2026-12-02
+
+### Decision
+
+- Extend the existing Resource registry with `interfaces` and `ports` as independent Resource-owned records. `interface_port_bindings` is optional and replaceable, preserving the Interface UUID across physical NIC changes.
+- Keep Interface type values and relation kinds extensible. `interface_relations` is a directed, typed many-to-many graph with same-tenant references, type checks for core edge kinds, and cycle prevention.
+- Represent VLAN IDs in `vlans` with either Resource scope or Bridge Interface scope. Numeric VLAN IDs are unique only within that scope.
+- Keep `l2_domains` independent from VLAN records and VRFs. `l2_domain_vlans` maps one or more VLAN records to an L2Domain; `interface_l2_domain_memberships` records endpoint membership.
+- Model a VRF as a Resource-owned routing-table instance. `table_id` and name are unique within that Resource, and an Interface can reference only a VRF belonging to its Resource. Different devices may reuse the same table ID.
+- Represent Bridge filtering through `interfaces.vlan_filtering` and `bridge_vlan_memberships`, including tagged/untagged state and one optional PVID per member Interface.
+- Separate physical Cable identity from Port-to-Port Connection records. Patch panel paths are represented as multiple Connections through panel Ports.
+- Keep map layout out of network topology tables. Operations and map views refer to stable Resource, Interface and Port identifiers.
+
+Migration 0007 adds the schema and PostgreSQL constraints. The `/api/v1` network endpoints are tenant-scoped and require `network:read`, `network:write`, or `network:delete`. The shared implementation and Agent 2 IPAM integration contract are in `docs/phase2/network-model-contract.md`.
+
+### Consequences and boundaries
+
+The network inventory and API are implemented, but IP address/prefix/pool allocation, discovery adapters, operational plans, and map UI integration remain separate Phase 2 work. L2Domain represents actual L2 reachability; it is not an alias for a VLAN or VRF. VRF represents a routing-table instance local to a Resource; a future cross-device logical routing service can layer on top without conflating it with L2Domain.
+
 ## ADR 0005: Phase 3.1 durable Jobs, Worker fencing, and event outbox
 
 - Status: Implemented as an initial foundation on `codex/phase3-job-worker-foundation`
@@ -142,6 +164,29 @@ The implementation repository's previous README described Marron as an IDE with 
 Migration 0016 and the `src/jobs.rs` module establish reusable database and Worker primitives, not a completed distributed execution platform. The current foundation does not register production domain handlers at startup, expose a public Job API, implement a common lease service across Discovery / Operations, or validate sustained multi-Core behavior. Stale database completions are fenced, but a database token cannot cancel a command already accepted by an external device; uncertain external effects require verification and must not be blindly retried.
 
 WorkPlan / Task / Maintenance / Protection, Reconciliation, IPAM Provider, Plugin Runtime, Core HA, Jam P2P, and an external broker remain outside this ADR's implementation scope. Accepted policies and proposed follow-up work are detailed in [the Phase 3.1 execution foundation design](docs/design/phase3-execution-foundation.md).
+
+## ADR 0006: Phase 3.2-D.2-C atomic Job to Operations ownership handoff
+
+- **Status:** Implemented and verified locally; publication to Draft PR #12 is pending.
+- **Date:** 2026-12-08
+
+### Decision
+
+- Keep Job / Attempt, Operation Plan / Run, and WorkPlan Task as separate state machines. Use `resource_execution_ownerships` as the single Resource exclusion registry.
+- Transfer the complete Resource owner set from the exact Job Attempt to a Job-origin Operation Run in one PostgreSQL transaction. Preserve the Job / Attempt / generation / WorkPlan / Task binding on the Operation owner row and validate it against the immutable `work_plan_task_jobs` link and Operation Run.
+- Increment the per-Resource ownership generation at each owner transition. Return ownership to the exact current Job Attempt after each known completed phase; the next Apply / Verify / Rollback phase creates a new Run and performs another atomic handoff. Never create an ownerless gap between phases.
+- Revalidate requester Policy and enabled state, Plan digest / expiry / state, required Approval, Discovery Authorization target binding, Effective Protection, matching Maintenance, Job / Run leases, and the complete Registry set immediately before committing the external-effect marker.
+- Declare the Protection Request authority model within the handoff transaction so the database rollout barrier recognizes this Core as capable of evaluating the new Protection model.
+- If an external result is uncertain, mark the Run and Job Indeterminate and retain the full Resource owner set indefinitely until human resolution with evidence. Block whole-Job automatic retry when an earlier Apply / Rollback in the same Attempt crossed the external-effect boundary without an explicit ConfirmNotApplied resolution.
+- Write handoff, external-start, phase completion, failure, recovery, and human resolution Audit / Outbox events transactionally, including Resource ownership generations.
+
+Migration `0023_job_operations_handoff` adjusts the owner constraint, adds the Run binding index, and validates Job / Run / WorkPlan Task relationships with a database trigger. Its Down migration refuses to remove the relationship after Job-origin Run history or Job-linked Operation ownership exists.
+
+### Consequences and boundaries
+
+The service entry points for Apply / Verify / Rollback are available for a later mutating Job Handler, but D.2-C does not register one. The Worker cannot recall a command already accepted by a device; uncertain effects remain fenced for reconciliation. The complete PostgreSQL 18 integration script passed all 21 configured cases, including the D.2-C handoff, rollback, and concurrency case. Long-duration multi-host Core failure campaigns and adapter-side fencing remain future release gates.
+
+The implementation and verification record is [Phase 3.2-D.2-C — Atomic Job to Operations Ownership Handoff](docs/design/phase3-2-d2-c-atomic-job-operations-handoff.md). D.2-D remains gated on the broader multi-process and Core crash-recovery release checks before a mutating Handler is enabled.
 
 ## Luna second opinion
 

@@ -545,12 +545,36 @@ pub async fn authorize(
     action: &str,
     resource_id: Option<Uuid>,
 ) -> Result<bool, DbErr> {
-    if context.kind == "jam" && !JAM_ACTIONS.contains(&action) {
+    authorize_principal(
+        db,
+        context.tenant_id,
+        context.principal_id,
+        &context.kind,
+        context.is_system_admin,
+        action,
+        resource_id,
+    )
+    .await
+}
+
+/// Evaluate a Principal's policy without constructing an authenticated
+/// request context. Background workers use this to re-check the immutable
+/// requester authority while retaining their own system execution identity.
+pub async fn authorize_principal(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    principal_kind: &str,
+    is_system_admin: bool,
+    action: &str,
+    resource_id: Option<Uuid>,
+) -> Result<bool, DbErr> {
+    if principal_kind == "jam" && !JAM_ACTIONS.contains(&action) {
         return Ok(false);
     }
     let matching = policy_rule::Entity::find()
-        .filter(policy_rule::Column::TenantId.eq(context.tenant_id))
-        .filter(policy_rule::Column::PrincipalId.eq(context.principal_id))
+        .filter(policy_rule::Column::TenantId.eq(tenant_id))
+        .filter(policy_rule::Column::PrincipalId.eq(principal_id))
         .filter(policy_rule::Column::Action.eq(action))
         .filter(
             Condition::any()
@@ -566,10 +590,10 @@ pub async fn authorize(
     if matching.iter().any(|rule| rule.effect == "deny") {
         return Ok(false);
     }
-    if context.is_system_admin {
+    if is_system_admin {
         return Ok(true);
     }
-    if context.kind == "jam" {
+    if principal_kind == "jam" {
         return Ok(true);
     }
     Ok(matching.iter().any(|rule| rule.effect == "allow"))
