@@ -58,8 +58,274 @@ mod tests {
                 "m20261204_000018_phase3_workplans",
                 "m20261206_000019_protection_multi_owner",
                 "m20261206_000020_phase3_maintenance",
+                "m20261206_000021_workplan_job_integration",
+                "m20261207_000022_resource_execution_ownership",
             ]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_2_d2b_resource_execution_registry_up_down_up_and_fencing() {
+        let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+            .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let base_db = Database::connect(database_url.clone())
+            .await
+            .expect("connect Resource Execution migration integration database");
+        let schema = format!("resource_execution_{}", Uuid::new_v4().simple());
+        base_db
+            .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create isolated Resource Execution migration schema");
+
+        let mut options = ConnectOptions::new(database_url);
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .sqlx_logging(false);
+        let db = Database::connect(options)
+            .await
+            .expect("connect isolated Resource Execution migration schema");
+        db.execute_unprepared(&format!("SET search_path TO {schema}, public"))
+            .await
+            .expect("select isolated Resource Execution migration schema");
+
+        Migrator::up(&db, None)
+            .await
+            .expect("apply all migrations including Resource Execution Ownership");
+        for relation in [
+            "resource_execution_ownerships",
+            "resource_execution_ownership_generations",
+            "operation_run_resolutions",
+        ] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM pg_class WHERE oid=to_regclass('{relation}')"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {relation}: {error}"))
+                .is_some();
+            assert!(exists, "Resource Execution Up must create {relation}");
+        }
+        for view in ["job_resource_locks", "operation_resource_locks"] {
+            let kind: Option<String> = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT relkind::text AS kind FROM pg_class WHERE oid=to_regclass('{view}')"
+                    ),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect compatibility view {view}: {error}"))
+                .map(|row| row.try_get_by("kind").expect("read compatibility relkind"));
+            assert_eq!(
+                kind.as_deref(),
+                Some("v"),
+                "{view} must be a compatibility view"
+            );
+        }
+
+        let tenant_id = Uuid::new_v4();
+        let resource_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO tenants (id,slug,name) VALUES ($1,$2,'Resource Execution migration fixture')",
+            vec![tenant_id.into(), format!("execution-{}", tenant_id.simple()).into()],
+        ))
+        .await
+        .expect("create Resource Execution test Tenant");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','execution-generation-fixture')",
+            vec![resource_id.into(), tenant_id.into()],
+        ))
+        .await
+        .expect("create Resource Execution test Resource");
+
+        let first: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT resource_execution_next_generation($1,$2) AS generation",
+                vec![tenant_id.into(), resource_id.into()],
+            ))
+            .await
+            .expect("allocate first Resource ownership generation")
+            .expect("first generation result")
+            .try_get_by("generation")
+            .expect("read first Resource generation");
+        let second: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT resource_execution_next_generation($1,$2) AS generation",
+                vec![tenant_id.into(), resource_id.into()],
+            ))
+            .await
+            .expect("allocate second Resource ownership generation")
+            .expect("second generation result")
+            .try_get_by("generation")
+            .expect("read second Resource generation");
+        assert_eq!(
+            (first, second),
+            (1, 2),
+            "Resource fencing generations must increase monotonically"
+        );
+
+        let job_ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let attempt_ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let lease_owners = [Uuid::new_v4(), Uuid::new_v4()];
+        for index in 0..2 {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO jobs (id,tenant_id,kind,payload) VALUES ($1,$2,'resource.execution.test','{}'::jsonb)",
+                vec![job_ids[index].into(), tenant_id.into()],
+            ))
+            .await
+            .expect("create Job owner fixture");
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO job_attempts (id,tenant_id,job_id,attempt_number,lease_owner,generation,retry_safety) VALUES ($1,$2,$3,1,$4,1,'non_replayable')",
+                vec![attempt_ids[index].into(),tenant_id.into(),job_ids[index].into(),lease_owners[index].into()],
+            ))
+            .await
+            .expect("create Job Attempt owner fixture");
+        }
+        let first_owner = db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
+                 VALUES ($1,$2,'job',$3,1,1,$4,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),'infinity'::timestamptz)",
+                vec![tenant_id.into(),resource_id.into(),job_ids[0].into(),lease_owners[0].into()],
+            ))
+            .await
+            .expect("acquire the Resource for the first Job");
+        assert_eq!(first_owner.rows_affected(), 1);
+        let competing_owner = db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
+                 VALUES ($1,$2,'job',$3,1,1,$4,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),'infinity'::timestamptz) ON CONFLICT (tenant_id,resource_id) DO NOTHING",
+                vec![tenant_id.into(),resource_id.into(),job_ids[1].into(),lease_owners[1].into()],
+            ))
+            .await
+            .expect("a competing Job must not replace the current Resource owner");
+        assert_eq!(
+            competing_owner.rows_affected(),
+            0,
+            "the Resource primary key must reject a second owner"
+        );
+        let stale_generation_update = db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE resource_execution_ownerships SET ownership_generation=1 WHERE tenant_id=$1 AND resource_id=$2",
+                vec![tenant_id.into(), resource_id.into()],
+            ))
+            .await;
+        assert!(
+            stale_generation_update.is_err(),
+            "the database must reject a write carrying a stale ownership generation"
+        );
+        let legacy_view_count: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM job_resource_locks WHERE tenant_id=$1 AND resource_id=$2",
+                vec![tenant_id.into(),resource_id.into()],
+            ))
+            .await
+            .expect("read the legacy Job lock compatibility view")
+            .expect("legacy Job lock view count")
+            .try_get_by("count")
+            .expect("read legacy Job lock count");
+        assert_eq!(
+            legacy_view_count, 1,
+            "the old lock view must project the canonical owner"
+        );
+
+        let down_with_generation_history = Migrator::down(&db, Some(1)).await;
+        assert!(
+            down_with_generation_history.is_err(),
+            "Down must refuse to erase a Resource fencing generation history"
+        );
+        let registry_remains = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='resource_execution_ownerships'"
+                    .to_owned(),
+            ))
+            .await
+            .expect("verify rejected Down preserved Registry")
+            .is_some();
+        assert!(
+            registry_remains,
+            "a refused Down must preserve the Registry schema"
+        );
+
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("release isolated Registry owner before empty Down");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM resource_execution_ownership_generations WHERE tenant_id=$1 AND resource_id=$2",
+            vec![tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("remove isolated generation fixture before empty Down");
+        rollback_from(&db, "m20261207_000022_resource_execution_ownership").await;
+        for table in ["job_resource_locks", "operation_resource_locks"] {
+            let kind: Option<String> = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT relkind::text AS kind FROM pg_class WHERE oid=to_regclass('{table}')"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect restored legacy table {table}: {error}"))
+                .map(|row| row.try_get_by("kind").expect("read legacy relkind"));
+            assert_eq!(
+                kind.as_deref(),
+                Some("r"),
+                "Down must restore {table} as a table"
+            );
+        }
+        let registry_after_down = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='resource_execution_ownerships'"
+                    .to_owned(),
+            ))
+            .await
+            .expect("inspect Registry after Down")
+            .is_some();
+        assert!(!registry_after_down, "Down must remove the Registry table");
+
+        Migrator::up(&db, None)
+            .await
+            .expect("re-apply Resource Execution Ownership after empty Down");
+        let registry_after_reapply = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='resource_execution_ownerships'"
+                    .to_owned(),
+            ))
+            .await
+            .expect("inspect Registry after re-Up")
+            .is_some();
+        assert!(
+            registry_after_reapply,
+            "Resource Execution Up must be repeatable after empty Down"
+        );
+
+        db.close()
+            .await
+            .expect("close isolated Resource Execution migration connection");
+        base_db
+            .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .expect("remove isolated Resource Execution migration schema");
     }
 
     #[tokio::test]
@@ -99,6 +365,17 @@ mod tests {
                 .is_some();
             assert!(exists, "Maintenance Up must create {table}");
         }
+        for table in ["work_plan_task_jobs", "job_resource_locks"] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after WorkPlan Job Up: {error}"))
+                .is_some();
+            assert!(exists, "WorkPlan Job Up must create {table}");
+        }
 
         let owner_index = db
             .query_one_raw(Statement::from_string(
@@ -123,6 +400,17 @@ mod tests {
             .expect("inspect Maintenance table after Down")
             .is_some();
         assert!(!after_down, "Maintenance Down must remove its tables");
+        for table in ["work_plan_task_jobs", "job_resource_locks"] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after WorkPlan Job Down: {error}"))
+                .is_some();
+            assert!(!exists, "WorkPlan Job Down must remove {table}");
+        }
 
         Migrator::up(&db, None)
             .await
@@ -139,6 +427,17 @@ mod tests {
             after_reapply,
             "Maintenance Up must be repeatable after an empty Down"
         );
+        for table in ["work_plan_task_jobs", "job_resource_locks"] {
+            let exists = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='{table}'"),
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("inspect {table} after WorkPlan Job re-Up: {error}"))
+                .is_some();
+            assert!(exists, "WorkPlan Job re-Up must recreate {table}");
+        }
     }
 
     #[tokio::test]
@@ -875,8 +1174,8 @@ mod tests {
 .expect("create Compatibility Barrier Operation Plan");
         db.execute_raw(Statement::from_sql_and_values(
     DatabaseBackend::Postgres,
-    "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,started_by_principal_id) VALUES ($1,$2,$3,'apply',$4)",
-    vec![active_run_id.into(),tenant_id.into(),plan_id.into(),principal_id.into()],
+    "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,started_by_principal_id,lease_owner,lease_generation,lease_until) VALUES ($1,$2,$3,'apply',$4,$5,1,clock_timestamp()+interval '15 minutes')",
+    vec![active_run_id.into(),tenant_id.into(),plan_id.into(),principal_id.into(),Uuid::new_v4().into()],
 ))
 .await
 .expect("create a legacy Core unfinished Operation Run");
@@ -891,7 +1190,7 @@ mod tests {
         );
         db.execute_raw(Statement::from_sql_and_values(
     DatabaseBackend::Postgres,
-    "UPDATE operation_runs SET status='succeeded',completed_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+    "UPDATE operation_runs SET status='succeeded',completed_at=clock_timestamp(),lease_owner=NULL,lease_generation=NULL,lease_until=NULL WHERE tenant_id=$1 AND id=$2",
     vec![tenant_id.into(),active_run_id.into()],
 ))
 .await
@@ -956,7 +1255,24 @@ mod tests {
             "a Core without the new Request-model transaction marker cannot create an Operation Run after cutover"
         );
 
-        Migrator::down(&db, Some(2))
+        db.execute_unprepared(
+            "ALTER TABLE protection_requests DISABLE TRIGGER protection_requests_update_guard",
+        )
+        .await
+        .expect("temporarily disable the immutable Request guard for isolated rollback fixture");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE protection_requests SET policy_snapshot=policy_snapshot-'operations:resolve' WHERE tenant_id=$1",
+            vec![tenant_id.into()],
+        ))
+        .await
+        .expect("remove the D.2-B-only action from snapshots before testing the older Protection Down");
+        db.execute_unprepared(
+            "ALTER TABLE protection_requests ENABLE TRIGGER protection_requests_update_guard",
+        )
+        .await
+        .expect("restore the immutable Request guard after rollback fixture update");
+        Migrator::down(&db, Some(4))
             .await
             .expect("Down projects all representable Requests back to legacy history");
         for (legacy_id, resource_id) in [
@@ -1073,7 +1389,24 @@ mod tests {
         tx.commit()
             .await
             .expect("commit second active Request Owner pair");
-        let down_refused = Migrator::down(&db, Some(2)).await;
+        db.execute_unprepared(
+            "ALTER TABLE protection_requests DISABLE TRIGGER protection_requests_update_guard",
+        )
+        .await
+        .expect("temporarily disable the immutable Request guard for isolated rollback fixture");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE protection_requests SET policy_snapshot=policy_snapshot-'operations:resolve' WHERE tenant_id=$1",
+            vec![tenant_id.into()],
+        ))
+        .await
+        .expect("remove the D.2-B-only action before testing the older Protection Down guard");
+        db.execute_unprepared(
+            "ALTER TABLE protection_requests ENABLE TRIGGER protection_requests_update_guard",
+        )
+        .await
+        .expect("restore the immutable Request guard after rollback fixture update");
+        let down_refused = Migrator::down(&db, Some(4)).await;
         assert!(
             down_refused.is_err(),
             "Down must refuse multiple effective Requests on one Resource"

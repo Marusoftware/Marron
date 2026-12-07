@@ -224,11 +224,28 @@ pub fn router(db: DatabaseConnection) -> Router {
     )
 }
 
+#[cfg(test)]
 pub fn router_with_components(
     db: DatabaseConnection,
     adapters: AdapterRegistry,
     credential_vault: Option<Arc<CredentialVault>>,
     adapter_bridge: Arc<dyn OperationsAdapterBridge>,
+) -> Router {
+    router_with_components_and_job_registry(
+        db,
+        adapters,
+        credential_vault,
+        adapter_bridge,
+        crate::jobs::JobRegistry::new(),
+    )
+}
+
+pub fn router_with_components_and_job_registry(
+    db: DatabaseConnection,
+    adapters: AdapterRegistry,
+    credential_vault: Option<Arc<CredentialVault>>,
+    adapter_bridge: Arc<dyn OperationsAdapterBridge>,
+    job_registry: crate::jobs::JobRegistry,
 ) -> Router {
     let state = AppState {
         db,
@@ -511,6 +528,14 @@ pub fn router_with_components(
             post(rollback_operation_plan),
         )
         .route(
+            "/api/v1/operations/runs/{run_id}/resolutions",
+            get(list_operation_run_resolutions),
+        )
+        .route(
+            "/api/v1/operations/runs/{run_id}/resolve",
+            post(resolve_operation_run),
+        )
+        .route(
             "/api/v1/operations/protections",
             get(list_resource_protections).post(create_resource_protection),
         )
@@ -554,7 +579,8 @@ pub fn router_with_components(
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let ipam_routes = crate::ipam_httpapi::router(state.db.clone());
-    let workplan_routes = crate::workplans_httpapi::router(state.db.clone());
+    let workplan_routes =
+        crate::workplans_httpapi::router_with_registry(state.db.clone(), job_registry);
     let maintenance_routes = crate::maintenance_httpapi::router(state.db.clone());
     Router::new()
         .route("/healthz", get(liveness))
@@ -2881,6 +2907,37 @@ async fn rollback_operation_plan(
     .await
     .map_err(operations_api_error)?;
     Ok(Json(result))
+}
+
+async fn list_operation_run_resolutions(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(run_id): Path<Uuid>,
+) -> Result<Json<Vec<operations::OperationRunResolution>>, ApiError> {
+    let resource_ids = operations::operation_run_resource_ids(&state.db, context.tenant_id, run_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(&state.db, &context, "operations:read", &resource_ids).await?;
+    let items = operations::list_operation_run_resolutions(&state.db, context.tenant_id, run_id)
+        .await
+        .map_err(operations_api_error)?;
+    Ok(Json(items))
+}
+
+async fn resolve_operation_run(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(run_id): Path<Uuid>,
+    Json(input): Json<operations::ResolveOperationRun>,
+) -> Result<Json<operations::OperationRun>, ApiError> {
+    let resource_ids = operations::operation_run_resource_ids(&state.db, context.tenant_id, run_id)
+        .await
+        .map_err(operations_api_error)?;
+    require_resource_actions(&state.db, &context, "operations:resolve", &resource_ids).await?;
+    let run = operations::resolve_indeterminate_run(&state.db, &context, run_id, input)
+        .await
+        .map_err(operations_api_error)?;
+    Ok(Json(run))
 }
 
 async fn list_resource_protections(

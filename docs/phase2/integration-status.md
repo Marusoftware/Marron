@@ -134,15 +134,23 @@ The general Plugin System is **not implemented** in the Phase 2 merge baseline. 
 
 ## Phase 3.1 Job / Worker / Event Foundation
 
-**Branch:** `codex/phase3-job-worker-foundation` (follow-on Phase 3.1 work; Draft PR #6)
+**Branch:** `codex/phase3-job-worker-foundation` (follow-on Phase 3.1 work; merged PR #6)
 
-**Status:** Phase 3.1 execution foundation plus retry-safety / Indeterminate hardening is under review in Draft PR #6. This follow-on work does not change the Phase 2 completion claim above.
+**Status:** Phase 3.1 execution foundation plus retry-safety / Indeterminate hardening is merged by PR #6. This follow-on work does not change the Phase 2 completion claim above.
 
 The follow-on Phase 3.1 branch adds PostgreSQL-backed tenant-scoped `jobs`, `job_attempts`, and `event_outbox` (migration 0016), then migration 0017 adds explicit per-kind retry safety (`idempotent`, `reconcilable`, `non_replayable`), the durable external-operation start marker, `retry_waiting` / `indeterminate`, immutable resolution history, and consumer receipts. Workers use `SKIP LOCKED`, owner UUID + monotonic Generation fencing, capped backoff, cooperative cancellation, and fenced outbox acknowledgement/retry. Job state changes and their lifecycle events are appended to the outbox in the same transaction.
 
 The existing Phase 2 Discovery Authorization lease remains deliberately unchanged: its UUID owner check and transaction boundary covering Observation / Snapshot / Drift / scheduler writes are preserved. Operations Resource locks and target pinning also remain unchanged. The common cross-subsystem lease migration is a later step and must retain the current stale-owner race guarantees.
 
-This is an execution substrate, not a public Job API or general automation support. Production domain handlers are not yet registered at Core startup. WorkPlan / Task / Maintenance / Protection, automated Reconciliation Engine, IPAM Provider, general Plugin Runtime, Core HA, Jam P2P, and external broker integration are not implemented in the Phase 2 merge baseline. An uncertain external result enters `indeterminate` and is not ordinarily claimable; the current resolution helper is an internal primitive, not a public/operator UI workflow. Database fencing cannot cancel an external operation already accepted by a device, and external side effects are not exactly-once.
+This is an execution substrate, not a general automation catalog. Phase 3.2-A WorkPlan, Phase 3.2-B Protection ownership, and Phase 3.2-C Maintenance are merged. Phase 3.2-D adds the Task Job adapter on `codex/phase3-2-d-workplan-job`; Phase 3.2-D.1 registers `resource.state.collect` as the first production read-only Handler through the Operations Adapter Bridge. Other unregistered Task kinds remain fail-closed. An uncertain external result enters `indeterminate` and requires explicit reconciliation; database fencing cannot cancel an external operation already accepted by a device, and external side effects are not exactly-once.
+
+### Phase 3.2-D WorkPlan Job integration — implementation record
+
+The Task-to-Job integration and first production Handler are implemented on `codex/phase3-2-d-workplan-job` after PR #11. Migration `0021` adds immutable Task execution links and Resource-scoped Job leases. The WorkPlan API supports Job enqueue / explicit retry / cancellation / Indeterminate resolution and Job Attempt history. Job lifecycle events are projected from the Outbox to the latest Task execution with a durable consumer receipt. Core starts the Job Worker and projection worker with graceful shutdown and registers `resource.state.collect` in the same Job registry used for enqueue validation.
+
+Resource-targeted handlers must establish the external-effect marker with the Resource-scoped Job context method, which rechecks Tenant, requester Policy, Task / WorkPlan lifecycle, Maintenance-aware Effective Protection, Operations locks and Job Lease fencing in one transaction. Operations, Maintenance and manual Protection paths observe active Job Resource leases. Indeterminate outcomes retain those leases pending reconciliation.
+
+The `resource.state.collect` Handler supports one Resource and uses read-only Adapter state collection. Mutating Jobs, multi-Resource handlers, long-running command protocols, approvals, and Plugin Handler discovery remain deferred. All other unregistered Task kinds fail closed. PostgreSQL integration tests cover duplicate enqueue, pre-effect failure, explicit retry, Resource-scoped execution, Outbox projection and lock release, plus the new Handler's success, Evidence, Policy denial, and Task / Audit projection; they require `MARRON_TEST_DATABASE_URL` and are ignored by default.
 
 See [Phase 3.1 Job / Worker / Event Foundation](../design/phase3-execution-foundation.md) for Accepted / Proposed / Open decisions, per-kind replay safety, the external-effect boundary, Indeterminate resolution, and future handler contracts. The Phase 3.1 verification results are recorded below; earlier Phase 2 results above are not evidence for Phase 3.1.
 

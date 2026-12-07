@@ -12,6 +12,7 @@ mod ipam_httpapi;
 #[cfg(test)]
 mod ipam_integration_tests;
 mod jam;
+mod job_handlers;
 pub mod jobs;
 #[cfg(test)]
 mod jobs_integration_tests;
@@ -34,6 +35,7 @@ mod relations;
 mod resources;
 mod serde_helpers;
 pub mod vault;
+mod workplan_jobs;
 mod workplans;
 mod workplans_httpapi;
 #[cfg(test)]
@@ -43,7 +45,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use sea_orm::{ConnectOptions, Database};
 use sea_orm_migration::MigratorTrait;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -90,16 +92,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
 
+    // The same registry gates Task enqueue and Worker execution. Every
+    // supported kind has an explicit typed handler and retry-safety contract;
+    // all other Task kinds remain unavailable (fail-closed).
+    let mut job_registry = jobs::JobRegistry::new();
+    job_handlers::register_production_handlers(
+        &mut job_registry,
+        db.clone(),
+        adapter_bridge.clone(),
+    )
+    .expect("production Job handler registry is valid");
+    let job_worker = jobs::JobWorker::new(
+        db.clone(),
+        job_registry.clone(),
+        jobs::WorkerConfig::default(),
+    )
+    .expect("default Job worker configuration is valid");
+    let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
+    let job_worker_handle = tokio::spawn(job_worker.run(worker_shutdown_rx.clone()));
+    let operation_recovery_handle = tokio::spawn(operations::run_recovery_worker(
+        db.clone(),
+        worker_shutdown_rx.clone(),
+    ));
+    let projection_worker_handle = tokio::spawn(workplan_jobs::run_projection_worker(
+        db.clone(),
+        worker_shutdown_rx.clone(),
+    ));
+
     let listener = TcpListener::bind(config.listen_addr).await?;
     let address: SocketAddr = listener.local_addr()?;
     tracing::info!(%address, "Marron Core listening");
 
-    axum::serve(
+    let shutdown_sender = worker_shutdown_tx.clone();
+    let serve_result = axum::serve(
         listener,
-        httpapi::router_with_components(db, adapters, credential_vault, adapter_bridge),
+        httpapi::router_with_components_and_job_registry(
+            db,
+            adapters,
+            credential_vault,
+            adapter_bridge,
+            job_registry,
+        ),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_sender.send(true);
+    })
+    .await;
+    let _ = worker_shutdown_tx.send(true);
+    let _ = job_worker_handle.await;
+    let _ = operation_recovery_handle.await;
+    let _ = projection_worker_handle.await;
+    serve_result?;
     Ok(())
 }
 

@@ -46,20 +46,23 @@ export MARRON_TEST_DATABASE_URL="postgres://marron:marron-test-only@127.0.0.1:${
 for test_name in \
   phase1_http_api_integration \
   phase2_ipam_http_api_integration \
-  phase2_operations_http_api_integration \
   phase2_p1_rack_ports_map_group_http_api_integration \
   discovery_lease_ownership_rejects_expired_workers \
   phase3_jobs_outbox_migration_up_down_is_reversible \
+  phase3_2_d2b_resource_execution_registry_up_down_up_and_fencing \
   phase2_hardening_migration_up_down_is_reversible \
   phase2_p1_migration_up_down_is_reversible \
   physical_port_faces_migration_up_down_is_reversible \
   phase3_workplan_migration_up_down_up_is_safe \
   phase3_protection_migration_up_backfill_down_and_barrier \
+  phase3_maintenance_migration_up_down_up_is_safe \
+  phase2_operations_http_api_integration \
   phase3_jobs_worker_outbox_postgres_integration \
   phase3_workplan_http_api_integration \
-  phase3_maintenance_migration_up_down_up_is_safe \
   phase3_maintenance_lifecycle_http_api_integration \
   phase3_workplan_protection_owners_http_api_integration \
-  phase3_workplan_start_and_attempt_guards_integration; do
+  phase3_workplan_start_and_attempt_guards_integration \
+  phase3_workplan_automated_job_lifecycle_integration \
+  phase3_workplan_production_state_collect_handler_integration; do
   cargo test --locked "$test_name" -- --ignored --nocapture
 done

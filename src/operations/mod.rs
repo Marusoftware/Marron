@@ -172,6 +172,25 @@ pub struct OperationRun {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug, Serialize, FromQueryResult)]
+pub struct OperationRunResolution {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub actor_principal_id: Uuid,
+    pub decision: String,
+    pub rationale: String,
+    pub evidence: JsonValue,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveOperationRun {
+    pub decision: String,
+    pub rationale: String,
+    pub evidence: JsonValue,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PlanDetails {
     #[serde(flatten)]
@@ -226,6 +245,8 @@ pub struct ExecutionResponse {
 #[derive(Debug)]
 struct ActiveRun {
     id: Uuid,
+    lease_owner: Uuid,
+    lease_generation: i64,
     plan: OperationPlan,
     resource_ids: Vec<Uuid>,
     request: AdapterExecutionRequest,
@@ -953,7 +974,15 @@ pub async fn apply_plan(
     )
     .await?;
     let run_id = active.id;
-    let _heartbeat = start_lock_heartbeat(db.clone(), tenant_id, plan_id, run_id);
+    let _heartbeat = start_lock_heartbeat(
+        db.clone(),
+        tenant_id,
+        plan_id,
+        run_id,
+        active.lease_owner,
+        active.lease_generation,
+        active.resource_ids.len(),
+    );
     let result = async {
         let capabilities = registry
             .get_capabilities(
@@ -993,8 +1022,7 @@ pub async fn apply_plan(
             execution_request.backup_references = backup.backups.clone();
             record_run_result(
                 db,
-                tenant_id,
-                run_id,
+                &active,
                 json!({
                     "plan_digest": active.request.plan_digest,
                     "backup": backup
@@ -1002,12 +1030,13 @@ pub async fn apply_plan(
             )
             .await?;
         }
+        mark_external_start(db, &active).await?;
         let report = registry
             .apply(&execution_request)
             .await
             .map_err(OperationsError::Adapter)?;
         let (status, step_count) =
-            persist_step_results(db, tenant_id, plan_id, run_id, "apply", &report.steps).await?;
+            persist_step_results(db, &active, "apply", &report.steps).await?;
         if step_count == 0 {
             return Err(OperationsError::Conflict(
                 "the Adapter Registry returned no execution step results",
@@ -1015,9 +1044,7 @@ pub async fn apply_plan(
         }
         finish_run(
             db,
-            tenant_id,
-            plan_id,
-            run_id,
+            &active,
             "apply",
             &status,
             report.adapter_run_id.as_deref(),
@@ -1032,8 +1059,13 @@ pub async fn apply_plan(
     let final_status = match result {
         Ok(status) => status,
         Err(error) => {
-            finish_run_failure(db, tenant_id, plan_id, run_id, "apply", &error.to_string()).await?;
-            set_plan_error(db, tenant_id, plan_id, "failed", &error.to_string()).await?;
+            let indeterminate =
+                finish_run_failure(db, &active, "apply", &error.to_string()).await?;
+            if indeterminate {
+                set_plan_last_error(db, tenant_id, plan_id, &error.to_string()).await?;
+            } else {
+                set_plan_error(db, tenant_id, plan_id, "failed", &error.to_string()).await?;
+            }
             release_locks(db, tenant_id, plan_id, run_id).await?;
             return Err(error);
         }
@@ -1078,7 +1110,15 @@ pub async fn verify_plan(
     )
     .await?;
     let run_id = active.id;
-    let _heartbeat = start_lock_heartbeat(db.clone(), tenant_id, plan_id, run_id);
+    let _heartbeat = start_lock_heartbeat(
+        db.clone(),
+        tenant_id,
+        plan_id,
+        run_id,
+        active.lease_owner,
+        active.lease_generation,
+        active.resource_ids.len(),
+    );
     let result = async {
         let capabilities = registry
             .get_capabilities(
@@ -1092,12 +1132,13 @@ pub async fn verify_plan(
             .await
             .map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.verify")?;
+        mark_external_start(db, &active).await?;
         let report = registry
             .verify(&active.request)
             .await
             .map_err(OperationsError::Adapter)?;
         let (step_status, step_count) =
-            persist_step_results(db, tenant_id, plan_id, run_id, "verify", &report.steps).await?;
+            persist_step_results(db, &active, "verify", &report.steps).await?;
         if step_count == 0 {
             return Err(OperationsError::Conflict(
                 "the Adapter Registry returned no verification step results",
@@ -1112,9 +1153,7 @@ pub async fn verify_plan(
         };
         finish_run(
             db,
-            tenant_id,
-            plan_id,
-            run_id,
+            &active,
             "verify",
             status,
             None,
@@ -1132,16 +1171,20 @@ pub async fn verify_plan(
     let status = match result {
         Ok(status) => status,
         Err(error) => {
-            finish_run_failure(db, tenant_id, plan_id, run_id, "verify", &error.to_string())
+            let indeterminate =
+                finish_run_failure(db, &active, "verify", &error.to_string()).await?;
+            if indeterminate {
+                set_plan_last_error(db, tenant_id, plan_id, &error.to_string()).await?;
+            } else {
+                set_plan_error(
+                    db,
+                    tenant_id,
+                    plan_id,
+                    "verification_failed",
+                    &error.to_string(),
+                )
                 .await?;
-            set_plan_error(
-                db,
-                tenant_id,
-                plan_id,
-                "verification_failed",
-                &error.to_string(),
-            )
-            .await?;
+            }
             release_locks(db, tenant_id, plan_id, run_id).await?;
             return Err(error);
         }
@@ -1181,7 +1224,15 @@ pub async fn rollback_plan(
     )
     .await?;
     let run_id = active.id;
-    let _heartbeat = start_lock_heartbeat(db.clone(), tenant_id, plan_id, run_id);
+    let _heartbeat = start_lock_heartbeat(
+        db.clone(),
+        tenant_id,
+        plan_id,
+        run_id,
+        active.lease_owner,
+        active.lease_generation,
+        active.resource_ids.len(),
+    );
     let result = async {
         if !active.plan.rollback_supported {
             return Err(OperationsError::Conflict("this plan cannot be rolled back by its Adapter"));
@@ -1219,13 +1270,14 @@ pub async fn rollback_plan(
         let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids, &active.request.plan.authorization_targets, &active.request.plan.desired_state)
             .await.map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.rollback")?;
+        mark_external_start(db, &active).await?;
         let report = registry.rollback(&rollback_request).await.map_err(OperationsError::Adapter)?;
-        let (step_status, step_count) = persist_step_results(db, tenant_id, plan_id, run_id, "rollback", &report.steps).await?;
+        let (step_status, step_count) = persist_step_results(db, &active, "rollback", &report.steps).await?;
         if step_count == 0 {
             return Err(OperationsError::Conflict("the Adapter Registry returned no rollback step results"));
         }
         let status = step_status.as_str();
-        finish_run(db, tenant_id, plan_id, run_id, "rollback", status, report.adapter_run_id.as_deref(), Some(&report.summary), json!({ "steps": report.steps })).await?;
+        finish_run(db, &active, "rollback", status, report.adapter_run_id.as_deref(), Some(&report.summary), json!({ "steps": report.steps })).await?;
         Ok(match status {
             "succeeded" => "rolled_back",
             "partial" => "partially_applied",
@@ -1235,16 +1287,13 @@ pub async fn rollback_plan(
     let status = match result {
         Ok(status) => status,
         Err(error) => {
-            finish_run_failure(
-                db,
-                tenant_id,
-                plan_id,
-                run_id,
-                "rollback",
-                &error.to_string(),
-            )
-            .await?;
-            set_plan_error(db, tenant_id, plan_id, "failed", &error.to_string()).await?;
+            let indeterminate =
+                finish_run_failure(db, &active, "rollback", &error.to_string()).await?;
+            if indeterminate {
+                set_plan_last_error(db, tenant_id, plan_id, &error.to_string()).await?;
+            } else {
+                set_plan_error(db, tenant_id, plan_id, "failed", &error.to_string()).await?;
+            }
             release_locks(db, tenant_id, plan_id, run_id).await?;
             return Err(error);
         }
@@ -1411,7 +1460,10 @@ async fn start_run(
     };
 
     let run_id = Uuid::new_v4();
+    let lease_owner = Uuid::new_v4();
+    let lease_generation = 1_i64;
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
+    ensure_resource_unowned(&tx, tenant_id, &details.resource_ids).await?;
     ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await?;
     execute(
         &tx,
@@ -1421,27 +1473,26 @@ async fn start_run(
     .await?;
     execute(
         &tx,
-        "INSERT INTO operation_runs (id, tenant_id, plan_id, phase, started_by_principal_id) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO operation_runs (id, tenant_id, plan_id, phase, started_by_principal_id, lease_owner, lease_generation, lease_until) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp() + interval '15 minutes')",
         vec![
             run_id.into(),
             tenant_id.into(),
             plan_id.into(),
             phase.into(),
             principal_id.into(),
+            lease_owner.into(),
+            lease_generation.into(),
         ],
     )
     .await?;
     for resource_id in &details.resource_ids {
         let inserted = execute(
             &tx,
-            "INSERT INTO operation_resource_locks \
-             (tenant_id, resource_id, plan_id, run_id, lease_expires_at) \
-             VALUES ($1, $2, $3, $4, now() + interval '15 minutes') \
-             ON CONFLICT (tenant_id, resource_id) DO UPDATE SET \
-                 plan_id = EXCLUDED.plan_id, run_id = EXCLUDED.run_id, acquired_at = now(), \
-                 lease_expires_at = EXCLUDED.lease_expires_at \
-             WHERE operation_resource_locks.lease_expires_at <= now()",
+            "INSERT INTO resource_execution_ownerships \
+             (tenant_id, resource_id, owner_kind, operation_plan_id, operation_run_id, ownership_generation, state, acquired_at, heartbeat_at, lease_expires_at) \
+             VALUES ($1, $2, 'operation', $3, $4, resource_execution_next_generation($1,$2), 'active', clock_timestamp(), clock_timestamp(), clock_timestamp() + interval '15 minutes') \
+             ON CONFLICT (tenant_id, resource_id) DO NOTHING",
             vec![
                 tenant_id.into(),
                 (*resource_id).into(),
@@ -1463,6 +1514,8 @@ async fn start_run(
     tx.commit().await?;
     Ok(ActiveRun {
         id: run_id,
+        lease_owner,
+        lease_generation,
         plan: details.plan,
         resource_ids: details.resource_ids,
         request,
@@ -1523,14 +1576,26 @@ fn require_capability(report: &CapabilityReport, capability: &str) -> Result<(),
 
 async fn persist_step_results(
     db: &DatabaseConnection,
-    tenant_id: Uuid,
-    plan_id: Uuid,
-    run_id: Uuid,
+    active: &ActiveRun,
     phase: &str,
     results: &[AdapterStepResult],
 ) -> Result<(String, usize), OperationsError> {
+    let tenant_id = active.plan.tenant_id;
+    let plan_id = active.plan.id;
+    let run_id = active.id;
+    let tx = db.begin().await?;
+    let lease: Option<PlanRunGuard> = fetch_one(
+        &tx,
+        "SELECT id FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp() FOR UPDATE",
+        vec![tenant_id.into(),plan_id.into(),run_id.into(),active.lease_owner.into(),active.lease_generation.into()],
+    ).await?;
+    if lease.is_none() {
+        return Err(OperationsError::Conflict(
+            "Operation Run lease was lost before Adapter step results could be persisted",
+        ));
+    }
     let expected: Vec<StepOrdinal> = fetch_all(
-        db,
+        &tx,
         "SELECT ordinal FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2 ORDER BY ordinal",
         vec![tenant_id.into(), plan_id.into()],
     )
@@ -1548,7 +1613,7 @@ async fn persist_step_results(
             _ => unreachable!("step statuses were validated before persistence"),
         };
         let step: Option<StepId> = fetch_one(
-            db,
+            &tx,
             "SELECT id FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2 AND ordinal = $3",
             vec![tenant_id.into(), plan_id.into(), (result.ordinal as i32).into()],
         ).await?;
@@ -1563,7 +1628,7 @@ async fn persist_step_results(
             status
         };
         execute(
-            db,
+            &tx,
             "UPDATE operation_plan_steps SET status = $4, last_result = $5, updated_at = now() \
              WHERE tenant_id = $1 AND plan_id = $2 AND id = $3",
             vec![
@@ -1576,12 +1641,13 @@ async fn persist_step_results(
         )
         .await?;
         execute(
-            db,
+            &tx,
             "INSERT INTO operation_run_steps (tenant_id, run_id, plan_step_id, status, result, error, completed_at) \
              VALUES ($1, $2, $3, $4, $5, $6, now())",
             vec![tenant_id.into(), run_id.into(), step.id.into(), status.into(), result.result.clone().into(), result.error.clone().into()],
         ).await?;
     }
+    tx.commit().await?;
     Ok((aggregate.into(), results.len()))
 }
 
@@ -1687,63 +1753,158 @@ async fn load_latest_backup_report(
         .map_err(|_| OperationsError::Conflict("the saved pre-change backup reference is invalid"))
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn mark_external_start(
+    db: &DatabaseConnection,
+    active: &ActiveRun,
+) -> Result<(), OperationsError> {
+    let tx = db.begin().await?;
+    let updated = execute(
+        &tx,
+        "UPDATE operation_runs SET external_started_at=COALESCE(external_started_at,clock_timestamp()),lease_until=clock_timestamp()+interval '15 minutes' \
+         WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner=$3 AND lease_generation=$4 AND lease_until>clock_timestamp()",
+        vec![active.plan.tenant_id.into(),active.id.into(),active.lease_owner.into(),active.lease_generation.into()],
+    ).await?;
+    if updated.rows_affected() != 1 {
+        return Err(OperationsError::Conflict(
+            "Operation Run lease ownership was lost before Adapter execution",
+        ));
+    }
+    let ownership = execute(
+        &tx,
+        "UPDATE resource_execution_ownerships SET heartbeat_at=clock_timestamp(),lease_expires_at=clock_timestamp()+interval '15 minutes' \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 AND state='active' AND lease_expires_at>clock_timestamp()",
+        vec![active.plan.tenant_id.into(),active.id.into()],
+    ).await?;
+    if ownership.rows_affected() as usize != active.resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "Operation Run Resource ownership was lost before Adapter execution",
+        ));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn finish_run(
     db: &DatabaseConnection,
-    tenant_id: Uuid,
-    plan_id: Uuid,
-    run_id: Uuid,
+    active: &ActiveRun,
     _phase: &str,
     status: &str,
     adapter_run_id: Option<&str>,
     summary: Option<&str>,
     result: JsonValue,
 ) -> Result<(), OperationsError> {
-    execute(
-        db,
-        "UPDATE operation_runs SET status = $4, adapter_run_id = $5, summary = $6, result = result || $7, completed_at = now() \
-         WHERE tenant_id = $1 AND plan_id = $2 AND id = $3",
-        vec![tenant_id.into(), plan_id.into(), run_id.into(), status.into(), adapter_run_id.map(str::to_owned).into(), summary.map(str::to_owned).into(), result.into()],
+    let tx = db.begin().await?;
+    let updated = execute(
+        &tx,
+        "UPDATE operation_runs SET status=$5,adapter_run_id=$6,summary=$7,result=result||$8,completed_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL \
+         WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$4 AND lease_generation=$9 AND lease_until>clock_timestamp()",
+        vec![active.plan.tenant_id.into(),active.plan.id.into(),active.id.into(),active.lease_owner.into(),status.into(),adapter_run_id.map(str::to_owned).into(),summary.map(str::to_owned).into(),result.into(),active.lease_generation.into()],
     ).await?;
+    if updated.rows_affected() != 1 {
+        return Err(OperationsError::Conflict(
+            "Operation Run lease was lost before its result could be committed",
+        ));
+    }
+    let released = execute(
+        &tx,
+        "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 AND state='active'",
+        vec![active.plan.tenant_id.into(),active.id.into()],
+    ).await?;
+    if released.rows_affected() as usize != active.resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "Operation Run could not release its complete Resource ownership set",
+        ));
+    }
+    tx.commit().await?;
     Ok(())
 }
 
+/// Returns true when an Adapter call may have taken effect and the Run must
+/// stay fenced until a human reconciles it.
 async fn finish_run_failure(
     db: &DatabaseConnection,
-    tenant_id: Uuid,
-    plan_id: Uuid,
-    run_id: Uuid,
-    _phase: &str,
+    active: &ActiveRun,
+    phase: &str,
     message: &str,
-) -> Result<(), OperationsError> {
+) -> Result<bool, OperationsError> {
     let safe_message: String = message.chars().take(4000).collect();
-    execute(
-        db,
-        "UPDATE operation_runs SET status = 'failed', error = $4, completed_at = now() \
-         WHERE tenant_id = $1 AND plan_id = $2 AND id = $3",
-        vec![
-            tenant_id.into(),
-            plan_id.into(),
-            run_id.into(),
-            safe_message.into(),
-        ],
-    )
-    .await?;
-    Ok(())
+    let tx = db.begin().await?;
+    let state: Option<RunFailureState> = fetch_one(
+        &tx,
+        "SELECT external_started_at IS NOT NULL AS external_started FROM operation_runs WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner=$3 AND lease_generation=$4 AND lease_until>clock_timestamp() FOR UPDATE",
+        vec![active.plan.tenant_id.into(),active.id.into(),active.lease_owner.into(),active.lease_generation.into()],
+    ).await?;
+    let Some(state) = state else {
+        return Err(OperationsError::Conflict(
+            "Operation Run lease was lost while recording the Adapter result",
+        ));
+    };
+    if state.external_started {
+        execute(
+            &tx,
+            "UPDATE operation_runs SET status='indeterminate',error=$3,lease_owner=NULL,lease_until=NULL WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner=$4 AND lease_generation=$5",
+            vec![active.plan.tenant_id.into(),active.id.into(),safe_message.clone().into(),active.lease_owner.into(),active.lease_generation.into()],
+        ).await?;
+        let fenced = execute(
+            &tx,
+            "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2",
+            vec![active.plan.tenant_id.into(),active.id.into()],
+        ).await?;
+        if fenced.rows_affected() as usize != active.resource_ids.len() {
+            return Err(OperationsError::Conflict(
+                "Operation Run could not retain its complete Resource ownership set",
+            ));
+        }
+    } else {
+        execute(
+            &tx,
+            "UPDATE operation_runs SET status='failed',error=$3,completed_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner=$4 AND lease_generation=$5",
+            vec![active.plan.tenant_id.into(),active.id.into(),safe_message.clone().into(),active.lease_owner.into(),active.lease_generation.into()],
+        ).await?;
+        let released = execute(
+            &tx,
+            "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 AND state='active'",
+            vec![active.plan.tenant_id.into(),active.id.into()],
+        ).await?;
+        if released.rows_affected() as usize != active.resource_ids.len() {
+            return Err(OperationsError::Conflict(
+                "Operation Run could not release its complete Resource ownership set",
+            ));
+        }
+    }
+    auth::append_audit(
+        &tx,
+        active.plan.tenant_id,
+        None,
+        active.resource_ids.first().copied(),
+        if state.external_started { "operations.run_indeterminate" } else { "operations.run_failed" },
+        json!({"plan_id":active.plan.id,"run_id":active.id,"phase":phase,"reason":safe_message,"resource_ownership_retained":state.external_started}),
+    ).await?;
+    tx.commit().await?;
+    Ok(state.external_started)
+}
+
+#[derive(FromQueryResult)]
+struct RunFailureState {
+    external_started: bool,
 }
 
 async fn record_run_result(
     db: &DatabaseConnection,
-    tenant_id: Uuid,
-    run_id: Uuid,
+    active: &ActiveRun,
     result: JsonValue,
 ) -> Result<(), OperationsError> {
-    execute(
+    let updated = execute(
         db,
-        "UPDATE operation_runs SET result = result || $3 WHERE tenant_id = $1 AND id = $2",
-        vec![tenant_id.into(), run_id.into(), result.into()],
+        "UPDATE operation_runs SET result = result || $6 WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp()",
+        vec![active.plan.tenant_id.into(),active.plan.id.into(),active.id.into(),active.lease_owner.into(),active.lease_generation.into(),result.into()],
     )
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(OperationsError::Conflict(
+            "Operation Run lease was lost before its result could be persisted",
+        ));
+    }
     Ok(())
 }
 
@@ -1769,14 +1930,451 @@ async fn set_plan_error(
     set_plan_status(db, tenant_id, plan_id, status, Some(&safe_message)).await
 }
 
+async fn set_plan_last_error(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    plan_id: Uuid,
+    error: &str,
+) -> Result<(), OperationsError> {
+    let safe_message: String = error.chars().take(4000).collect();
+    execute(
+        db,
+        "UPDATE operation_plans SET last_error=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(),plan_id.into(),safe_message.into()],
+    ).await?;
+    Ok(())
+}
+
 async fn release_locks(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     plan_id: Uuid,
     run_id: Uuid,
 ) -> Result<(), OperationsError> {
-    execute(db, "DELETE FROM operation_resource_locks WHERE tenant_id = $1 AND plan_id = $2 AND run_id = $3", vec![tenant_id.into(), plan_id.into(), run_id.into()]).await?;
+    execute(db, "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 AND state='active'", vec![tenant_id.into(), plan_id.into(), run_id.into()]).await?;
     Ok(())
+}
+
+#[derive(FromQueryResult)]
+struct ExpiredRunCandidate {
+    tenant_id: Uuid,
+    plan_id: Uuid,
+    run_id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct LockedRunLease {
+    status: String,
+    phase: String,
+    lease_owner: Option<Uuid>,
+    lease_generation: Option<i64>,
+    lease_until: Option<DateTime<Utc>>,
+    external_started: bool,
+}
+
+#[derive(FromQueryResult)]
+struct CountRows {
+    count: i64,
+}
+
+#[derive(FromQueryResult)]
+struct RunResolutionGuard {
+    plan_id: Uuid,
+    phase: String,
+    status: String,
+    execution_origin: String,
+    job_id: Option<Uuid>,
+    lease_generation: Option<i64>,
+}
+
+pub async fn operation_run_resource_ids(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    run_id: Uuid,
+) -> Result<Vec<Uuid>, OperationsError> {
+    let run: Option<RunResolutionGuard> = fetch_one(
+        db,
+        "SELECT plan_id,phase,status,execution_origin,job_id,lease_generation FROM operation_runs WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(),run_id.into()],
+    ).await?;
+    let Some(run) = run else {
+        return Err(OperationsError::NotFound);
+    };
+    let resources: Vec<PlanResourceId> = fetch_all(
+        db,
+        "SELECT resource_id FROM operation_plan_resources WHERE tenant_id=$1 AND plan_id=$2 ORDER BY resource_id",
+        vec![tenant_id.into(),run.plan_id.into()],
+    ).await?;
+    Ok(resources.into_iter().map(|row| row.resource_id).collect())
+}
+
+pub async fn list_operation_run_resolutions(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    run_id: Uuid,
+) -> Result<Vec<OperationRunResolution>, OperationsError> {
+    let exists: Option<Exists> = fetch_one(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM operation_runs WHERE tenant_id=$1 AND id=$2) AS exists",
+        vec![tenant_id.into(), run_id.into()],
+    )
+    .await?;
+    if !exists.is_some_and(|row| row.exists) {
+        return Err(OperationsError::NotFound);
+    }
+    Ok(fetch_all(
+        db,
+        "SELECT id,run_id,actor_principal_id,decision,rationale,evidence,created_at FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=$2 ORDER BY created_at,id",
+        vec![tenant_id.into(),run_id.into()],
+    ).await?)
+}
+
+pub async fn resolve_indeterminate_run(
+    db: &DatabaseConnection,
+    context: &auth::AuthContext,
+    run_id: Uuid,
+    mut input: ResolveOperationRun,
+) -> Result<OperationRun, OperationsError> {
+    input.decision = input.decision.trim().to_owned();
+    input.rationale = input.rationale.trim().to_owned();
+    if !matches!(
+        input.decision.as_str(),
+        "confirmed_succeeded" | "confirmed_failed" | "confirmed_not_applied"
+    ) {
+        return Err(OperationsError::Invalid(
+            "decision must be confirmed_succeeded, confirmed_failed, or confirmed_not_applied",
+        ));
+    }
+    if input.rationale.is_empty() || input.rationale.chars().count() > 2000 {
+        return Err(OperationsError::Invalid(
+            "rationale is required and must be at most 2000 characters",
+        ));
+    }
+    if !input.evidence.is_object() || input.evidence == json!({}) {
+        return Err(OperationsError::Invalid(
+            "evidence must be a non-empty JSON object",
+        ));
+    }
+    if serde_json::to_vec(&input.evidence).map_or(true, |bytes| bytes.len() > 64 * 1024) {
+        return Err(OperationsError::Invalid("evidence must be at most 64 KiB"));
+    }
+    if crate::jobs::contains_sensitive_key(&input.evidence) {
+        return Err(OperationsError::Invalid(
+            "evidence must not contain credentials, tokens, passwords or private keys",
+        ));
+    }
+
+    let tx = db.begin().await?;
+    let initial: Option<RunResolutionGuard> = fetch_one(
+        &tx,
+        "SELECT plan_id,phase,status,execution_origin,job_id,lease_generation FROM operation_runs WHERE tenant_id=$1 AND id=$2",
+        vec![context.tenant_id.into(),run_id.into()],
+    ).await?;
+    let Some(initial) = initial else {
+        return Err(OperationsError::NotFound);
+    };
+    let plan_guard: Option<PlanRunGuard> = fetch_one(
+        &tx,
+        "SELECT id FROM operation_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![context.tenant_id.into(), initial.plan_id.into()],
+    )
+    .await?;
+    if plan_guard.is_none() {
+        return Err(OperationsError::NotFound);
+    }
+    let resource_rows: Vec<PlanResourceId> = fetch_all(
+        &tx,
+        "SELECT resource_id FROM operation_plan_resources WHERE tenant_id=$1 AND plan_id=$2 ORDER BY resource_id",
+        vec![context.tenant_id.into(),initial.plan_id.into()],
+    ).await?;
+    let resource_ids = resource_rows
+        .into_iter()
+        .map(|row| row.resource_id)
+        .collect::<Vec<_>>();
+    lock_resources(&tx, context.tenant_id, &resource_ids).await?;
+    let current: Option<RunResolutionGuard> = fetch_one(
+        &tx,
+        "SELECT plan_id,phase,status,execution_origin,job_id,lease_generation FROM operation_runs WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![context.tenant_id.into(),run_id.into()],
+    ).await?;
+    let Some(current) = current else {
+        return Err(OperationsError::NotFound);
+    };
+    if current.status != "indeterminate" {
+        return Err(OperationsError::Conflict(
+            "only an Indeterminate Operation Run can be resolved",
+        ));
+    }
+    if current.execution_origin != "direct" || current.job_id.is_some() {
+        return Err(OperationsError::Conflict(
+            "this Operation Run belongs to a Job; resolve it through the Job recovery workflow",
+        ));
+    }
+    for resource_id in &resource_ids {
+        if !auth::authorize(&tx, context, "operations:resolve", Some(*resource_id)).await? {
+            return Err(OperationsError::PermissionDenied);
+        }
+    }
+    crate::protection::ensure_action_allowed(
+        &tx,
+        context.tenant_id,
+        &resource_ids,
+        "operations:resolve",
+    )
+    .await?;
+    current.lease_generation.ok_or(OperationsError::Conflict(
+        "Indeterminate Operation Run has no lease generation",
+    ))?;
+    let owned: Option<CountRows> = fetch_one(
+        &tx,
+        "SELECT count(*) AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 AND state='indeterminate'",
+        vec![context.tenant_id.into(),run_id.into()],
+    ).await?;
+    if owned.map(|row| row.count).unwrap_or_default() as usize != resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "the complete Indeterminate Resource ownership set could not be verified; resolution is blocked",
+        ));
+    }
+
+    let resolution_id = Uuid::new_v4();
+    execute(
+        &tx,
+        "INSERT INTO operation_run_resolutions (id,tenant_id,run_id,actor_principal_id,decision,rationale,evidence) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        vec![resolution_id.into(),context.tenant_id.into(),run_id.into(),context.principal_id.into(),input.decision.clone().into(),input.rationale.clone().into(),input.evidence.clone().into()],
+    ).await?;
+    let resolved_status = if input.decision == "confirmed_succeeded" {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let summary = format!(
+        "Human resolution: {}",
+        input.rationale.chars().take(1800).collect::<String>()
+    );
+    execute(
+        &tx,
+        "UPDATE operation_runs SET status=$3,summary=$4,error=CASE WHEN $3='failed' THEN $4 ELSE NULL END, \
+                result=result||jsonb_build_object('human_resolution',jsonb_build_object('id',$5,'decision',$6,'evidence',$7)),completed_at=clock_timestamp() \
+         WHERE tenant_id=$1 AND id=$2 AND status='indeterminate'",
+        vec![context.tenant_id.into(),run_id.into(),resolved_status.into(),summary.into(),resolution_id.into(),input.decision.clone().into(),input.evidence.clone().into()],
+    ).await?;
+    let released = execute(
+        &tx,
+        "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 AND state='indeterminate'",
+        vec![context.tenant_id.into(),run_id.into()],
+    ).await?;
+    if released.rows_affected() as usize != resource_ids.len() {
+        return Err(OperationsError::Conflict(
+            "the complete Resource ownership set changed during resolution",
+        ));
+    }
+    let plan_status = match (current.phase.as_str(), input.decision.as_str()) {
+        ("apply", "confirmed_succeeded") => "applied",
+        ("apply", _) => "failed",
+        ("verify", "confirmed_succeeded") => "verified",
+        ("verify", _) => "verification_failed",
+        ("rollback", "confirmed_succeeded") => "rolled_back",
+        ("rollback", _) => "failed",
+        _ => "failed",
+    };
+    execute(
+        &tx,
+        "UPDATE operation_plans SET status=$3,last_error=CASE WHEN $3 IN ('failed','verification_failed') THEN $4 ELSE NULL END,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+        vec![context.tenant_id.into(),current.plan_id.into(),plan_status.into(),input.rationale.clone().into()],
+    ).await?;
+    auth::append_audit(
+        &tx,
+        context.tenant_id,
+        Some(context.principal_id),
+        resource_ids.first().copied(),
+        "operations.run_indeterminate_resolved",
+        json!({"plan_id":current.plan_id,"run_id":run_id,"resolution_id":resolution_id,"decision":input.decision,"rationale":input.rationale,"evidence":input.evidence,"resource_count":resource_ids.len()}),
+    ).await?;
+    tx.commit().await?;
+    get_run(db, context.tenant_id, current.plan_id, run_id).await
+}
+
+/// Reconcile expired direct Operations leases. Each Core may run this worker;
+/// PostgreSQL plan-row locks and SKIP LOCKED coordinate the work across nodes.
+pub async fn recover_expired_runs(db: &DatabaseConnection) -> Result<usize, OperationsError> {
+    let tx = db.begin().await?;
+    let candidates: Vec<ExpiredRunCandidate> = fetch_all(
+        &tx,
+        "SELECT plan.tenant_id,plan.id AS plan_id,run.id AS run_id \
+         FROM operation_plans plan \
+         JOIN operation_runs run ON run.tenant_id=plan.tenant_id AND run.plan_id=plan.id \
+         WHERE run.status='running' AND run.execution_origin='direct' \
+           AND run.lease_until<=clock_timestamp() \
+         ORDER BY plan.tenant_id,plan.id,run.lease_until,run.id \
+         LIMIT 32 FOR UPDATE OF plan SKIP LOCKED",
+        vec![],
+    )
+    .await?;
+    let mut recovered = 0;
+    for candidate in candidates {
+        let resource_rows: Vec<PlanResourceId> = fetch_all(
+            &tx,
+            "SELECT resource_id FROM operation_plan_resources WHERE tenant_id=$1 AND plan_id=$2 ORDER BY resource_id",
+            vec![candidate.tenant_id.into(),candidate.plan_id.into()],
+        ).await?;
+        let resource_ids = resource_rows
+            .into_iter()
+            .map(|row| row.resource_id)
+            .collect::<Vec<_>>();
+        lock_resources(&tx, candidate.tenant_id, &resource_ids).await?;
+
+        let lease: Option<LockedRunLease> = fetch_one(
+            &tx,
+            "SELECT status,phase,lease_owner,lease_generation,lease_until,external_started_at IS NOT NULL AS external_started FROM operation_runs \
+             WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 FOR UPDATE",
+            vec![
+                candidate.tenant_id.into(),
+                candidate.plan_id.into(),
+                candidate.run_id.into(),
+            ],
+        )
+        .await?;
+        let Some(lease) = lease else { continue };
+        if lease.status != "running" || lease.lease_until.is_none_or(|until| until > Utc::now()) {
+            continue;
+        }
+        let (Some(lease_owner), Some(lease_generation)) =
+            (lease.lease_owner, lease.lease_generation)
+        else {
+            return Err(OperationsError::Conflict(
+                "expired Operation Run has incomplete lease fencing metadata",
+            ));
+        };
+
+        let (recovery_status, audit_event, recovery_reason, owned_count) = if lease.external_started
+        {
+            let marked = execute(
+                    &tx,
+                    "UPDATE operation_runs SET status='indeterminate',lease_owner=NULL,lease_until=NULL, \
+                            error=COALESCE(error,'Operation Run lease expired after the external boundary; reconciliation is required') \
+                     WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
+                       AND lease_owner=$4 AND lease_generation=$5 AND lease_until<=clock_timestamp() \
+                       AND external_started_at IS NOT NULL",
+                    vec![candidate.tenant_id.into(),candidate.plan_id.into(),candidate.run_id.into(),lease_owner.into(),lease_generation.into()],
+                ).await?;
+            if marked.rows_affected() != 1 {
+                continue;
+            }
+
+            // Repair missing Registry rows only where no other owner exists.
+            // A conflicting owner remains untouched and the Run stays fenced.
+            for resource_id in &resource_ids {
+                execute(
+                        &tx,
+                        "INSERT INTO resource_execution_ownerships \
+                         (tenant_id,resource_id,owner_kind,operation_plan_id,operation_run_id,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
+                         SELECT $1,$2,'operation',$3,$4,resource_execution_next_generation($1,$2),'indeterminate',clock_timestamp(),clock_timestamp(),'infinity'::timestamptz \
+                         WHERE NOT EXISTS (SELECT 1 FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2) \
+                         ON CONFLICT (tenant_id,resource_id) DO NOTHING",
+                        vec![candidate.tenant_id.into(),(*resource_id).into(),candidate.plan_id.into(),candidate.run_id.into()],
+                    ).await?;
+            }
+            execute(
+                    &tx,
+                    "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() \
+                     WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2",
+                    vec![candidate.tenant_id.into(),candidate.run_id.into()],
+                ).await?;
+            execute(
+                    &tx,
+                    "UPDATE operation_plans SET last_error=COALESCE(last_error,'Operation Run lease expired after the external boundary; reconciliation is required'),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+                    vec![candidate.tenant_id.into(),candidate.plan_id.into()],
+                ).await?;
+            let owned: Option<CountRows> = fetch_one(
+                    &tx,
+                    "SELECT count(*) AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 AND state='indeterminate'",
+                    vec![candidate.tenant_id.into(),candidate.run_id.into()],
+                ).await?;
+            (
+                "indeterminate",
+                "operations.run_indeterminate_recovered",
+                "operation_run_lease_expired_after_external_start",
+                owned.map(|row| row.count).unwrap_or_default(),
+            )
+        } else {
+            // The adapter boundary is committed before any Adapter call.
+            // An expired Run without that marker is known not to have
+            // changed an external system, so it can fail and release its
+            // own active Resource rows without human reconciliation.
+            let marked = execute(
+                    &tx,
+                    "UPDATE operation_runs SET status='failed',completed_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL, \
+                            error=COALESCE(error,'Operation Run lease expired before Adapter execution; no external operation was started') \
+                     WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
+                       AND lease_owner=$4 AND lease_generation=$5 AND lease_until<=clock_timestamp() \
+                       AND external_started_at IS NULL",
+                    vec![candidate.tenant_id.into(),candidate.plan_id.into(),candidate.run_id.into(),lease_owner.into(),lease_generation.into()],
+                ).await?;
+            if marked.rows_affected() != 1 {
+                continue;
+            }
+            let released = execute(
+                    &tx,
+                    "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 AND state='active'",
+                    vec![candidate.tenant_id.into(),candidate.plan_id.into(),candidate.run_id.into()],
+                ).await?;
+            execute(
+                    &tx,
+                    "UPDATE operation_plans SET status=CASE WHEN $3='apply' THEN 'failed' WHEN $3='verify' THEN 'verification_failed' ELSE status END,last_error='Operation Run lease expired before Adapter execution; no external operation was started',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+                    vec![candidate.tenant_id.into(),candidate.plan_id.into(),lease.phase.clone().into()],
+                ).await?;
+            (
+                "failed",
+                "operations.run_failed_recovered",
+                "operation_run_lease_expired_before_external_start",
+                released.rows_affected() as i64,
+            )
+        };
+
+        auth::append_audit(
+            &tx,
+            candidate.tenant_id,
+            None,
+            resource_ids.first().copied(),
+            audit_event,
+            json!({
+                "plan_id":candidate.plan_id,
+                "run_id":candidate.run_id,
+                "lease_generation":lease_generation,
+                "expected_resource_count":resource_ids.len(),
+                "recovered_resource_count":owned_count,
+                "ownership_complete":lease.external_started && owned_count as usize==resource_ids.len(),
+                "resulting_status":recovery_status,
+                "external_started":lease.external_started,
+                "reason":recovery_reason
+            }),
+        )
+        .await?;
+        recovered += 1;
+    }
+    tx.commit().await?;
+    Ok(recovered)
+}
+
+pub async fn run_recovery_worker(
+    db: DatabaseConnection,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(StdDuration::from_secs(15));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                match recover_expired_runs(&db).await {
+                    Ok(count) if count > 0 => tracing::warn!(count, "recovered expired Operation Runs as Indeterminate"),
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Operation Run recovery pass failed; it will retry"),
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
+            }
+        }
+    }
 }
 
 async fn get_run(
@@ -1819,12 +2417,36 @@ struct Exists {
     exists: bool,
 }
 
-async fn lock_resources(
+async fn ensure_resource_unowned(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     resource_ids: &[Uuid],
 ) -> Result<(), OperationsError> {
     for resource_id in resource_ids {
+        let active: Option<Exists> = fetch_one(
+            db,
+            "SELECT EXISTS(SELECT 1 FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2) AS exists",
+            vec![tenant_id.into(), (*resource_id).into()],
+        )
+        .await?;
+        if active.is_some_and(|row| row.exists) {
+            return Err(OperationsError::Conflict(
+                "another execution currently owns or fences one of these Resources; Operations can start after it is reconciled",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn lock_resources(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_ids: &[Uuid],
+) -> Result<(), OperationsError> {
+    let mut ordered = resource_ids.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    for resource_id in &ordered {
         let locked: Option<ResourceLock> = fetch_one(
             db,
             "SELECT id FROM resources WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
@@ -1856,22 +2478,45 @@ fn start_lock_heartbeat(
     tenant_id: Uuid,
     plan_id: Uuid,
     run_id: Uuid,
+    lease_owner: Uuid,
+    lease_generation: i64,
+    resource_count: usize,
 ) -> LockHeartbeat {
     LockHeartbeat(tokio::spawn(async move {
         loop {
             tokio::time::sleep(StdDuration::from_secs(60)).await;
-            match execute(
-                &db,
-                "UPDATE operation_resource_locks SET lease_expires_at = now() + interval '15 minutes' \
-                 WHERE tenant_id = $1 AND plan_id = $2 AND run_id = $3",
-                vec![tenant_id.into(), plan_id.into(), run_id.into()],
-            )
-            .await
-            {
-                Ok(result) if result.rows_affected() == 0 => break,
-                Ok(_) => {}
+            let renewal = async {
+                let tx = db.begin().await?;
+                let run = execute(
+                    &tx,
+                    "UPDATE operation_runs SET lease_until=clock_timestamp()+interval '15 minutes' \
+                     WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
+                       AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp()",
+                    vec![tenant_id.into(),plan_id.into(),run_id.into(),lease_owner.into(),lease_generation.into()],
+                ).await?;
+                if run.rows_affected() != 1 {
+                    tx.rollback().await?;
+                    return Ok::<bool, DbErr>(false);
+                }
+                let ownership = execute(
+                    &tx,
+                    "UPDATE resource_execution_ownerships SET lease_expires_at=clock_timestamp()+interval '15 minutes',heartbeat_at=clock_timestamp() \
+                     WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+                       AND state='active' AND lease_expires_at>clock_timestamp()",
+                    vec![tenant_id.into(),plan_id.into(),run_id.into()],
+                ).await?;
+                if ownership.rows_affected() as usize != resource_count {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                tx.commit().await?;
+                Ok(true)
+            }.await;
+            match renewal {
+                Ok(true) => {}
+                Ok(false) => break,
                 Err(error) => {
-                    warn!(%error, %plan_id, %run_id, "could not renew operation resource lock");
+                    warn!(%error, %plan_id, %run_id, "could not renew Operation Run and Resource ownership leases");
                     break;
                 }
             }
