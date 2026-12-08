@@ -20,9 +20,17 @@ The PostgreSQL integration script created and removed its own disposable `postgr
 | `cargo fmt --all` | Passed |
 | `cargo check --all-targets --locked` | Passed |
 | `cargo clippy --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --all-targets --locked` | 63 passed, 0 failed, 25 ignored |
+| `cargo test --all-targets --locked` | 63 passed, 0 failed, 26 ignored |
 | `bash scripts/test-integration.sh` | All 22 configured PostgreSQL 18 integration cases passed |
 | `git diff --check` | Passed for the final patch |
+
+The additional full-Core process check is run separately because the ordinary integration script does not launch Core executables:
+
+| Check | Result |
+|---|---|
+| `scripts/test-core-processes.sh` | Passed. Two real Core processes were simultaneously ready against one disposable PostgreSQL 18 database. A third process instance replaced Core A after SIGKILL; Core B stayed ready. The real Worker loops claimed one queued read-only Job exactly once. |
+
+The full-Core Job used the production `resource.state.collect` Handler with a deliberately unregistered Adapter ID. The Adapter bridge therefore could not contact a device. The Handler had already durably committed its external-boundary marker, so the expected safe result was one Indeterminate Attempt and an Indeterminate Job Resource owner with infinite expiry, not a retry or release. The test asserted one Attempt and the retained owner. This verifies shared Job claim arbitration and the conservative post-marker boundary in real Core processes; it does not exercise a successful Adapter call.
 
 One initial parallel invocation of the standard suite failed in the unrelated Ansible capability test `ansible_runner_reads_one_selected_host_and_verifies_observed_mtu`. That test passed when run alone and passed again in the subsequent complete standard-suite run. No Adapter implementation was changed for this transient result.
 
@@ -36,6 +44,7 @@ One initial parallel invocation of the standard suite failed in the unrelated An
 - Migration `0022` coverage now also attempts to attach a Resource belonging to Tenant B to a Job belonging to Tenant A. PostgreSQL rejects the cross-Tenant owner row.
 - D.2-C coverage runs two handoff attempts against the same Job while the first Apply is held at the fake Adapter. The second handoff is rejected, the single active Run retains the full Resource set, and the prior Job Worker cannot reacquire those Resources.
 - New test `phase3_d2_shared_postgres_job_claim_across_processes` starts two independent OS processes against the same PostgreSQL database and releases them to claim one queued Job together. Exactly one process enters the Handler, the other returns Idle, and the Job has one successful Attempt.
+- `scripts/test-core-processes.sh` starts two actual `target/debug/marron-core` executables, each with its normal Job Worker, Operations Recovery Worker, WorkPlan projection Worker, and HTTP server, against the same disposable PostgreSQL database. The new ignored integration test enqueues one `resource.state.collect` Job with an intentionally unregistered Adapter ID while both Core processes are live. The Job reaches Indeterminate with exactly one Attempt; the external-effect marker is present and exactly one matching Registry owner remains Indeterminate with infinite expiry. The selected Adapter does not exist, so no device command is possible.
 - The multi-Resource handoff test injects a database trigger failure on the second Resource transfer. The Run row and first Resource transfer roll back; the original complete Job owner set and its generations remain unchanged.
 
 **Not verified:**
@@ -43,6 +52,7 @@ One initial parallel invocation of the standard suite failed in the unrelated An
 - A Job acquisition competing with a direct Operations acquisition for the same Resource from two independently running full Core processes.
 - Exhaustive simultaneous distinct-Job / Job-versus-Operations contention across multiple Resource sets and multiple Core instances.
 - Partial release attempts against every recovery and human-resolution entry point under multi-process contention.
+- The actual-Core claim test above covers one Job versus another Core's Job Worker, not direct Operations acquisition. It uses one Resource and one read-only Handler; it does not establish multi-Resource Job-versus-Operations exclusion.
 
 ### B. Lease, Generation, and Fencing
 
@@ -67,13 +77,15 @@ One initial parallel invocation of the standard suite failed in the unrelated An
 - The old fake Adapter executor is allowed to resume after Recovery; stale result persistence is rejected and the full Indeterminate owner set remains.
 - The pre-external-boundary Recovery path is covered separately and releases only the matching known-safe Run owner set.
 - The independent Job Worker process test confirms that a shared queued Job is claimed and completed once under concurrent startup.
+- The new full-Core process script confirms two actual Core instances can concurrently start, connect to one shared PostgreSQL database, complete startup migrations without conflicting schema changes, and serve `/readyz`. Core A was then SIGKILLed; its endpoint became unavailable, Core B remained healthy, and a restarted Core A returned to Ready with no pending migrations. The shared read-only Job claim was subsequently handled once across the two live Core Worker loops as described above.
 
-These are process-level database coordination tests. They expire leases and invoke the actual Recovery service from separate test processes; they do not kill and restart the complete Marron Core executable.
+The SIGKILL in the full-Core script occurred while Core A had no active Job or Operation Run. It proves process startup / shutdown / restart and continued service in the peer Core, but it is not a crash-at-checkpoint Recovery test. The two-process Recovery test still expires leases and invokes the Recovery service from independent Rust test processes; it is not Recovery by a surviving full Core process.
 
 **Not verified:**
 
 - Full Core SIGKILL / restart at each requested checkpoint: immediately after Job claim, after Job-to-Run handoff, after external-start marker commit, during Adapter execution, after Adapter completion but before result persistence, and during Verify / Rollback.
-- A restart campaign involving multiple complete Core instances, each running its normal Job Worker, Operations Recovery, WorkPlan projection, and HTTP server loops.
+- Full Core crash / restart during an active Job or Operation Run, followed by Recovery by another complete Core instance. The existing process script SIGKILLs only an idle Core.
+- Full Core restart campaign at each requested Job / handoff / external-marker / Adapter / result-save / Verify / Rollback checkpoint.
 - Real device or remote Adapter behavior during those crash points.
 
 ### D. Protection, Maintenance, Approval, Policy, and Discovery Authorization
@@ -113,25 +125,38 @@ The existence of checks in service code is not counted as integration proof for 
 
 ## 4. Adapter fencing boundary
 
-The fake Adapter proves that Core checks its persisted lease, Run state, and ownership Generation before later database writes and before subsequent Core-controlled steps. It does not prove that an external device stops or rejects a command after an Adapter has already submitted it.
+Core's lease owner, Run lease Generation, and Resource ownership Generation fence database writes and later Core-controlled phases. They are not passed to a device as an enforced fencing token. The actual Adapter implementations were inspected; no external endpoint was found that accepts and enforces Marron's monotonic Generation.
 
-No adapter-side fencing protocol, device-enforced fencing token, command cancellation guarantee, or multi-host Adapter execution guarantee was demonstrated. If a remote endpoint accepts a command and the result becomes uncertain, the only verified safe behavior is to keep the full Resource owner set Indeterminate and require observation plus an authorized human resolution. This is not adapter-side fencing.
+| Adapter | External operation boundary | Endpoint fencing / deduplication | What is currently supportable |
+|---|---|---|---|
+| `linux-native` | `LinuxNativeAdapter.apply` validates the target and operation, then `execute_ip` starts local `ip` or `bridge` through `run_command`. Rollback starts a separate local command. | No fencing token, operation ID, or durable command deduplication is passed to the Linux kernel. `kill_on_drop(true)` and the command timeout can stop the local child process, but cannot prove that an already accepted kernel/network configuration change was not applied. | Resource binding limits the adapter to one local network namespace / Resource. It does not fence an already dispatched command or writers outside Marron. Any uncertain result after dispatch must remain Indeterminate. |
+| `ansible-runner` | `run_playbook` starts `ansible-playbook` with a selected inventory / host limit and may execute arbitrary Playbook tasks over the configured connection. | No Generation token or request-deduplication key reaches the remote host or Ansible task. Killing the local process does not prove remote tasks stopped or were rolled back. Arbitrary Playbooks cannot be assumed idempotent. | The standard bridge currently cannot reach mutating Apply through this Adapter: `plan()` explicitly refuses a truthful Preview and `get_capabilities_for()` does not advertise `config.apply` / `config.validate`. The method's existence is not a mutating capability guarantee. |
+
+No other concrete Adapter is registered by `default_registry()`. Test fakes are not external fencing implementations. No adapter-side fencing, device-enforced token, idempotency key, remote cancellation, or multi-host Adapter guarantee was demonstrated.
+
+### Fencing design direction (not implemented)
+
+A future mutating Adapter contract should receive the exact Run / phase operation ID, Tenant / Resource binding, and monotonic Resource Generation. Where supported, the device or a dedicated single-writer agent must persist the highest accepted Generation and reject older requests; it should also deduplicate a stable operation ID and expose queryable operation status. Merely checking the Generation in Core immediately before calling an Adapter is insufficient: an older Adapter can pass that check, pause, and submit after a newer owner has taken over.
+
+For `linux-native`, a local agent could serialize Marron-originated operations and persist per-Resource fencing / deduplication state, but it would only fence calls routed through that agent. It cannot claim protection from NetworkManager, systemd-networkd, administrators, other processes, or any command path that bypasses it. For `ansible-runner`, generic fencing is not achievable for arbitrary Playbooks unless every target-side mutation is mediated by a token-aware agent / module with a defined idempotency contract. Neither proposal is currently implemented or verified.
+
+For an Adapter / endpoint without enforced fencing and queryable completion, timeout, process death, lost connection, or missing result after dispatch must leave the complete owner set Indeterminate. Do not automatically replay the operation or release ownership. Require observation and authorized human reconciliation.
 
 ## 5. Remaining release gates
 
 Before enabling a production mutating Job Handler, close these items with integration evidence:
 
-1. Start two or more complete Core processes against one PostgreSQL database. Exercise direct Operations and Job acquisition against the same Resource and multi-Resource sets.
-2. Add process-stop / restart tests at the listed Job, handoff, external-marker, Adapter, Verify, and Rollback checkpoints. Assert complete owner retention or complete safe return, no duplicate phase execution, and no uncertain replay.
-3. Race lease renewal against Recovery using independent full Core processes, including delayed and stale workers.
-4. Cover Principal disablement, Policy mutation, Approval / Preview invalidation, Discovery Authorization disablement / retargeting, and Maintenance start / resume at the Job external-effect boundary.
-5. Race Recovery with each human resolution choice across processes, and fault-inject attempts to release only part of a multi-Resource owner set.
-6. Define and verify the supported Adapter/device fencing contract for each mutating Adapter. Until a device-side guarantee exists, keep uncertain command outcomes Indeterminate and require explicit reconciliation; do not describe database fencing as device fencing.
+1. Actual Core startup and Job-versus-Job claim arbitration now have one-process-pair evidence. Still exercise direct Operations acquisition against a Job on the same Resource, distinct Job owners, and multiple Resource sets across full Core processes.
+2. Add Core stop / restart and peer Recovery tests at each Job claim, Job-to-Run handoff, external-marker commit, Adapter execution, result-save, Verify, and Rollback checkpoint. Assert complete owner retention or complete safe return, no duplicate phase execution, and no uncertain replay.
+3. Race live lease renewal against peer-Core Recovery, including delayed SQL, stale Workers, and partial service failure.
+4. Exercise Principal disablement, Policy mutation / revocation, Approval expiry, Plan digest change, Preview invalidation, Discovery Authorization disablement / retargeting, and Maintenance start / resume at the Job-originated external-effect boundary.
+5. Race peer-Core Recovery with `ConfirmNotApplied`, `ConfirmSucceeded`, and `ConfirmFailed`; fault-inject partial multi-Resource release and Core stop during Resolution / Audit / Outbox commit.
+6. Define and verify an enforced Adapter / endpoint fencing contract for each future mutating Adapter. Until the endpoint rejects stale Generations and supports reconciliation, keep uncertain command outcomes Indeterminate and require human reconciliation; do not describe database fencing as device fencing.
 
 ## 6. D.2-D decision
 
 **Do not enable or begin the production D.2-D mutating Handler yet.**
 
-The PostgreSQL uniqueness, atomic multi-Resource handoff, stale Worker fencing, two-process Job claim, two-process Operations Recovery, Tenant boundary, and one-time human resolution checks passed. However, independent processes were test-harness processes rather than complete Core deployments. Cross-Core Job-versus-direct-Operations acquisition and full Core kill/restart scenarios remain unverified. Adapter-side fencing is also unverified and is not supplied by the current Core lease model.
+The PostgreSQL uniqueness, atomic multi-Resource handoff, stale Worker fencing, two-process test-harness Job claim, two-process test-harness Operations Recovery, Tenant boundary, one-time human resolution checks, and one real two-Core Job-versus-Job claim test passed. Two actual Core executables also started against one test database, one was SIGKILLed and restarted while its peer remained Ready, and the Core Job Worker loops retained one post-marker Indeterminate owner without replay. However, real Core Job-versus-direct-Operations acquisition, multi-Resource cross-owner contention, Recovery of an in-flight Run by a peer Core after process death, crash-at-checkpoint campaigns, Authorization / Maintenance race matrices, and cross-Core human Resolution races remain unverified. Adapter-side fencing is also unverified and is not supplied by the current Core lease model.
 
 The release gate can be reconsidered after the remaining items in Section 5 are tested and the supported Adapter execution guarantee is documented. The D.2-D implementation must continue to use existing human Approval and current Plan digest checks; it must not add arbitrary commands, automatic Approval, uncertain automatic replay, or automatic release of Indeterminate ownership.

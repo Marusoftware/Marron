@@ -3081,3 +3081,205 @@ async fn phase3_workplan_production_state_collect_handler_integration() {
         .await
         .expect("close production Job handler integration database");
 }
+
+/// Exercise the production Core Job Worker loops in separate full Core
+/// processes. The test only enqueues a read-only state collection against an
+/// intentionally unregistered Adapter ID, so the production handler must fail
+/// closed without contacting a device. Run via scripts/test-core-processes.sh.
+#[tokio::test]
+#[ignore = "requires two real Marron Core processes sharing the disposable PostgreSQL database"]
+async fn phase3_d2_real_core_processes_claim_shared_job_once() {
+    use std::time::{Duration, Instant};
+
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable Core-process test database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect shared Core-process test PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("ensure the shared Core-process schema is current");
+
+    let owner = create_identity(&db, None, "real-core-worker-race").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:task_start",
+            "jobs:read",
+            "jobs:execute",
+        ],
+    )
+    .await;
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','real-core-worker-race')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the isolated WorkPlan Resource");
+
+    // The router is used only to create a valid WorkPlan / Job. The two
+    // separately running marron-core executables own all Worker execution.
+    let mut registry = crate::jobs::JobRegistry::new();
+    let bridge: std::sync::Arc<dyn crate::operations::adapter::OperationsAdapterBridge> =
+        std::sync::Arc::new(crate::operations::adapter::UnavailableOperationsAdapterBridge);
+    crate::job_handlers::register_production_handlers(&mut registry, db.clone(), bridge)
+        .expect("register the same read-only production Job kind used by Core");
+    let app = workplans_httpapi::router_with_registry(db.clone(), registry);
+    let (work_plan_id, work_plan_version) = create_targeted_work_plan(
+        &app,
+        &owner,
+        resource_id,
+        "full Core process Job claim race",
+    )
+    .await;
+
+    let task_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version,
+            "title":"read-only state collection with no registered device Adapter",
+            "task_type":"automated",
+            "task_kind":"resource.state.collect",
+            "ordinal":1,
+            "task_payload":{
+                "adapter_id":"missing-core-process-test-adapter",
+                "target":{"test_only":true}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(task_response.status(), StatusCode::CREATED);
+    let task = json_body(task_response).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+
+    let planned = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":work_plan_version+1})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":planned["version"],
+            "reason":"verify one Job claim across independently running Core processes"
+        })),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+
+    let enqueued = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued = json_body(enqueued).await;
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    // The production Worker polls every two seconds. Wait for its terminal
+    // AdapterUnavailable result; any actual Adapter or device call is
+    // impossible because the selected ID is deliberately not registered.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let completed = loop {
+        let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+            .await
+            .expect("read Job while the Core Workers race")
+            .expect("enqueued Job remains present");
+        if matches!(
+            job.status.as_str(),
+            "failed" | "succeeded" | "indeterminate"
+        ) {
+            break job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "neither Core Worker completed the queued Job; last status was {}",
+            job.status
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    assert_eq!(
+        completed.status, "indeterminate",
+        "the committed external boundary must retain uncertainty"
+    );
+    assert_eq!(completed.attempts, 1, "the shared Job must have one claim");
+    assert_eq!(
+        completed.last_error_code.as_deref(),
+        Some("external_outcome_unknown")
+    );
+    // Give both Core poll loops another turn. An Indeterminate Job must not
+    // be reclaimed or dispatched again without explicit human resolution.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stable_job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+        .await
+        .expect("re-read Job after another pair of Worker polls")
+        .expect("Indeterminate Job remains present");
+    assert_eq!(stable_job.status, "indeterminate");
+    assert_eq!(
+        stable_job.attempts, 1,
+        "Indeterminate work must not be replayed"
+    );
+    let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("read process-worker Attempt evidence");
+    assert_eq!(
+        attempts.len(),
+        1,
+        "two Core processes must not create duplicate Attempts"
+    );
+    assert_eq!(attempts[0].status, "indeterminate");
+    assert!(
+        attempts[0].external_started_at.is_some(),
+        "the external-boundary marker must be durable before Adapter dispatch"
+    );
+    assert_eq!(
+        attempts[0].error_code.as_deref(),
+        Some("external_outcome_unknown")
+    );
+
+    let owners = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='job' AND job_id=$3 AND state='indeterminate' AND lease_expires_at='infinity'::timestamptz",
+            vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("query Resource Execution Ownership after terminal Job failure")
+        .expect("read ownership count")
+        .try_get_by::<i64, _>("count")
+        .expect("decode ownership count");
+    assert_eq!(
+        owners, 1,
+        "the external-boundary marker must leave the owner Indeterminate until human resolution"
+    );
+}
