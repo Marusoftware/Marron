@@ -375,8 +375,10 @@ struct FakeOperationsBridge {
     rollback_calls: Arc<AtomicUsize>,
     apply_gate: Option<Arc<ApplyGate>>,
     revoke_policy_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
-    revoke_resource_policy_before_next_capabilities:
-        Option<(Uuid, Uuid, Arc<std::sync::atomic::AtomicBool>)>,
+    revoke_resource_policy_before_next_capabilities: Option<(
+        Arc<std::sync::Mutex<Option<(Uuid, Uuid)>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
     expire_plan_before_next_capabilities: Option<(
         Arc<std::sync::Mutex<Option<Uuid>>>,
         Arc<std::sync::atomic::AtomicBool>,
@@ -441,16 +443,21 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
                 ));
             }
         }
-        if let Some((policy_rule_id, resource_id, armed)) =
-            &self.revoke_resource_policy_before_next_capabilities
+        if let Some((policy_target, armed)) = &self.revoke_resource_policy_before_next_capabilities
             && armed.swap(false, Ordering::SeqCst)
         {
+            let (policy_rule_id, resource_id) = policy_target
+                .lock()
+                .expect("lock the configured Resource-scoped Policy target")
+                .ok_or_else(|| {
+                    AdapterError::Failed("test Resource-scoped Policy target is missing".into())
+                })?;
             let updated = self
                 .db
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     "UPDATE policy_rules SET effect='deny' WHERE tenant_id=$1 AND id=$2 AND resource_id=$3 AND action='operations:apply'",
-                    vec![tenant_id.into(), (*policy_rule_id).into(), (*resource_id).into()],
+                    vec![tenant_id.into(), policy_rule_id.into(), resource_id.into()],
                 ))
                 .await
                 .map_err(|error| AdapterError::Failed(error.to_string()))?;
@@ -1636,20 +1643,9 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         .expect("Apply Policy grant exists")
         .try_get_by("id")
         .expect("decode Apply Policy rule ID");
-    let scoped_policy_rule = auth::create_policy_rule(
-        &db,
-        owner.tenant_id,
-        CreatePolicyRule {
-            principal_id: owner.principal_id,
-            resource_id: Some(resource_id),
-            action: "operations:apply".into(),
-            effect: "allow".into(),
-        },
-    )
-    .await
-    .expect("grant Resource-scoped Apply for the scoped Policy scenario");
     let revoke_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let scoped_revoke_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scoped_policy_target = Arc::new(std::sync::Mutex::new(None));
     let expire_plan_target = Arc::new(std::sync::Mutex::new(None));
     let expire_plan_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let change_plan_digest_target = Arc::new(std::sync::Mutex::new(None));
@@ -1664,8 +1660,7 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         apply_gate: None,
         revoke_policy_before_next_capabilities: Some((policy_rule_id, revoke_armed.clone())),
         revoke_resource_policy_before_next_capabilities: Some((
-            scoped_policy_rule.id,
-            resource_id,
+            scoped_policy_target.clone(),
             scoped_revoke_armed.clone(),
         )),
         expire_plan_before_next_capabilities: Some((
@@ -1934,6 +1929,23 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         external_audits, 0,
         "Policy revocation must stop before the external boundary"
     );
+
+    let scoped_policy_rule = auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: owner.principal_id,
+            resource_id: Some(resource_id),
+            action: "operations:apply".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant Resource-scoped Apply for the scoped Policy scenario");
+    *scoped_policy_target
+        .lock()
+        .expect("configure Resource-scoped Policy revocation target") =
+        Some((scoped_policy_rule.id, resource_id));
 
     // Remove the global Apply grant. A Resource-scoped allow alone must
     // authorize this Resource, but must not authorize a tenant-wide check.
