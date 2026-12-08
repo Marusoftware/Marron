@@ -432,14 +432,15 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
                 .db
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
-                    "UPDATE policy_rules SET effect='deny' WHERE tenant_id=$1 AND id=$2",
+                    "DELETE FROM policy_rules WHERE tenant_id=$1 AND id=$2 AND resource_id IS NULL AND action='operations:apply' AND effect='allow'",
                     vec![tenant_id.into(), (*policy_rule_id).into()],
                 ))
                 .await
                 .map_err(|error| AdapterError::Failed(error.to_string()))?;
             if updated.rows_affected() != 1 {
                 return Err(AdapterError::Failed(
-                    "test Policy revocation did not update exactly one rule".into(),
+                    "test global Apply Policy revocation did not delete exactly one allow rule"
+                        .into(),
                 ));
             }
         }
@@ -1844,18 +1845,18 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
     assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
     assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
     assert_eq!(ownership_returned.load(Ordering::SeqCst), 0);
-    let policy_effect: String = db
+    let remaining_global_allows: i64 = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT effect FROM policy_rules WHERE tenant_id=$1 AND id=$2",
+            "SELECT count(*)::bigint AS count FROM policy_rules WHERE tenant_id=$1 AND id=$2 AND resource_id IS NULL AND action='operations:apply' AND effect='allow'",
             vec![owner.tenant_id.into(), policy_rule_id.into()],
         ))
         .await
-        .expect("read the revoked Apply grant")
-        .expect("revoked Policy rule remains present")
-        .try_get_by("effect")
-        .expect("decode Policy effect");
-    assert_eq!(policy_effect, "deny");
+        .expect("inspect the revoked global Apply grant")
+        .expect("global Apply grant count row")
+        .try_get_by("count")
+        .expect("decode remaining global Apply allow count");
+    assert_eq!(remaining_global_allows, 0);
 
     let boundary_state = db
         .query_one_raw(Statement::from_sql_and_values(
@@ -1930,6 +1931,21 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         "Policy revocation must stop before the external boundary"
     );
 
+    assert!(
+        !auth::authorize_principal(
+            &db,
+            owner.tenant_id,
+            owner.principal_id,
+            "user",
+            false,
+            "operations:apply",
+            Some(resource_id),
+        )
+        .await
+        .expect("evaluate Apply after deleting the global allow"),
+        "deleting the global allow must deny the Resource before any scoped rule exists"
+    );
+
     let scoped_policy_rule = auth::create_policy_rule(
         &db,
         owner.tenant_id,
@@ -1947,13 +1963,8 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         .expect("configure Resource-scoped Policy revocation target") =
         Some((scoped_policy_rule.id, resource_id));
 
-    // Remove the global Apply grant. A Resource-scoped allow alone must
-    // authorize this Resource, but must not authorize a tenant-wide check.
-    assert!(
-        auth::delete_policy_rule(&db, owner.tenant_id, policy_rule_id)
-            .await
-            .expect("remove the global Apply Policy grant")
-    );
+    // A Resource-scoped allow alone must authorize this Resource, but must
+    // not authorize a tenant-wide check.
     assert!(
         auth::authorize_principal(
             &db,
