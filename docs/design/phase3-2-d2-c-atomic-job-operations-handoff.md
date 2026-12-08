@@ -1,6 +1,6 @@
 # Phase 3.2-D.2-C — Atomic Job to Operations Ownership Handoff
 
-**Status:** Implemented and verified; included in [Draft PR #13](https://github.com/Marusoftware/Marron/pull/13), which is open and not merged. PR #12 contains the D.1 / D.2-A / D.2-B predecessor work and is already merged. Formatting, `cargo check --all-targets --locked`, the standard Rust test suite, and all 21 PostgreSQL 18 integration cases in `scripts/test-integration.sh` passed for this implementation.
+**Status:** Implemented and merged in [PR #13](https://github.com/Marusoftware/Marron/pull/13) on 2026-12-07. Merge commit: `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276`. PR #12 contains the merged D.1 / D.2-A / D.2-B predecessor work. At merge time, formatting, `cargo check --all-targets --locked`, the standard Rust test suite, and all 21 configured PostgreSQL 18 integration cases passed. Subsequent release-gate checks and remaining limits are recorded in [D.2 release-gate verification](./phase3-2-d2-release-gate-verification.md).
 
 **Date:** 2026-12-08
 
@@ -103,7 +103,7 @@ Implemented checks and integration scenarios include:
 - Rejection of whole-Job ConfirmNotApplied after an earlier successful Apply in the same Attempt.
 - Requester / Approval / Protection / Maintenance / target revalidation before the external boundary.
 
-The PostgreSQL integration case `phase3_job_operations_atomic_handoff_integration` is ignored by default and requires `MARRON_TEST_DATABASE_URL` to name a disposable PostgreSQL database. It must not be run against a live deployment database. `scripts/test-integration.sh` provisions and removes its own disposable PostgreSQL 18 container. The full script, including this D.2-C case, passed all 21 configured integration cases. The standard test suite passed 63 tests with 22 database / capability tests ignored by their default configuration.
+The PostgreSQL integration case `phase3_job_operations_atomic_handoff_integration` is ignored by default and requires `MARRON_TEST_DATABASE_URL` to name a disposable PostgreSQL database. It must not be run against a live deployment database. `scripts/test-integration.sh` provisions and removes its own disposable PostgreSQL 18 container. At D.2-C merge time, the full script passed all 21 configured integration cases. The standard test suite passed 63 tests with 22 database / capability tests ignored by their default configuration. The later release-gate campaign adds independently executed OS-process races and records its separate results in [D.2 release-gate verification](./phase3-2-d2-release-gate-verification.md).
 
 This milestone does not prove device-side fencing after an Adapter command has been accepted. A database lease can prevent stale database writes and subsequent Core work, but it cannot recall a command already accepted by an external device. If the outcome cannot be established, ownership remains Indeterminate until observed state and human evidence support resolution.
 

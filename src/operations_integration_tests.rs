@@ -5,6 +5,9 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -49,6 +52,100 @@ struct Identity {
     tenant_id: Uuid,
     principal_id: Uuid,
     token: String,
+}
+
+#[tokio::test]
+#[ignore = "subprocess helper for the PostgreSQL Operations Recovery process race"]
+async fn phase3_d2_operation_recovery_process_child() {
+    let Ok(gate_dir) = std::env::var("MARRON_D2_RECOVERY_GATE_DIR") else {
+        return;
+    };
+    let gate_dir = PathBuf::from(gate_dir);
+    let worker_id = std::env::var("MARRON_D2_RECOVERY_WORKER_ID")
+        .expect("parent provides the isolated Recovery worker ID");
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(4)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect independent Operations Recovery process to shared PostgreSQL");
+    Migrator::up(&db, None)
+        .await
+        .expect("ensure the shared schema is current before Recovery starts");
+    fs::write(
+        gate_dir.join(format!("ready-{worker_id}")),
+        std::process::id().to_string(),
+    )
+    .expect("write Recovery process readiness marker");
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !gate_dir.join("go").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent releases both Recovery processes together");
+
+    let recovered = operations::recover_expired_runs(&db)
+        .await
+        .expect("recover expired Operation Runs from this independent process");
+    fs::write(
+        gate_dir.join(format!("result-{worker_id}")),
+        recovered.to_string(),
+    )
+    .expect("write this process Recovery count");
+}
+
+async fn run_operations_recovery_in_two_processes() -> [usize; 2] {
+    let gate_dir =
+        std::env::temp_dir().join(format!("marron-operation-recovery-{}", Uuid::new_v4()));
+    fs::create_dir_all(&gate_dir).expect("create isolated Recovery process coordination directory");
+    let executable = std::env::current_exe().expect("locate the Rust test harness executable");
+    let mut children = Vec::new();
+    for worker_id in ["a", "b"] {
+        let child = Command::new(&executable)
+            .args([
+                "--exact",
+                "operations_integration_tests::phase3_d2_operation_recovery_process_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MARRON_D2_RECOVERY_GATE_DIR", &gate_dir)
+            .env("MARRON_D2_RECOVERY_WORKER_ID", worker_id)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn an independent Operations Recovery process");
+        children.push(child);
+    }
+
+    let readiness_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !(gate_dir.join("ready-a").exists() && gate_dir.join("ready-b").exists()) {
+        assert!(
+            tokio::time::Instant::now() < readiness_deadline,
+            "both Recovery processes must connect to the shared PostgreSQL database"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fs::write(gate_dir.join("go"), "start").expect("release both Recovery processes together");
+
+    for child in &mut children {
+        let status = child.wait().expect("wait for independent Recovery process");
+        assert!(status.success(), "Recovery subprocess exited with {status}");
+    }
+    let counts = ["a", "b"].map(|worker_id| {
+        fs::read_to_string(gate_dir.join(format!("result-{worker_id}")))
+            .expect("read each process Recovery count")
+            .parse::<usize>()
+            .expect("Recovery count is an integer")
+    });
+    fs::remove_dir_all(&gate_dir).expect("remove isolated Recovery process coordination directory");
+    counts
 }
 
 async fn create_identity(
@@ -1099,22 +1196,52 @@ async fn phase3_job_operations_atomic_handoff_integration() {
         unsafe_retry.is_err(),
         "a successful Apply earlier in the same Job Attempt must prevent whole-Job ConfirmNotApplied replay"
     );
-    let resolved = crate::jobs::resolve_indeterminate_job_by(
-        &db,
-        &owner_context,
-        job_id,
-        crate::jobs::ResolveIndeterminateJob {
-            actor_principal_id: owner.principal_id,
-            rationale: "The adapter-side reconciliation confirmed the Rollback failed without restoring the prior configuration".into(),
-            evidence: json!({"source":"integration-test-reconciliation","observed_state":"rollback-failed","reviewed":true}),
-            decision: crate::jobs::IndeterminateDecision::ConfirmFailed {
-                code: "rollback_reconciled_failed".into(),
-                message: "Rollback failure was confirmed by reconciliation".into(),
+    let second_owner_context = auth::authenticate(&db, Some(&format!("Bearer {}", owner.token)))
+        .await
+        .expect("authenticate competing Operations resolution actor")
+        .expect("competing Operations resolution actor is active");
+    let (first_resolution, second_resolution) = tokio::join!(
+        crate::jobs::resolve_indeterminate_job_by(
+            &db,
+            &owner_context,
+            job_id,
+            crate::jobs::ResolveIndeterminateJob {
+                actor_principal_id: owner.principal_id,
+                rationale: "The adapter-side reconciliation confirmed the Rollback failed without restoring the prior configuration".into(),
+                evidence: json!({"source":"integration-test-reconciliation","observed_state":"rollback-failed","reviewed":true}),
+                decision: crate::jobs::IndeterminateDecision::ConfirmFailed {
+                    code: "rollback_reconciled_failed".into(),
+                    message: "Rollback failure was confirmed by reconciliation".into(),
+                },
             },
-        },
-    )
-    .await
-    .expect("atomically resolve the linked Operation Run and Job");
+        ),
+        crate::jobs::resolve_indeterminate_job_by(
+            &db,
+            &second_owner_context,
+            job_id,
+            crate::jobs::ResolveIndeterminateJob {
+                actor_principal_id: owner.principal_id,
+                rationale: "A competing resolution must not resolve the same Indeterminate Job twice".into(),
+                evidence: json!({"source":"competing-integration-resolution","reviewed":true}),
+                decision: crate::jobs::IndeterminateDecision::ConfirmFailed {
+                    code: "rollback_reconciled_failed".into(),
+                    message: "Rollback failure was confirmed by reconciliation".into(),
+                },
+            },
+        ),
+    );
+    let successful_resolutions = [first_resolution, second_resolution]
+        .into_iter()
+        .filter(|result| result.is_ok())
+        .count();
+    assert_eq!(
+        successful_resolutions, 1,
+        "concurrent human resolutions must commit exactly once"
+    );
+    let resolved = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+        .await
+        .expect("read Job after competing human resolution")
+        .expect("resolved Job remains present");
     assert_eq!(resolved.status, "failed");
     let resolved_run = db
         .query_one_raw(Statement::from_sql_and_values(
@@ -1875,15 +2002,11 @@ async fn phase2_operations_http_api_integration() {
     .await
     .expect("expire the held Operation Run lease");
 
-    let (recovery_a, recovery_b) = tokio::join!(
-        operations::recover_expired_runs(&db),
-        operations::recover_expired_runs(&db),
-    );
+    let recovery_counts = run_operations_recovery_in_two_processes().await;
     assert_eq!(
-        recovery_a.expect("first Core recovers expired Operation Run")
-            + recovery_b.expect("second Core checks expired Operation Run"),
+        recovery_counts.iter().sum::<usize>(),
         1,
-        "concurrent Recovery workers must process one Run exactly once"
+        "independent processes sharing PostgreSQL must recover one expired Run exactly once"
     );
     let recovered: Option<String> = db
         .query_one_raw(Statement::from_sql_and_values(
