@@ -32,6 +32,18 @@ The additional full-Core process check is run separately because the ordinary in
 
 The full-Core Job used the production `resource.state.collect` Handler with a deliberately unregistered Adapter ID. The Adapter bridge therefore could not contact a device. The Handler had already durably committed its external-boundary marker, so the expected safe result was one Indeterminate Attempt and an Indeterminate Job Resource owner with infinite expiry, not a retry or release. The test asserted one Attempt and the retained owner. This verifies shared Job claim arbitration and the conservative post-marker boundary in real Core processes; it does not exercise a successful Adapter call.
 
+### Re-run on 2026-12-08
+
+The current branch HEAD was re-verified with the repository scripts:
+
+| Check | Result |
+|---|---|
+| `bash scripts/test-core-processes.sh` | Passed. Three Core process instances were launched in total, with at most two alive at once. Core A and Core B both reached `/readyz` against the same disposable PostgreSQL 18 container. Core A was SIGKILLed while idle; Core B stayed Ready; the restarted Core A returned to Ready. The two live Core Worker loops then processed the deliberately unregistered-Adapter Job once and retained its single Indeterminate Attempt and infinite-expiry Resource owner. |
+| `bash scripts/test-integration.sh` | Passed. All 22 configured PostgreSQL integration cases passed, including the independent-process Job claim and Operations Recovery cases, D.2 ownership migration checks, atomic Job-to-Operations handoff, WorkPlan lifecycle, Protection, and Maintenance scenarios. |
+| Post-run cleanup inspection | Passed. No `marron-core-process-test` or `marron-integration-test` container, Marron Core child process, or matching temporary coordination directory remained. |
+
+Both scripts used uniquely named disposable PostgreSQL containers bound to loopback. Core startup logs confirmed the Linux Native Adapter was unbound; the process Job selected a deliberately unregistered Adapter ID. No device command was possible in these runs. These reruns do not add evidence for Job-versus-direct-Operations contention, crash recovery of an active Run, or the requested per-checkpoint process-kill campaign.
+
 One initial parallel invocation of the standard suite failed in the unrelated Ansible capability test `ansible_runner_reads_one_selected_host_and_verifies_observed_mtu`. That test passed when run alone and passed again in the subsequent complete standard-suite run. No Adapter implementation was changed for this transient result.
 
 ## 3. Gate coverage
