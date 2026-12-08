@@ -66,6 +66,7 @@ integration_tests=(
   phase3_workplan_automated_job_lifecycle_integration
   phase3_workplan_production_state_collect_handler_integration
   phase3_job_operations_atomic_handoff_integration
+  phase3_d2_job_authority_changes_after_handoff_block_external_boundary
 )
 
 if [[ -n "${MARRON_TEST_FILTER:-}" ]]; then

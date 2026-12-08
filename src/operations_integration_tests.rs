@@ -279,6 +279,10 @@ struct FakeOperationsBridge {
     verify_calls: Arc<AtomicUsize>,
     rollback_calls: Arc<AtomicUsize>,
     apply_gate: Option<Arc<ApplyGate>>,
+    revoke_policy_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
+    disable_principal_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
+    disable_discovery_authorization_before_next_capabilities:
+        Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
     verify_fails: bool,
     rollback_fails: bool,
 }
@@ -307,13 +311,69 @@ fn successful_steps(request: &AdapterExecutionRequest) -> Vec<AdapterStepResult>
 impl OperationsAdapterBridge for FakeOperationsBridge {
     async fn get_capabilities(
         &self,
-        _tenant_id: Uuid,
+        tenant_id: Uuid,
         adapter_id: &str,
         _resource_ids: &[Uuid],
         _authorization_ids: &BTreeMap<Uuid, Uuid>,
         _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
+        if let Some((policy_rule_id, armed)) = &self.revoke_policy_before_next_capabilities
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let updated = self
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE policy_rules SET effect='deny' WHERE tenant_id=$1 AND id=$2",
+                    vec![tenant_id.into(), (*policy_rule_id).into()],
+                ))
+                .await
+                .map_err(|error| AdapterError::Failed(error.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(AdapterError::Failed(
+                    "test Policy revocation did not update exactly one rule".into(),
+                ));
+            }
+        }
+        if let Some((principal_id, armed)) = &self.disable_principal_before_next_capabilities
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let updated = self
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE local_users SET disabled_at=COALESCE(disabled_at,clock_timestamp()) WHERE principal_id=$1",
+                    vec![(*principal_id).into()],
+                ))
+                .await
+                .map_err(|error| AdapterError::Failed(error.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(AdapterError::Failed(
+                    "test Principal disablement did not update exactly one local user".into(),
+                ));
+            }
+        }
+        if let Some((authorization_id, armed)) =
+            &self.disable_discovery_authorization_before_next_capabilities
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let updated = self
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE discovery_authorizations SET enabled=false WHERE tenant_id=$1 AND id=$2",
+                    vec![tenant_id.into(), (*authorization_id).into()],
+                ))
+                .await
+                .map_err(|error| AdapterError::Failed(error.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(AdapterError::Failed(
+                    "test Discovery Authorization disablement did not update exactly one row"
+                        .into(),
+                ));
+            }
+        }
         Ok(CapabilityReport {
             adapter_id: adapter_id.into(),
             capabilities: [
@@ -917,6 +977,9 @@ async fn phase3_job_operations_atomic_handoff_integration() {
             started: Notify::new(),
             release: Notify::new(),
         })),
+        revoke_policy_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: true,
         rollback_fails: true,
     });
@@ -1314,6 +1377,819 @@ async fn phase3_job_operations_atomic_handoff_integration() {
 
 #[tokio::test]
 #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(10)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Job Policy revocation integration database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "job-policy-revocation-owner").await;
+    let approver =
+        create_identity(&db, Some(owner.tenant_id), "job-policy-revocation-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','job-policy-revocation-resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the isolated Job target Resource");
+    let source_id = Uuid::new_v4();
+    let authorization_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'job-policy-revocation-source','fake-operations',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create test Discovery source");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            json!({"endpoint":"192.0.2.111"}).into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create target-bound Discovery authorization");
+
+    let policy_rule_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND action='operations:apply' AND resource_id IS NULL AND effect='allow' ORDER BY created_at LIMIT 1",
+            vec![owner.tenant_id.into(), owner.principal_id.into()],
+        ))
+        .await
+        .expect("find the exact Apply Policy grant to revoke")
+        .expect("Apply Policy grant exists")
+        .try_get_by("id")
+        .expect("decode Apply Policy rule ID");
+    let revoke_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let disable_principal_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let disable_authorization_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: Some((policy_rule_id, revoke_armed.clone())),
+        disable_principal_before_next_capabilities: Some((
+            owner.principal_id,
+            disable_principal_armed.clone(),
+        )),
+        disable_discovery_authorization_before_next_capabilities: Some((
+            authorization_id,
+            disable_authorization_armed.clone(),
+        )),
+        verify_fails: false,
+        rollback_fails: false,
+    });
+    let operations_app = httpapi::router_with_components(
+        db.clone(),
+        adapters::default_registry(),
+        None,
+        bridge.clone(),
+    );
+    let created_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Apply Policy revocation boundary",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9001}
+        })),
+    )
+    .await;
+    assert_eq!(created_plan.status(), StatusCode::CREATED);
+    let created_plan = json_body(created_plan).await;
+    let operation_plan_id = Uuid::parse_str(created_plan["id"].as_str().unwrap()).unwrap();
+    let preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{operation_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = json_body(preview).await;
+    let plan_digest = preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["status"], "approval_required");
+    let approved = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{operation_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":plan_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    let ownership_returned = Arc::new(AtomicUsize::new(0));
+    let mut registry = crate::jobs::JobRegistry::new();
+    registry
+        .register(
+            "general",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ApplyOperationsJobHandler {
+                db: db.clone(),
+                bridge: bridge.clone(),
+                resource_ids: vec![resource_id],
+                ownership_returned: ownership_returned.clone(),
+                force_handoff_rollback_once: false,
+                compete_first_handoff: false,
+            },
+        )
+        .expect("register the Job Operations handler");
+    let workplans_app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+    let work_plan = request(
+        &workplans_app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Policy revocation during Job handoff"})),
+    )
+    .await;
+    assert_eq!(work_plan.status(), StatusCode::CREATED);
+    let work_plan = json_body(work_plan).await;
+    let work_plan_id = Uuid::parse_str(work_plan["id"].as_str().unwrap()).unwrap();
+    let assignment = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(assignment.status(), StatusCode::CREATED);
+    let target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(target.status(), StatusCode::CREATED);
+    let task = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":3,
+            "title":"Apply the approved Plan",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":operation_plan_id,"plan_digest":plan_digest}
+        })),
+    )
+    .await;
+    assert_eq!(task.status(), StatusCode::CREATED);
+    let task = json_body(task).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let planned = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":planned["version"],"reason":"start the controlled Policy revocation scenario"})),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let enqueued = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued = json_body(enqueued).await;
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    // The Job handler commits its Job-to-Run handoff before asking the Adapter
+    // for capabilities. Revoke the exact Apply grant at that point; the next
+    // transaction must revalidate it before backup or Apply can begin.
+    revoke_armed.store(true, Ordering::SeqCst);
+    let worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        registry.clone(),
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create Policy revocation Job Worker");
+    assert!(matches!(
+        worker.run_once().await.expect("execute the Policy revocation scenario"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+            if processed == job_id
+    ));
+
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ownership_returned.load(Ordering::SeqCst), 0);
+    let policy_effect: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT effect FROM policy_rules WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), policy_rule_id.into()],
+        ))
+        .await
+        .expect("read the revoked Apply grant")
+        .expect("revoked Policy rule remains present")
+        .try_get_by("effect")
+        .expect("decode Policy effect");
+    assert_eq!(policy_effect, "deny");
+
+    let boundary_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job'",
+            vec![owner.tenant_id.into(), operation_plan_id.into()],
+        ))
+        .await
+        .expect("read Job-to-Run and external-boundary state")
+        .expect("the durable handoff Run exists");
+    assert_eq!(
+        boundary_state
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !boundary_state
+            .try_get_by::<bool, _>("run_external")
+            .unwrap()
+    );
+    assert_eq!(
+        boundary_state
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !boundary_state
+            .try_get_by::<bool, _>("attempt_external")
+            .unwrap()
+    );
+    assert_eq!(
+        boundary_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+
+    let remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource owner after pre-boundary rejection")
+        .expect("Resource owner count row")
+        .try_get_by("count")
+        .expect("decode Resource owner count");
+    assert_eq!(
+        remaining_owners, 0,
+        "known pre-effect rejection releases the full owner set"
+    );
+
+    let external_audits: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type='operations.job_external_start_recorded' AND metadata->>'plan_id'=$2",
+            vec![owner.tenant_id.into(), operation_plan_id.to_string().into()],
+        ))
+        .await
+        .expect("inspect external-start Audit events")
+        .expect("external-start Audit count row")
+        .try_get_by("count")
+        .expect("decode external-start Audit count");
+    assert_eq!(
+        external_audits, 0,
+        "Policy revocation must stop before the external boundary"
+    );
+
+    // Disable the selected Discovery Authorization after another durable
+    // handoff. A current Resource / Adapter / target fingerprint alone is
+    // insufficient: the authorization's enabled and config-change flags
+    // must still permit this operation at the external-effect boundary.
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE policy_rules SET effect='allow' WHERE tenant_id=$1 AND id=$2",
+        vec![owner.tenant_id.into(), policy_rule_id.into()],
+    ))
+    .await
+    .expect("restore the Policy grant for the Discovery authorization scenario");
+    let created_authorization_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Discovery Authorization disablement after handoff",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9003}
+        })),
+    )
+    .await;
+    assert_eq!(created_authorization_plan.status(), StatusCode::CREATED);
+    let created_authorization_plan = json_body(created_authorization_plan).await;
+    let authorization_plan_id =
+        Uuid::parse_str(created_authorization_plan["id"].as_str().unwrap()).unwrap();
+    let authorization_preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{authorization_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(authorization_preview.status(), StatusCode::OK);
+    let authorization_preview = json_body(authorization_preview).await;
+    let authorization_digest = authorization_preview["plan_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(authorization_preview["status"], "approval_required");
+    let authorization_approved = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{authorization_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":authorization_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(authorization_approved.status(), StatusCode::OK);
+
+    let authorization_work_plan = request(
+        &workplans_app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Discovery Authorization disablement during Job handoff"})),
+    )
+    .await;
+    assert_eq!(authorization_work_plan.status(), StatusCode::CREATED);
+    let authorization_work_plan = json_body(authorization_work_plan).await;
+    let authorization_work_plan_id =
+        Uuid::parse_str(authorization_work_plan["id"].as_str().unwrap()).unwrap();
+    let authorization_assignment = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{authorization_work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(authorization_assignment.status(), StatusCode::CREATED);
+    let authorization_target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{authorization_work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(authorization_target.status(), StatusCode::CREATED);
+    let authorization_task = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{authorization_work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":3,
+            "title":"Apply only while Discovery authorization remains enabled",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":authorization_plan_id,"plan_digest":authorization_digest}
+        })),
+    )
+    .await;
+    assert_eq!(authorization_task.status(), StatusCode::CREATED);
+    let authorization_task = json_body(authorization_task).await;
+    let authorization_task_id =
+        Uuid::parse_str(authorization_task["id"].as_str().unwrap()).unwrap();
+    let authorization_planned = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{authorization_work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(authorization_planned.status(), StatusCode::OK);
+    let authorization_planned = json_body(authorization_planned).await;
+    let authorization_started = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{authorization_work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":authorization_planned["version"],"reason":"start the controlled Discovery authorization scenario"})),
+    )
+    .await;
+    assert_eq!(authorization_started.status(), StatusCode::OK);
+    let authorization_enqueued = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{authorization_task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":authorization_task["version"]})),
+    )
+    .await;
+    assert_eq!(authorization_enqueued.status(), StatusCode::ACCEPTED);
+    let authorization_enqueued = json_body(authorization_enqueued).await;
+    let authorization_job_id =
+        Uuid::parse_str(authorization_enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    disable_authorization_armed.store(true, Ordering::SeqCst);
+    let authorization_worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        registry.clone(),
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create Discovery Authorization disablement Job Worker");
+    assert!(matches!(
+        authorization_worker
+            .run_once()
+            .await
+            .expect("execute the Discovery Authorization disablement scenario"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+            if processed == authorization_job_id
+    ));
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ownership_returned.load(Ordering::SeqCst), 0);
+
+    let authorization_enabled: bool = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT enabled FROM discovery_authorizations WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), authorization_id.into()],
+        ))
+        .await
+        .expect("inspect Discovery Authorization after handoff")
+        .expect("Discovery Authorization remains present")
+        .try_get_by("enabled")
+        .expect("decode Discovery Authorization enabled state");
+    assert!(!authorization_enabled);
+    let authorization_boundary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job'",
+            vec![owner.tenant_id.into(), authorization_plan_id.into()],
+        ))
+        .await
+        .expect("read Discovery Authorization external-boundary state")
+        .expect("Discovery Authorization Operation Run exists");
+    assert_eq!(
+        authorization_boundary
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !authorization_boundary
+            .try_get_by::<bool, _>("run_external")
+            .unwrap()
+    );
+    assert_eq!(
+        authorization_boundary
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !authorization_boundary
+            .try_get_by::<bool, _>("attempt_external")
+            .unwrap()
+    );
+    assert_eq!(
+        authorization_boundary
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+    let authorization_remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource owner after Discovery Authorization disablement")
+        .expect("Discovery Authorization Resource owner count row")
+        .try_get_by("count")
+        .expect("decode Discovery Authorization Resource owner count");
+    assert_eq!(authorization_remaining_owners, 0);
+
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE discovery_authorizations SET enabled=true WHERE tenant_id=$1 AND id=$2",
+        vec![owner.tenant_id.into(), authorization_id.into()],
+    ))
+    .await
+    .expect("restore Discovery Authorization for the subsequent Principal scenario");
+
+    // Repeat the same handoff with Principal disablement. The disabled_at
+    // change is committed by the fake Adapter callback only after the Job has
+    // durably handed the complete Resource set to its Operation Run.
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE policy_rules SET effect='allow' WHERE tenant_id=$1 AND id=$2",
+        vec![owner.tenant_id.into(), policy_rule_id.into()],
+    ))
+    .await
+    .expect("restore the Policy grant for the Principal-disablement scenario");
+    let created_principal_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Principal disablement after handoff",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9002}
+        })),
+    )
+    .await;
+    assert_eq!(created_principal_plan.status(), StatusCode::CREATED);
+    let created_principal_plan = json_body(created_principal_plan).await;
+    let principal_plan_id =
+        Uuid::parse_str(created_principal_plan["id"].as_str().unwrap()).unwrap();
+    let principal_preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{principal_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(principal_preview.status(), StatusCode::OK);
+    let principal_preview = json_body(principal_preview).await;
+    let principal_digest = principal_preview["plan_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(principal_preview["status"], "approval_required");
+    let principal_approved = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{principal_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":principal_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(principal_approved.status(), StatusCode::OK);
+
+    let principal_work_plan = request(
+        &workplans_app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Principal disablement during Job handoff"})),
+    )
+    .await;
+    assert_eq!(principal_work_plan.status(), StatusCode::CREATED);
+    let principal_work_plan = json_body(principal_work_plan).await;
+    let principal_work_plan_id =
+        Uuid::parse_str(principal_work_plan["id"].as_str().unwrap()).unwrap();
+    let principal_assignment = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{principal_work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(principal_assignment.status(), StatusCode::CREATED);
+    let principal_target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{principal_work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(principal_target.status(), StatusCode::CREATED);
+    let principal_task = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{principal_work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":3,
+            "title":"Apply the approved Plan after Principal disablement",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":principal_plan_id,"plan_digest":principal_digest}
+        })),
+    )
+    .await;
+    assert_eq!(principal_task.status(), StatusCode::CREATED);
+    let principal_task = json_body(principal_task).await;
+    let principal_task_id = Uuid::parse_str(principal_task["id"].as_str().unwrap()).unwrap();
+    let principal_planned = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{principal_work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(principal_planned.status(), StatusCode::OK);
+    let principal_planned = json_body(principal_planned).await;
+    let principal_started = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{principal_work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":principal_planned["version"],"reason":"start the controlled Principal disablement scenario"})),
+    )
+    .await;
+    assert_eq!(principal_started.status(), StatusCode::OK);
+    let principal_enqueued = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{principal_task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":principal_task["version"]})),
+    )
+    .await;
+    assert_eq!(principal_enqueued.status(), StatusCode::ACCEPTED);
+    let principal_enqueued = json_body(principal_enqueued).await;
+    let principal_job_id = Uuid::parse_str(principal_enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    disable_principal_armed.store(true, Ordering::SeqCst);
+    let principal_worker =
+        crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+            .expect("create Principal disablement Job Worker");
+    assert!(matches!(
+        principal_worker
+            .run_once()
+            .await
+            .expect("execute the Principal disablement scenario"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+            if processed == principal_job_id
+    ));
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ownership_returned.load(Ordering::SeqCst), 0);
+
+    let disabled_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT disabled_at FROM local_users WHERE principal_id=$1",
+            vec![owner.principal_id.into()],
+        ))
+        .await
+        .expect("inspect the initiating Principal after handoff")
+        .expect("initiating LocalUser remains present");
+    let disabled_at: chrono::DateTime<Utc> = disabled_row
+        .try_get_by("disabled_at")
+        .expect("the initiating Principal was disabled after handoff");
+    assert!(disabled_at <= Utc::now());
+
+    let principal_boundary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job'",
+            vec![owner.tenant_id.into(), principal_plan_id.into()],
+        ))
+        .await
+        .expect("read Principal-disablement external-boundary state")
+        .expect("Principal-disablement Operation Run exists");
+    assert_eq!(
+        principal_boundary
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !principal_boundary
+            .try_get_by::<bool, _>("run_external")
+            .unwrap()
+    );
+    assert_eq!(
+        principal_boundary
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !principal_boundary
+            .try_get_by::<bool, _>("attempt_external")
+            .unwrap()
+    );
+    assert_eq!(
+        principal_boundary
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+
+    let principal_remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource owner after Principal disablement")
+        .expect("Principal-disablement Resource owner count row")
+        .try_get_by("count")
+        .expect("decode Principal-disablement Resource owner count");
+    assert_eq!(principal_remaining_owners, 0);
+
+    db.close()
+        .await
+        .expect("close Policy revocation integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn phase2_operations_http_api_integration() {
     let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
         .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
@@ -1378,6 +2254,9 @@ async fn phase2_operations_http_api_integration() {
         verify_calls: verify_calls.clone(),
         rollback_calls: rollback_calls.clone(),
         apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: false,
         rollback_fails: false,
     });
@@ -1842,6 +2721,9 @@ async fn phase2_operations_http_api_integration() {
         verify_calls: Arc::new(AtomicUsize::new(0)),
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: Some(apply_gate.clone()),
+        revoke_policy_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: false,
         rollback_fails: false,
     };
@@ -1954,6 +2836,9 @@ async fn phase2_operations_http_api_integration() {
         verify_calls: Arc::new(AtomicUsize::new(0)),
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: Some(recovery_gate.clone()),
+        revoke_policy_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: false,
         rollback_fails: false,
     };

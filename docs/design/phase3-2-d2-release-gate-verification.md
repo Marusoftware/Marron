@@ -1,6 +1,6 @@
 # Phase 3.2-D.2 — Release Gate Verification
 
-**Date:** 2026-12-08  
+**Date:** 2026-12-09
 **Code baseline:** `main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276` (PR #13 merge).  
 **Verification branch:** `codex/phase3-2-d2-release-gate`.  
 **Decision:** D.2-D remains blocked. The checks below improve confidence in PostgreSQL coordination, but do not establish full multi-Core crash recovery or device-side fencing.
@@ -45,6 +45,14 @@ The current branch HEAD was re-verified with the repository scripts:
 Both scripts used uniquely named disposable PostgreSQL containers bound to loopback. Core startup logs confirmed the Linux Native Adapter was unbound; the process Jobs selected deliberately unregistered Adapter IDs. No device command was possible in these runs. The peer-Recovery test seeds the expired direct Run and its three Resource owner rows directly in the disposable database; it proves that a surviving full Core Recovery Worker reconciles that durable state and that its Job Worker respects the existing Operation owners. It does not prove that a Core process crashed while executing that Run, or that Job and direct Operations acquisition transactions raced.
 
 One initial parallel invocation of the standard suite failed in the unrelated Ansible capability test `ansible_runner_reads_one_selected_host_and_verifies_observed_mtu`. That test passed when run alone and passed again in the subsequent complete standard-suite run. No Adapter implementation was changed for this transient result.
+
+### Additional gate check on 2026-12-09
+
+| Check | Result |
+|---|---|
+| `MARRON_TEST_FILTER=phase3_d2_job_authority_changes_after_handoff_block_external_boundary bash scripts/test-integration.sh` | Passed against a fresh disposable PostgreSQL 18 container. In separate committed Job-to-Operation handoffs, the fake Adapter capability callback revokes the exact global `operations:apply` allow rule, disables the selected Discovery Authorization, and disables the initiating Principal. Each subsequent authority check fails before backup / Apply. Every Job, Attempt, and Operation Run becomes Failed with no external-start marker; Apply / Verify / Rollback are never called and the Resource owner is released. |
+
+The new check proves three precise points in the Job-origin path: an `operations:apply` Policy revocation, Discovery Authorization disablement, and initiating-Principal disablement committed after the durable handoff are observed before the external-effect boundary. The Operations authorization snapshot now refuses a disabled Discovery Authorization during Preview and execution validation. The test does not establish the complete Policy / Approval matrix, target-retargeting race through Job execution, `config_change_allowed` revocation, or races while waiting for SQL / Resource locks.
 
 ## 3. Gate coverage
 
@@ -110,11 +118,13 @@ The SIGKILL in the full-Core script occurred while Core A had no active Job or O
 - The D.2-C service path rechecks requester state, relevant Policy, Plan digest and Preview, separate human Approval, Discovery Authorization target binding, Effective Protection, Maintenance path, Job / Run leases, and the complete owner set before the external boundary.
 - The Operations API integration test changes a Discovery Authorization target after Preview / Approval and confirms Apply, Verify, or Rollback does not reach the Adapter while the target fingerprint differs.
 - Maintenance lifecycle integration covers scheduled start, active Protection, handover, end confirmation, and Protection release. WorkPlan / Protection integration checks owner conflicts and release behavior.
+- `phase3_d2_job_authority_changes_after_handoff_block_external_boundary` separately revokes the exact global `operations:apply` allow rule, disables the selected Discovery Authorization, and disables the initiating Principal after each Job-to-Run handoff has committed and during the subsequent capability phase. Each authority validation rejects the Job before backup or Apply; each Job / Attempt / Run is Failed without an external-start marker, no Apply / Verify / Rollback Adapter method runs, and the complete Resource owner set is released. `authorization_target_snapshot` now rechecks the persisted `enabled` flag at Preview and execution validation.
 
 **Not verified as a complete Job-execution race matrix:**
 
 - Disabling the initiating Principal immediately before the Job's external-effect marker.
-- Mutating or revoking the exact Policy grants while a Job waits between handoff and external dispatch.
+- Policy changes are covered for one global `operations:apply` grant after handoff. Resource-scoped Policy, backup / verify / rollback grants, Approval expiry, and Policy mutation while an execution transaction waits for SQL / Resource locks remain unverified.
+- Discovery Authorization disablement after handoff is covered for the Job-origin execution path. Retargeting the Authorization during that path and a `config_change_allowed` transition from true to false still need separate race tests.
 - Disabling or changing Discovery Authorization scope immediately before dispatch through the Job-originated path.
 - Maintenance start / resume racing a Job-origin Apply across independent Core processes for the same Resource set.
 - Preview expiry and a changed Plan digest racing an already running Job phase, plus an explicit test that an old Approval cannot authorize the changed digest through this path.
@@ -163,7 +173,7 @@ Before enabling a production mutating Job Handler, close these items with integr
 1. Actual Core startup, Job-versus-Job claim arbitration, peer-Core Recovery of an expired direct Run fixture, and Job rejection against its existing three-Resource Operation owner set now have full-Core evidence. Still race direct Operations acquisition against Job acquisition, distinct Job owners, and multiple Resource acquisition sets across full Core processes.
 2. Add Core stop / restart tests for a real active Job or Operation Run at each Job claim, Job-to-Run handoff, external-marker commit, Adapter execution, result-save, Verify, and Rollback checkpoint. The current peer-Recovery fixture does not kill a Core during a real operation. Assert complete owner retention or complete safe return, no duplicate phase execution, and no uncertain replay.
 3. Race live lease renewal against peer-Core Recovery, including delayed SQL, stale Workers, and partial service failure.
-4. Exercise Principal disablement, Policy mutation / revocation, Approval expiry, Plan digest change, Preview invalidation, Discovery Authorization disablement / retargeting, and Maintenance start / resume at the Job-originated external-effect boundary.
+4. Exercise Approval expiry, Plan digest change, Preview invalidation, Discovery Authorization retargeting / `config_change_allowed` revocation, and Maintenance start / resume at the Job-originated external-effect boundary. Global `operations:apply` Policy revocation, Discovery Authorization disablement, and initiating-Principal disablement after handoff are now verified; Resource-scoped and other phase grants plus lock-wait races remain open.
 5. Race peer-Core Recovery with `ConfirmNotApplied`, `ConfirmSucceeded`, and `ConfirmFailed`; fault-inject partial multi-Resource release and Core stop during Resolution / Audit / Outbox commit.
 6. Define and verify an enforced Adapter / endpoint fencing contract for each future mutating Adapter. Until the endpoint rejects stale Generations and supports reconciliation, keep uncertain command outcomes Indeterminate and require human reconciliation; do not describe database fencing as device fencing.
 

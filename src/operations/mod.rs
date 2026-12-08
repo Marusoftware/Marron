@@ -895,6 +895,7 @@ struct AuthorizationTargetRow {
     resource_id: Uuid,
     adapter_id: String,
     target: JsonValue,
+    enabled: bool,
 }
 
 struct AuthorizationTargetSnapshot {
@@ -923,7 +924,7 @@ async fn authorization_target_snapshot(
         }
         let row: Option<AuthorizationTargetRow> = fetch_one(
             db,
-            "SELECT resource_id, adapter_id, target FROM discovery_authorizations \
+            "SELECT resource_id, adapter_id, target, enabled FROM discovery_authorizations \
              WHERE tenant_id = $1 AND id = $2 AND resource_id = $3",
             vec![
                 tenant_id.into(),
@@ -940,6 +941,11 @@ async fn authorization_target_snapshot(
         if row.resource_id != *resource_id || row.adapter_id != adapter_id {
             return Err(OperationsError::Conflict(
                 "a selected Discovery authorization belongs to a different Resource or Adapter",
+            ));
+        }
+        if !row.enabled {
+            return Err(OperationsError::Conflict(
+                "a selected Discovery authorization was disabled before Operations execution",
             ));
         }
         let fingerprint = json_digest(&json!({
