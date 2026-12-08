@@ -272,6 +272,101 @@ async fn json_body(response: Response) -> Value {
     serde_json::from_slice(&bytes).expect("decode Operations API JSON response")
 }
 
+async fn enqueue_operation_job(
+    workplans_app: &Router,
+    owner: &Identity,
+    resource_id: Uuid,
+    operation_plan_id: Uuid,
+    plan_digest: &str,
+    title: &str,
+) -> Uuid {
+    let work_plan = request(
+        workplans_app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":title})),
+    )
+    .await;
+    assert_eq!(work_plan.status(), StatusCode::CREATED);
+    let work_plan = json_body(work_plan).await;
+    let work_plan_id = Uuid::parse_str(work_plan["id"].as_str().unwrap()).unwrap();
+    let assignment = request(
+        workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":1,
+            "principal_id":owner.principal_id,
+            "assignment_kind":"responsible"
+        })),
+    )
+    .await;
+    assert_eq!(assignment.status(), StatusCode::CREATED);
+    let target = request(
+        workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(target.status(), StatusCode::CREATED);
+    let task = request(
+        workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":3,
+            "title":"Execute the approved Operation Plan",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":operation_plan_id,"plan_digest":plan_digest}
+        })),
+    )
+    .await;
+    assert_eq!(task.status(), StatusCode::CREATED);
+    let task = json_body(task).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let planned = request(
+        workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":planned["version"],
+            "reason":"start the controlled Operation Plan Job scenario"
+        })),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let enqueued = request(
+        workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued = json_body(enqueued).await;
+    Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap()
+}
+
 #[derive(Clone)]
 struct FakeOperationsBridge {
     db: sea_orm::DatabaseConnection,
@@ -280,6 +375,16 @@ struct FakeOperationsBridge {
     rollback_calls: Arc<AtomicUsize>,
     apply_gate: Option<Arc<ApplyGate>>,
     revoke_policy_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
+    revoke_resource_policy_before_next_capabilities:
+        Option<(Uuid, Uuid, Arc<std::sync::atomic::AtomicBool>)>,
+    expire_plan_before_next_capabilities: Option<(
+        Arc<std::sync::Mutex<Option<Uuid>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    change_plan_digest_before_next_capabilities: Option<(
+        Arc<std::sync::Mutex<Option<Uuid>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
     disable_principal_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
     disable_discovery_authorization_before_next_capabilities:
         Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
@@ -333,6 +438,69 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
             if updated.rows_affected() != 1 {
                 return Err(AdapterError::Failed(
                     "test Policy revocation did not update exactly one rule".into(),
+                ));
+            }
+        }
+        if let Some((policy_rule_id, resource_id, armed)) =
+            &self.revoke_resource_policy_before_next_capabilities
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let updated = self
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE policy_rules SET effect='deny' WHERE tenant_id=$1 AND id=$2 AND resource_id=$3 AND action='operations:apply'",
+                    vec![tenant_id.into(), (*policy_rule_id).into(), (*resource_id).into()],
+                ))
+                .await
+                .map_err(|error| AdapterError::Failed(error.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(AdapterError::Failed(
+                    "test Resource-scoped Policy revocation did not update exactly one rule".into(),
+                ));
+            }
+        }
+        if let Some((plan_id, armed)) = &self.expire_plan_before_next_capabilities
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let plan_id = plan_id
+                .lock()
+                .expect("lock the configured Plan expiry target")
+                .ok_or_else(|| AdapterError::Failed("test Plan expiry target is missing".into()))?;
+            let updated = self
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE operation_plans SET expires_at=clock_timestamp()-interval '1 second' WHERE tenant_id=$1 AND id=$2",
+                    vec![tenant_id.into(), plan_id.into()],
+                ))
+                .await
+                .map_err(|error| AdapterError::Failed(error.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(AdapterError::Failed(
+                    "test Plan expiry mutation did not update exactly one row".into(),
+                ));
+            }
+        }
+        if let Some((plan_id, armed)) = &self.change_plan_digest_before_next_capabilities
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let plan_id = plan_id
+                .lock()
+                .expect("lock the configured Plan digest target")
+                .ok_or_else(|| AdapterError::Failed("test Plan digest target is missing".into()))?;
+            let updated = self
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE operation_plans SET plan_digest=CASE WHEN plan_digest=repeat('0',64) THEN repeat('1',64) ELSE repeat('0',64) END WHERE tenant_id=$1 AND id=$2",
+                    vec![tenant_id.into(), plan_id.into()],
+                ))
+                .await
+                .map_err(|error| AdapterError::Failed(error.to_string()))?;
+            if updated.rows_affected() != 1 {
+                return Err(AdapterError::Failed(
+                    "test Plan digest mutation did not update exactly one row".into(),
                 ));
             }
         }
@@ -978,6 +1146,9 @@ async fn phase3_job_operations_atomic_handoff_integration() {
             release: Notify::new(),
         })),
         revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: true,
@@ -1454,7 +1625,7 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
     .await
     .expect("create target-bound Discovery authorization");
 
-    let policy_rule_id: Uuid = db
+    let mut policy_rule_id: Uuid = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT id FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND action='operations:apply' AND resource_id IS NULL AND effect='allow' ORDER BY created_at LIMIT 1",
@@ -1465,7 +1636,24 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         .expect("Apply Policy grant exists")
         .try_get_by("id")
         .expect("decode Apply Policy rule ID");
+    let scoped_policy_rule = auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: owner.principal_id,
+            resource_id: Some(resource_id),
+            action: "operations:apply".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant Resource-scoped Apply for the scoped Policy scenario");
     let revoke_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scoped_revoke_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let expire_plan_target = Arc::new(std::sync::Mutex::new(None));
+    let expire_plan_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let change_plan_digest_target = Arc::new(std::sync::Mutex::new(None));
+    let change_plan_digest_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let disable_principal_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let disable_authorization_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bridge = Arc::new(FakeOperationsBridge {
@@ -1475,6 +1663,19 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: None,
         revoke_policy_before_next_capabilities: Some((policy_rule_id, revoke_armed.clone())),
+        revoke_resource_policy_before_next_capabilities: Some((
+            scoped_policy_rule.id,
+            resource_id,
+            scoped_revoke_armed.clone(),
+        )),
+        expire_plan_before_next_capabilities: Some((
+            expire_plan_target.clone(),
+            expire_plan_armed.clone(),
+        )),
+        change_plan_digest_before_next_capabilities: Some((
+            change_plan_digest_target.clone(),
+            change_plan_digest_armed.clone(),
+        )),
         disable_principal_before_next_capabilities: Some((
             owner.principal_id,
             disable_principal_armed.clone(),
@@ -1733,6 +1934,597 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
         external_audits, 0,
         "Policy revocation must stop before the external boundary"
     );
+
+    // Remove the global Apply grant. A Resource-scoped allow alone must
+    // authorize this Resource, but must not authorize a tenant-wide check.
+    assert!(
+        auth::delete_policy_rule(&db, owner.tenant_id, policy_rule_id)
+            .await
+            .expect("remove the global Apply Policy grant")
+    );
+    assert!(
+        auth::authorize_principal(
+            &db,
+            owner.tenant_id,
+            owner.principal_id,
+            "user",
+            false,
+            "operations:apply",
+            Some(resource_id),
+        )
+        .await
+        .expect("evaluate the Resource-scoped Apply grant"),
+        "a matching Resource-scoped allow must authorize its Resource"
+    );
+    assert!(
+        !auth::authorize_principal(
+            &db,
+            owner.tenant_id,
+            owner.principal_id,
+            "user",
+            false,
+            "operations:apply",
+            None,
+        )
+        .await
+        .expect("evaluate Apply without a Resource scope"),
+        "a Resource-scoped allow must not become a tenant-wide grant"
+    );
+
+    let scoped_plan_response = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Resource-scoped Apply grant revocation boundary",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9010}
+        })),
+    )
+    .await;
+    assert_eq!(scoped_plan_response.status(), StatusCode::CREATED);
+    let scoped_plan_response = json_body(scoped_plan_response).await;
+    let scoped_plan_id = Uuid::parse_str(scoped_plan_response["id"].as_str().unwrap()).unwrap();
+    let scoped_preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{scoped_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(scoped_preview.status(), StatusCode::OK);
+    let scoped_preview = json_body(scoped_preview).await;
+    let scoped_digest = scoped_preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(scoped_preview["status"], "approval_required");
+    let scoped_approval = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{scoped_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":scoped_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(scoped_approval.status(), StatusCode::OK);
+
+    let scoped_work_plan = request(
+        &workplans_app,
+        Method::POST,
+        "/api/v1/work-plans",
+        Some(&owner.token),
+        Some(json!({"title":"Resource-scoped Policy changes after handoff"})),
+    )
+    .await;
+    assert_eq!(scoped_work_plan.status(), StatusCode::CREATED);
+    let scoped_work_plan = json_body(scoped_work_plan).await;
+    let scoped_work_plan_id = Uuid::parse_str(scoped_work_plan["id"].as_str().unwrap()).unwrap();
+    let scoped_assignment = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_work_plan_id}/assignments"),
+        Some(&owner.token),
+        Some(json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"})),
+    )
+    .await;
+    assert_eq!(scoped_assignment.status(), StatusCode::CREATED);
+    let scoped_target = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_work_plan_id}/targets"),
+        Some(&owner.token),
+        Some(json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"})),
+    )
+    .await;
+    assert_eq!(scoped_target.status(), StatusCode::CREATED);
+    let scoped_task = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":3,
+            "title":"Apply the Plan using only its Resource-scoped grant",
+            "task_type":"automated",
+            "task_kind":"general",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":scoped_plan_id,"plan_digest":scoped_digest}
+        })),
+    )
+    .await;
+    assert_eq!(scoped_task.status(), StatusCode::CREATED);
+    let scoped_task = json_body(scoped_task).await;
+    let scoped_task_id = Uuid::parse_str(scoped_task["id"].as_str().unwrap()).unwrap();
+    let scoped_work_plan_plan = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":4})),
+    )
+    .await;
+    assert_eq!(scoped_work_plan_plan.status(), StatusCode::OK);
+    let scoped_work_plan_plan = json_body(scoped_work_plan_plan).await;
+    let scoped_work_plan_start = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{scoped_work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({"expected_version":scoped_work_plan_plan["version"],"reason":"start the Resource-scoped Policy boundary scenario"})),
+    )
+    .await;
+    assert_eq!(scoped_work_plan_start.status(), StatusCode::OK);
+    let scoped_enqueued = request(
+        &workplans_app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{scoped_task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":scoped_task["version"]})),
+    )
+    .await;
+    assert_eq!(scoped_enqueued.status(), StatusCode::ACCEPTED);
+    let scoped_enqueued = json_body(scoped_enqueued).await;
+    let scoped_job_id = Uuid::parse_str(scoped_enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    // The Resource-scoped allow passed the durable handoff checks. Revoke it
+    // from the fake Adapter capability callback after handoff; the external
+    // boundary must evaluate the same Resource scope again and fail closed.
+    scoped_revoke_armed.store(true, Ordering::SeqCst);
+    let scoped_worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        registry.clone(),
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create Resource-scoped Policy Job Worker");
+    assert!(matches!(
+        scoped_worker
+            .run_once()
+            .await
+            .expect("execute the Resource-scoped Policy scenario"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+            if processed == scoped_job_id
+    ));
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ownership_returned.load(Ordering::SeqCst), 0);
+
+    let scoped_effect: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT effect FROM policy_rules WHERE tenant_id=$1 AND id=$2 AND resource_id=$3",
+            vec![
+                owner.tenant_id.into(),
+                scoped_policy_rule.id.into(),
+                resource_id.into(),
+            ],
+        ))
+        .await
+        .expect("read the revoked Resource-scoped Policy rule")
+        .expect("Resource-scoped Policy rule remains present")
+        .try_get_by("effect")
+        .expect("decode Resource-scoped Policy effect");
+    assert_eq!(scoped_effect, "deny");
+    let scoped_boundary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job'",
+            vec![owner.tenant_id.into(), scoped_plan_id.into()],
+        ))
+        .await
+        .expect("read Resource-scoped Policy handoff and external-boundary state")
+        .expect("Resource-scoped Policy Operation Run exists after handoff");
+    assert_eq!(
+        scoped_boundary
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !scoped_boundary
+            .try_get_by::<bool, _>("run_external")
+            .unwrap()
+    );
+    assert_eq!(
+        scoped_boundary
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !scoped_boundary
+            .try_get_by::<bool, _>("attempt_external")
+            .unwrap()
+    );
+    assert_eq!(
+        scoped_boundary
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+    let scoped_remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource owner after scoped Policy rejection")
+        .expect("Resource-scoped owner count row")
+        .try_get_by("count")
+        .expect("decode Resource-scoped owner count");
+    assert_eq!(scoped_remaining_owners, 0);
+
+    // A scoped deny overrides a global allow for this Resource, while the
+    // same global grant remains valid for a tenant-wide Policy query.
+    let restored_global_policy = auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: owner.principal_id,
+            resource_id: None,
+            action: "operations:apply".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("restore a global Apply Policy grant");
+    policy_rule_id = restored_global_policy.id;
+    assert!(
+        !auth::authorize_principal(
+            &db,
+            owner.tenant_id,
+            owner.principal_id,
+            "user",
+            false,
+            "operations:apply",
+            Some(resource_id),
+        )
+        .await
+        .expect("evaluate scoped deny against global allow"),
+        "a Resource-scoped deny must override a matching global allow"
+    );
+    assert!(
+        auth::authorize_principal(
+            &db,
+            owner.tenant_id,
+            owner.principal_id,
+            "user",
+            false,
+            "operations:apply",
+            None,
+        )
+        .await
+        .expect("evaluate the global Apply grant without a Resource scope"),
+        "a Resource-scoped deny must not deny a tenant-wide query"
+    );
+    assert!(
+        auth::delete_policy_rule(&db, owner.tenant_id, scoped_policy_rule.id)
+            .await
+            .expect("remove the scoped deny before the remaining scenarios")
+    );
+
+    // Approval has no separate expiry timestamp. Its usability follows the
+    // digest-bound Preview expiry, which must be checked again after handoff.
+    let expiry_plan_response = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Preview expiry after Job handoff",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9020}
+        })),
+    )
+    .await;
+    assert_eq!(expiry_plan_response.status(), StatusCode::CREATED);
+    let expiry_plan_response = json_body(expiry_plan_response).await;
+    let expiry_plan_id = Uuid::parse_str(expiry_plan_response["id"].as_str().unwrap()).unwrap();
+    let expiry_preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{expiry_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(expiry_preview.status(), StatusCode::OK);
+    let expiry_preview = json_body(expiry_preview).await;
+    let expiry_digest = expiry_preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(expiry_preview["status"], "approval_required");
+    let expiry_approval = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{expiry_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":expiry_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(expiry_approval.status(), StatusCode::OK);
+    let expiry_job_id = enqueue_operation_job(
+        &workplans_app,
+        &owner,
+        resource_id,
+        expiry_plan_id,
+        &expiry_digest,
+        "Expire an approved Preview after Job handoff",
+    )
+    .await;
+    *expire_plan_target
+        .lock()
+        .expect("set the Plan whose Preview expires") = Some(expiry_plan_id);
+    expire_plan_armed.store(true, Ordering::SeqCst);
+    let expiry_worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        registry.clone(),
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create Preview expiry Job Worker");
+    assert!(matches!(
+        expiry_worker
+            .run_once()
+            .await
+            .expect("execute the Preview expiry scenario"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+            if processed == expiry_job_id
+    ));
+    let expired_plan = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT expires_at<=clock_timestamp() AS expired,status FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), expiry_plan_id.into()],
+        ))
+        .await
+        .expect("inspect the expired Operation Plan Preview")
+        .expect("expired Operation Plan row");
+    let is_expired: bool = expired_plan
+        .try_get_by("expired")
+        .expect("read expired Preview flag");
+    let plan_status: String = expired_plan
+        .try_get_by("status")
+        .expect("read Plan state after Preview expiry");
+    assert!(is_expired, "the test must expire the persisted Preview");
+    assert_eq!(plan_status, "failed");
+    let expiry_boundary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job'",
+            vec![owner.tenant_id.into(), expiry_plan_id.into()],
+        ))
+        .await
+        .expect("inspect expired Preview Job handoff state")
+        .expect("expired Preview Operation Run exists");
+    assert_eq!(
+        expiry_boundary
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !expiry_boundary
+            .try_get_by::<bool, _>("run_external")
+            .unwrap()
+    );
+    assert_eq!(
+        expiry_boundary
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !expiry_boundary
+            .try_get_by::<bool, _>("attempt_external")
+            .unwrap()
+    );
+    assert_eq!(
+        expiry_boundary
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+    let expiry_remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource ownership after Preview expiry rejection")
+        .expect("Preview expiry Resource owner count row")
+        .try_get_by("count")
+        .expect("decode Preview expiry Resource owner count");
+    assert_eq!(expiry_remaining_owners, 0);
+
+    // Change the persisted Plan digest after handoff while leaving the old
+    // digest-bound Approval row intact. The external boundary must reject the
+    // stale Approval and must not dispatch Apply.
+    let digest_plan_response = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Plan digest change after Job handoff",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9030}
+        })),
+    )
+    .await;
+    assert_eq!(digest_plan_response.status(), StatusCode::CREATED);
+    let digest_plan_response = json_body(digest_plan_response).await;
+    let digest_plan_id = Uuid::parse_str(digest_plan_response["id"].as_str().unwrap()).unwrap();
+    let digest_preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{digest_plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(digest_preview.status(), StatusCode::OK);
+    let digest_preview = json_body(digest_preview).await;
+    let original_plan_digest = digest_preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(digest_preview["status"], "approval_required");
+    let digest_approval = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{digest_plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":original_plan_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(digest_approval.status(), StatusCode::OK);
+    let digest_job_id = enqueue_operation_job(
+        &workplans_app,
+        &owner,
+        resource_id,
+        digest_plan_id,
+        &original_plan_digest,
+        "Change an approved Plan digest after Job handoff",
+    )
+    .await;
+    *change_plan_digest_target
+        .lock()
+        .expect("set the Plan whose digest changes") = Some(digest_plan_id);
+    change_plan_digest_armed.store(true, Ordering::SeqCst);
+    let digest_worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        registry.clone(),
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create Plan digest change Job Worker");
+    assert!(matches!(
+        digest_worker
+            .run_once()
+            .await
+            .expect("execute the Plan digest change scenario"),
+        crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+            if processed == digest_job_id
+    ));
+    let digest_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT plan_digest,status FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), digest_plan_id.into()],
+        ))
+        .await
+        .expect("inspect changed Plan digest")
+        .expect("changed Plan row");
+    let changed_plan_digest: String = digest_state
+        .try_get_by("plan_digest")
+        .expect("read changed Plan digest");
+    let changed_plan_status: String = digest_state
+        .try_get_by("status")
+        .expect("read Plan state after digest change");
+    assert_ne!(changed_plan_digest, original_plan_digest);
+    assert_eq!(changed_plan_status, "failed");
+    let old_approval_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_approvals WHERE tenant_id=$1 AND plan_id=$2 AND plan_digest=$3 AND decision='approved'",
+            vec![owner.tenant_id.into(), digest_plan_id.into(), original_plan_digest.into()],
+        ))
+        .await
+        .expect("inspect the old Approval bound to the original digest")
+        .expect("old Approval count row")
+        .try_get_by("count")
+        .expect("decode old Approval count");
+    assert_eq!(old_approval_count, 1);
+    let digest_boundary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job'",
+            vec![owner.tenant_id.into(), digest_plan_id.into()],
+        ))
+        .await
+        .expect("inspect Plan digest Job handoff state")
+        .expect("Plan digest Operation Run exists");
+    assert_eq!(
+        digest_boundary
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !digest_boundary
+            .try_get_by::<bool, _>("run_external")
+            .unwrap()
+    );
+    assert_eq!(
+        digest_boundary
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert!(
+        !digest_boundary
+            .try_get_by::<bool, _>("attempt_external")
+            .unwrap()
+    );
+    assert_eq!(
+        digest_boundary
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+    let digest_remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource ownership after Plan digest rejection")
+        .expect("Plan digest Resource owner count row")
+        .try_get_by("count")
+        .expect("decode Plan digest Resource owner count");
+    assert_eq!(digest_remaining_owners, 0);
 
     // Disable the selected Discovery Authorization after another durable
     // handoff. A current Resource / Adapter / target fingerprint alone is
@@ -2255,6 +3047,9 @@ async fn phase2_operations_http_api_integration() {
         rollback_calls: rollback_calls.clone(),
         apply_gate: None,
         revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: false,
@@ -2722,6 +3517,9 @@ async fn phase2_operations_http_api_integration() {
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: Some(apply_gate.clone()),
         revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: false,
@@ -2837,6 +3635,9 @@ async fn phase2_operations_http_api_integration() {
         rollback_calls: Arc::new(AtomicUsize::new(0)),
         apply_gate: Some(recovery_gate.clone()),
         revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
         verify_fails: false,
