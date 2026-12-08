@@ -1116,6 +1116,71 @@ async fn phase3_job_operations_atomic_handoff_integration() {
         .await
         .expect("create Job Operations target Resource");
     }
+    // Verify that each Job phase can rely on Resource-scoped grants. Remove
+    // the requester's global grants for pre-change backup, Verify, and
+    // Rollback, then grant those actions separately on both target Resources.
+    let removed_global_phase_grants = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND resource_id IS NULL AND action IN ('devices:backup','operations:verify','operations:rollback') AND effect='allow'",
+            vec![owner.tenant_id.into(), owner.principal_id.into()],
+        ))
+        .await
+        .expect("remove global backup, Verify, and Rollback grants");
+    assert_eq!(
+        removed_global_phase_grants.rows_affected(),
+        3,
+        "the test must remove one global Allow rule for each phase-specific action"
+    );
+    for resource_id in &resource_ids {
+        for action in ["devices:backup", "operations:verify", "operations:rollback"] {
+            auth::create_policy_rule(
+                &db,
+                owner.tenant_id,
+                CreatePolicyRule {
+                    principal_id: owner.principal_id,
+                    resource_id: Some(*resource_id),
+                    action: action.into(),
+                    effect: "allow".into(),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("grant Resource-scoped {action} for {resource_id}: {error}")
+            });
+            assert!(
+                auth::authorize_principal(
+                    &db,
+                    owner.tenant_id,
+                    owner.principal_id,
+                    "user",
+                    false,
+                    action,
+                    Some(*resource_id),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("evaluate Resource-scoped {action}: {error}")),
+                "Resource-scoped {action} must authorize its matching Resource"
+            );
+        }
+    }
+    for action in ["devices:backup", "operations:verify", "operations:rollback"] {
+        assert!(
+            !auth::authorize_principal(
+                &db,
+                owner.tenant_id,
+                owner.principal_id,
+                "user",
+                false,
+                action,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("evaluate tenant-wide {action}: {error}")),
+            "Resource-scoped {action} must not create a tenant-wide grant"
+        );
+    }
+
     let source_id = Uuid::new_v4();
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
