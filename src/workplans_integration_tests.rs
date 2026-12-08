@@ -3283,3 +3283,328 @@ async fn phase3_d2_real_core_processes_claim_shared_job_once() {
         "the external-boundary marker must leave the owner Indeterminate until human resolution"
     );
 }
+
+/// Run while the full Core process test script has stopped Core A and left
+/// Core B alive. A seeded expired direct Operation Run owns three Resources;
+/// Core B's real Recovery Worker must retain the complete set as Indeterminate,
+/// while its real Job Worker rejects a Job targeting one of those Resources
+/// before writing the Job external-effect marker.
+#[tokio::test]
+#[ignore = "requires a surviving full Marron Core process and disposable PostgreSQL"]
+async fn phase3_d2_full_core_recovery_worker_fences_job_and_retains_owner_set() {
+    use std::time::{Duration, Instant};
+
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable Core-process test database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect shared Core-process test PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("ensure the shared Core-process schema is current");
+
+    let owner = create_identity(&db, None, "full-core-operation-recovery").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:task_start",
+            "jobs:read",
+            "jobs:execute",
+        ],
+    )
+    .await;
+
+    let resource_ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for (index, resource_id) in resource_ids.iter().enumerate() {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server',$3)",
+            vec![
+                (*resource_id).into(),
+                owner.tenant_id.into(),
+                format!("full-core-operation-recovery-{index}").into(),
+            ],
+        ))
+        .await
+        .expect("create isolated Operation Resource");
+    }
+
+    // Prepare the WorkPlan before reserving the direct Operation owner. The
+    // actual Job execution is performed by the surviving Core process below.
+    let mut registry = crate::jobs::JobRegistry::new();
+    let bridge: std::sync::Arc<dyn crate::operations::adapter::OperationsAdapterBridge> =
+        std::sync::Arc::new(crate::operations::adapter::UnavailableOperationsAdapterBridge);
+    crate::job_handlers::register_production_handlers(&mut registry, db.clone(), bridge)
+        .expect("register the production read-only Job handler for enqueue validation");
+    let app = workplans_httpapi::router_with_registry(db.clone(), registry);
+    let (work_plan_id, work_plan_version) = create_targeted_work_plan(
+        &app,
+        &owner,
+        resource_ids[0],
+        "full Core Job versus expired Operation owner",
+    )
+    .await;
+
+    let task_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version,
+            "title":"read-only collection blocked by direct Operation ownership",
+            "task_type":"automated",
+            "task_kind":"resource.state.collect",
+            "ordinal":1,
+            "task_payload":{
+                "adapter_id":"missing-core-operation-test-adapter",
+                "target":{"test_only":true}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(task_response.status(), StatusCode::CREATED);
+    let task = json_body(task_response).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+
+    let planned = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":work_plan_version + 1})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":planned["version"],
+            "reason":"verify peer-Core Recovery and Resource ownership fencing"
+        })),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+
+    // Seed the durable shape of a direct Operation Run that crossed the
+    // external boundary and whose Core owner has disappeared. The test does
+    // not call recover_expired_runs; only the surviving Core Recovery Worker
+    // is allowed to transition this Run.
+    let plan_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+    let lease_owner = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO operation_plans (id,tenant_id,title,operation,adapter_id,status,requested_by_principal_id,desired_state) \
+         VALUES ($1,$2,'full Core Recovery fixture','configure-interface','release-gate-test','applying',$3,'{}'::jsonb)",
+        vec![plan_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("insert direct Operation Plan fixture");
+    for resource_id in resource_ids {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO operation_plan_resources (tenant_id,plan_id,resource_id) VALUES ($1,$2,$3)",
+            vec![owner.tenant_id.into(), plan_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("bind the complete three-Resource Operation target set");
+    }
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,status,started_by_principal_id,lease_owner,lease_generation,lease_until,external_started_at) \
+         VALUES ($1,$2,$3,'apply','running',$4,$5,1,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '3 seconds')",
+        vec![
+            run_id.into(),
+            owner.tenant_id.into(),
+            plan_id.into(),
+            owner.principal_id.into(),
+            lease_owner.into(),
+        ],
+    ))
+    .await
+    .expect("insert expired externally-started Operation Run fixture");
+    for resource_id in resource_ids {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resource_execution_ownerships \
+             (tenant_id,resource_id,owner_kind,operation_plan_id,operation_run_id,ownership_generation,state,acquired_at,heartbeat_at,lease_expires_at) \
+             VALUES ($1,$2,'operation',$3,$4,resource_execution_next_generation($1,$2),'active',clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '15 minutes')",
+            vec![
+                owner.tenant_id.into(),
+                resource_id.into(),
+                plan_id.into(),
+                run_id.into(),
+            ],
+        ))
+        .await
+        .expect("seed one active Operation owner for each target Resource");
+    }
+
+    let enqueued = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued = json_body(enqueued).await;
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    // The real Worker must fail closed at Resource acquisition. No Adapter is
+    // called and the Job Attempt must not cross its own external-effect marker.
+    let job_deadline = Instant::now() + Duration::from_secs(20);
+    let blocked_job = loop {
+        let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+            .await
+            .expect("read Job handled by the surviving Core")
+            .expect("enqueued Job remains present");
+        if matches!(
+            job.status.as_str(),
+            "failed" | "succeeded" | "indeterminate"
+        ) {
+            break job;
+        }
+        assert!(
+            Instant::now() < job_deadline,
+            "the surviving Core did not process the queued Job; last status was {}",
+            job.status
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(blocked_job.status, "failed");
+    assert_eq!(blocked_job.attempts, 1);
+    let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("read blocked Job Attempt");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "failed");
+    assert!(
+        attempts[0].external_started_at.is_none(),
+        "the Job must be rejected before its external-effect marker"
+    );
+    assert_eq!(
+        attempts[0].error_code.as_deref(),
+        Some("resource_execution_guard_rejected")
+    );
+
+    // Both the Core Recovery Worker and Job Worker are live in the peer
+    // process. Wait for its 15-second Recovery interval rather than invoking
+    // Recovery in this test process.
+    let recovery_deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let run = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND id=$3",
+                vec![owner.tenant_id.into(), plan_id.into(), run_id.into()],
+            ))
+            .await
+            .expect("read Operation Run after peer-Core Recovery");
+        let status = run.as_ref().map(|row| {
+            row.try_get_by::<String, _>("status")
+                .expect("read Run status")
+        });
+        if status.as_deref() == Some("indeterminate") {
+            break;
+        }
+        assert!(
+            Instant::now() < recovery_deadline,
+            "the surviving Core Recovery Worker did not recover the expired Run; status={status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let owner_summary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS total, \
+                    count(*) FILTER (WHERE state='indeterminate' AND lease_expires_at='infinity'::timestamptz)::bigint AS fenced, \
+                    count(DISTINCT resource_id)::bigint AS resources, \
+                    count(*) FILTER (WHERE ownership_generation > 0)::bigint AS valid_generations \
+             FROM resource_execution_ownerships WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3",
+            vec![owner.tenant_id.into(), plan_id.into(), run_id.into()],
+        ))
+        .await
+        .expect("inspect complete peer-Recovery owner set")
+        .expect("read owner summary");
+    let total = owner_summary
+        .try_get_by::<i64, _>("total")
+        .expect("read owner count");
+    let fenced = owner_summary
+        .try_get_by::<i64, _>("fenced")
+        .expect("read fenced owner count");
+    let resources = owner_summary
+        .try_get_by::<i64, _>("resources")
+        .expect("read distinct Resource count");
+    let valid_generations = owner_summary
+        .try_get_by::<i64, _>("valid_generations")
+        .expect("read positive ownership Generation count");
+    assert_eq!(total, 3, "Recovery must retain all three Resource owners");
+    assert_eq!(
+        fenced, 3,
+        "every retained Resource owner must be Indeterminate and infinite"
+    );
+    assert_eq!(
+        resources, 3,
+        "the full Resource target set must remain present"
+    );
+    assert_eq!(
+        valid_generations, 3,
+        "every Resource owner must retain a positive per-Resource Generation"
+    );
+
+    let recovery_audits = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM audit_events \
+             WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_recovered' AND metadata::text LIKE '%' || $2 || '%'",
+            vec![owner.tenant_id.into(), run_id.to_string().into()],
+        ))
+        .await
+        .expect("inspect Recovery Audit event")
+        .expect("read Recovery Audit count")
+        .try_get_by::<i64, _>("count")
+        .expect("decode Recovery Audit count");
+    assert_eq!(
+        recovery_audits, 1,
+        "one atomic Recovery Audit must identify the Run"
+    );
+
+    let stable_job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+        .await
+        .expect("re-read blocked Job after Recovery")
+        .expect("blocked Job remains present");
+    assert_eq!(stable_job.status, "failed");
+    assert_eq!(
+        stable_job.attempts, 1,
+        "the blocked Job must not be replayed"
+    );
+    let stable_attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("confirm no second Job Attempt was created");
+    assert_eq!(stable_attempts.len(), 1);
+    assert!(stable_attempts[0].external_started_at.is_none());
+
+    db.close()
+        .await
+        .expect("close full-Core Recovery integration database connection");
+}

@@ -20,7 +20,7 @@ The PostgreSQL integration script created and removed its own disposable `postgr
 | `cargo fmt --all` | Passed |
 | `cargo check --all-targets --locked` | Passed |
 | `cargo clippy --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --all-targets --locked` | 63 passed, 0 failed, 26 ignored |
+| `cargo test --all-targets --locked` | 63 passed, 0 failed, 27 ignored (one additional full-Core peer-Recovery integration case is intentionally ignored in the ordinary test run and invoked by `scripts/test-core-processes.sh`) |
 | `bash scripts/test-integration.sh` | All 22 configured PostgreSQL 18 integration cases passed |
 | `git diff --check` | Passed for the final patch |
 
@@ -38,11 +38,11 @@ The current branch HEAD was re-verified with the repository scripts:
 
 | Check | Result |
 |---|---|
-| `bash scripts/test-core-processes.sh` | Passed. Three Core process instances were launched in total, with at most two alive at once. Core A and Core B both reached `/readyz` against the same disposable PostgreSQL 18 container. Core A was SIGKILLed while idle; Core B stayed Ready; the restarted Core A returned to Ready. The two live Core Worker loops then processed the deliberately unregistered-Adapter Job once and retained its single Indeterminate Attempt and infinite-expiry Resource owner. |
+| `bash scripts/test-core-processes.sh` | Passed. Three Core process instances were launched in total, with at most two alive at once. Core A and Core B both reached `/readyz` against the same disposable PostgreSQL 18 container. Core A was SIGKILLed while idle; Core B stayed Ready. While A was stopped, Core B's real Operations Recovery Worker recovered an expired direct Run seeded by the test with an external-effect marker and three target Resources. Core B's real Job Worker rejected a Job for one of those Resources before its external-effect marker. All three Operation owners remained Indeterminate with infinite expiry, and exactly one Recovery Audit event was recorded. Core A was restarted and returned to Ready. A separate real-Core Job claim check retained one Indeterminate Attempt and one infinite-expiry Job owner. |
 | `bash scripts/test-integration.sh` | Passed. All 22 configured PostgreSQL integration cases passed, including the independent-process Job claim and Operations Recovery cases, D.2 ownership migration checks, atomic Job-to-Operations handoff, WorkPlan lifecycle, Protection, and Maintenance scenarios. |
 | Post-run cleanup inspection | Passed. No `marron-core-process-test` or `marron-integration-test` container, Marron Core child process, or matching temporary coordination directory remained. |
 
-Both scripts used uniquely named disposable PostgreSQL containers bound to loopback. Core startup logs confirmed the Linux Native Adapter was unbound; the process Job selected a deliberately unregistered Adapter ID. No device command was possible in these runs. These reruns do not add evidence for Job-versus-direct-Operations contention, crash recovery of an active Run, or the requested per-checkpoint process-kill campaign.
+Both scripts used uniquely named disposable PostgreSQL containers bound to loopback. Core startup logs confirmed the Linux Native Adapter was unbound; the process Jobs selected deliberately unregistered Adapter IDs. No device command was possible in these runs. The peer-Recovery test seeds the expired direct Run and its three Resource owner rows directly in the disposable database; it proves that a surviving full Core Recovery Worker reconciles that durable state and that its Job Worker respects the existing Operation owners. It does not prove that a Core process crashed while executing that Run, or that Job and direct Operations acquisition transactions raced.
 
 One initial parallel invocation of the standard suite failed in the unrelated Ansible capability test `ansible_runner_reads_one_selected_host_and_verifies_observed_mtu`. That test passed when run alone and passed again in the subsequent complete standard-suite run. No Adapter implementation was changed for this transient result.
 
@@ -57,11 +57,12 @@ One initial parallel invocation of the standard suite failed in the unrelated An
 - D.2-C coverage runs two handoff attempts against the same Job while the first Apply is held at the fake Adapter. The second handoff is rejected, the single active Run retains the full Resource set, and the prior Job Worker cannot reacquire those Resources.
 - New test `phase3_d2_shared_postgres_job_claim_across_processes` starts two independent OS processes against the same PostgreSQL database and releases them to claim one queued Job together. Exactly one process enters the Handler, the other returns Idle, and the Job has one successful Attempt.
 - `scripts/test-core-processes.sh` starts two actual `target/debug/marron-core` executables, each with its normal Job Worker, Operations Recovery Worker, WorkPlan projection Worker, and HTTP server, against the same disposable PostgreSQL database. The new ignored integration test enqueues one `resource.state.collect` Job with an intentionally unregistered Adapter ID while both Core processes are live. The Job reaches Indeterminate with exactly one Attempt; the external-effect marker is present and exactly one matching Registry owner remains Indeterminate with infinite expiry. The selected Adapter does not exist, so no device command is possible.
+- `phase3_d2_full_core_recovery_worker_fences_job_and_retains_owner_set` runs while Core A is stopped and Core B remains live. It seeds an expired direct Operation Run with an external-effect marker and three Resource owners. Core B's production Recovery Worker marks the Run and all three owners Indeterminate with infinite expiry and appends exactly one Recovery Audit event. Core B's production Job Worker is also given a Job targeting one of those Resources; it fails before the Job external-effect marker, with one Attempt and no Adapter dispatch. This is full-Core Worker evidence for peer Recovery and Job-versus-existing-Operation-owner exclusion. The Run and owner rows are seeded fixtures, so this is not evidence that a Core was killed during a real Apply.
 - The multi-Resource handoff test injects a database trigger failure on the second Resource transfer. The Run row and first Resource transfer roll back; the original complete Job owner set and its generations remain unchanged.
 
 **Not verified:**
 
-- A Job acquisition competing with a direct Operations acquisition for the same Resource from two independently running full Core processes.
+- A simultaneous Job acquisition and direct Operations acquisition for the same Resource from two independently running full Core processes. The peer-Recovery test above starts with an existing direct Operation owner and proves a full Core Job Worker respects it; it does not race both acquisition transactions.
 - Exhaustive simultaneous distinct-Job / Job-versus-Operations contention across multiple Resource sets and multiple Core instances.
 - Partial release attempts against every recovery and human-resolution entry point under multi-process contention.
 - The actual-Core claim test above covers one Job versus another Core's Job Worker, not direct Operations acquisition. It uses one Resource and one read-only Handler; it does not establish multi-Resource Job-versus-Operations exclusion.
@@ -90,13 +91,14 @@ One initial parallel invocation of the standard suite failed in the unrelated An
 - The pre-external-boundary Recovery path is covered separately and releases only the matching known-safe Run owner set.
 - The independent Job Worker process test confirms that a shared queued Job is claimed and completed once under concurrent startup.
 - The new full-Core process script confirms two actual Core instances can concurrently start, connect to one shared PostgreSQL database, complete startup migrations without conflicting schema changes, and serve `/readyz`. Core A was then SIGKILLed; its endpoint became unavailable, Core B remained healthy, and a restarted Core A returned to Ready with no pending migrations. The shared read-only Job claim was subsequently handled once across the two live Core Worker loops as described above.
+- While Core A was stopped, `phase3_d2_full_core_recovery_worker_fences_job_and_retains_owner_set` waited for Core B's production Recovery Worker to recover a seeded expired direct Run. It observed the Run transition to Indeterminate, all three Resource owners retained with infinite expiry, one Recovery Audit event, and a Job against one owned Resource rejected before its external-effect marker. Core B remained Ready throughout; Core A restarted successfully afterwards.
 
-The SIGKILL in the full-Core script occurred while Core A had no active Job or Operation Run. It proves process startup / shutdown / restart and continued service in the peer Core, but it is not a crash-at-checkpoint Recovery test. The two-process Recovery test still expires leases and invokes the Recovery service from independent Rust test processes; it is not Recovery by a surviving full Core process.
+The SIGKILL in the full-Core script occurred while Core A had no active Job or Operation Run. The peer-Recovery fixture proves Recovery by a surviving full Core process against an expired Run state, but the Run / owner rows are inserted by the test; it does not prove a Core crashed while executing a real Adapter operation. The existing separate-process Recovery test still exercises two Rust test-harness processes calling the Recovery service concurrently.
 
 **Not verified:**
 
 - Full Core SIGKILL / restart at each requested checkpoint: immediately after Job claim, after Job-to-Run handoff, after external-start marker commit, during Adapter execution, after Adapter completion but before result persistence, and during Verify / Rollback.
-- Full Core crash / restart during an active Job or Operation Run, followed by Recovery by another complete Core instance. The existing process script SIGKILLs only an idle Core.
+- Full Core crash / restart during an active Job or Operation Run, followed by Recovery by another complete Core instance. The existing process script SIGKILLs only an idle Core; the peer-Recovery fixture seeds the expired Run rather than creating it through a live Core execution.
 - Full Core restart campaign at each requested Job / handoff / external-marker / Adapter / result-save / Verify / Rollback checkpoint.
 - Real device or remote Adapter behavior during those crash points.
 
@@ -158,8 +160,8 @@ For an Adapter / endpoint without enforced fencing and queryable completion, tim
 
 Before enabling a production mutating Job Handler, close these items with integration evidence:
 
-1. Actual Core startup and Job-versus-Job claim arbitration now have one-process-pair evidence. Still exercise direct Operations acquisition against a Job on the same Resource, distinct Job owners, and multiple Resource sets across full Core processes.
-2. Add Core stop / restart and peer Recovery tests at each Job claim, Job-to-Run handoff, external-marker commit, Adapter execution, result-save, Verify, and Rollback checkpoint. Assert complete owner retention or complete safe return, no duplicate phase execution, and no uncertain replay.
+1. Actual Core startup, Job-versus-Job claim arbitration, peer-Core Recovery of an expired direct Run fixture, and Job rejection against its existing three-Resource Operation owner set now have full-Core evidence. Still race direct Operations acquisition against Job acquisition, distinct Job owners, and multiple Resource acquisition sets across full Core processes.
+2. Add Core stop / restart tests for a real active Job or Operation Run at each Job claim, Job-to-Run handoff, external-marker commit, Adapter execution, result-save, Verify, and Rollback checkpoint. The current peer-Recovery fixture does not kill a Core during a real operation. Assert complete owner retention or complete safe return, no duplicate phase execution, and no uncertain replay.
 3. Race live lease renewal against peer-Core Recovery, including delayed SQL, stale Workers, and partial service failure.
 4. Exercise Principal disablement, Policy mutation / revocation, Approval expiry, Plan digest change, Preview invalidation, Discovery Authorization disablement / retargeting, and Maintenance start / resume at the Job-originated external-effect boundary.
 5. Race peer-Core Recovery with `ConfirmNotApplied`, `ConfirmSucceeded`, and `ConfirmFailed`; fault-inject partial multi-Resource release and Core stop during Resolution / Audit / Outbox commit.

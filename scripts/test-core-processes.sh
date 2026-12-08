@@ -114,6 +114,11 @@ if curl --fail --silent "http://127.0.0.1:${port_a}/readyz" >/dev/null 2>&1; the
   exit 1
 fi
 
+echo "Testing peer-Core Recovery and Job-versus-Operations Resource fencing..."
+cargo test --locked workplans_integration_tests::phase3_d2_full_core_recovery_worker_fences_job_and_retains_owner_set -- \
+  --ignored --exact --nocapture
+curl --fail --silent "http://127.0.0.1:${port_b}/readyz" >/dev/null
+
 echo "Restarting Core A..."
 MARRON_LISTEN_ADDR="127.0.0.1:${port_a}" target/debug/marron-core \
   >"$tmp/core-a-restarted.log" 2>&1 &
