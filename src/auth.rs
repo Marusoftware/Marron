@@ -381,12 +381,66 @@ pub async fn delete_policy_rule(
     tenant_id: Uuid,
     policy_id: Uuid,
 ) -> Result<bool, DbErr> {
+    let Some(rule) = policy_rule::Entity::find()
+        .filter(policy_rule::Column::TenantId.eq(tenant_id))
+        .filter(policy_rule::Column::Id.eq(policy_id))
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    // Policy mutation and execution authorization share the Principal row as
+    // their serialization point. Callers that mutate Policy must keep this
+    // lock in the same transaction as the mutation.
+    lock_policy_subject_for_mutation(db, tenant_id, rule.principal_id).await?;
     let result = policy_rule::Entity::delete_many()
         .filter(policy_rule::Column::TenantId.eq(tenant_id))
         .filter(policy_rule::Column::Id.eq(policy_id))
         .exec(db)
         .await?;
     Ok(result.rows_affected > 0)
+}
+
+/// Hold a shared lock on the authority subject while a background operation
+/// revalidates Policy and commits its external-start marker. Policy/user
+/// mutation paths take an exclusive lock on the same row.
+pub async fn lock_policy_subject_for_execution(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+) -> Result<(), DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM principals WHERE tenant_id=$1 AND id=$2 FOR SHARE",
+            vec![tenant_id.into(), principal_id.into()],
+        ))
+        .await?;
+    if row.is_none() {
+        return Err(DbErr::RecordNotFound("Policy subject Principal".into()));
+    }
+    Ok(())
+}
+
+/// Serialize Policy and user-authority changes with in-flight execution
+/// revalidation. This lock must be held in the transaction that performs the
+/// mutation; the API mutation routes already use explicit transactions.
+pub async fn lock_policy_subject_for_mutation(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+) -> Result<(), DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM principals WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![tenant_id.into(), principal_id.into()],
+        ))
+        .await?;
+    if row.is_none() {
+        return Err(DbErr::RecordNotFound("Policy subject Principal".into()));
+    }
+    Ok(())
 }
 
 pub async fn create_user(
@@ -480,6 +534,7 @@ pub async fn set_user_disabled(
     else {
         return Ok(None);
     };
+    lock_policy_subject_for_mutation(db, tenant_id, principal_id).await?;
     if principal.is_system_admin {
         return Err(AuthError::InvalidInput(
             "the break-glass administrator cannot be disabled",
@@ -614,6 +669,7 @@ pub async fn create_policy_rule(
         .one(db)
         .await?
         .ok_or(AuthError::InvalidInput("principal not found in tenant"))?;
+    lock_policy_subject_for_mutation(db, tenant_id, input.principal_id).await?;
     if target.kind == "jam" && effect == "allow" && !JAM_ACTIONS.contains(&action.as_str()) {
         return Err(AuthError::InvalidInput(
             "Jam principals may only receive observer permissions",

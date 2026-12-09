@@ -67,6 +67,9 @@ integration_tests=(
   phase3_workplan_production_state_collect_handler_integration
   phase3_job_operations_atomic_handoff_integration
   phase3_d2_job_authority_changes_after_handoff_block_external_boundary
+  phase3_d2_job_phase_policy_revocation_after_handoff_blocks_phase_boundary
+  phase3_d2_job_policy_revocation_while_waiting_for_resource_lock_blocks_handoff
+  phase3_d2_job_policy_revocation_while_execution_waits_for_resource_lock_blocks_external_start
 )
 
 if [[ -n "${MARRON_TEST_FILTER:-}" ]]; then

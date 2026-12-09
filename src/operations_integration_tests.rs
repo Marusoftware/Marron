@@ -367,6 +367,17 @@ async fn enqueue_operation_job(
     Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhasePolicyRevocationPoint {
+    BeforeCapabilities,
+    AfterApply,
+    AfterVerify,
+}
+
+type SharedAtomicBool = Arc<std::sync::atomic::AtomicBool>;
+type SharedOptionalUuid = Arc<std::sync::Mutex<Option<Uuid>>>;
+type SharedOptionalResourcePolicyTarget = Arc<std::sync::Mutex<Option<(Uuid, Uuid)>>>;
+
 #[derive(Clone)]
 struct FakeOperationsBridge {
     db: sea_orm::DatabaseConnection,
@@ -374,24 +385,60 @@ struct FakeOperationsBridge {
     verify_calls: Arc<AtomicUsize>,
     rollback_calls: Arc<AtomicUsize>,
     apply_gate: Option<Arc<ApplyGate>>,
-    revoke_policy_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
-    revoke_resource_policy_before_next_capabilities: Option<(
-        Arc<std::sync::Mutex<Option<(Uuid, Uuid)>>>,
-        Arc<std::sync::atomic::AtomicBool>,
+    revoke_policy_before_next_capabilities: Option<(Uuid, SharedAtomicBool)>,
+    revoke_resource_policy_before_next_capabilities:
+        Option<(SharedOptionalResourcePolicyTarget, SharedAtomicBool)>,
+    expire_plan_before_next_capabilities: Option<(SharedOptionalUuid, SharedAtomicBool)>,
+    change_plan_digest_before_next_capabilities: Option<(SharedOptionalUuid, SharedAtomicBool)>,
+    disable_principal_before_next_capabilities: Option<(Uuid, SharedAtomicBool)>,
+    disable_discovery_authorization_before_next_capabilities: Option<(Uuid, SharedAtomicBool)>,
+    pause_precondition_once: Option<(SharedAtomicBool, Arc<ApplyGate>)>,
+    phase_policy_revocation: Option<(
+        PhasePolicyRevocationPoint,
+        Uuid,
+        Uuid,
+        String,
+        SharedAtomicBool,
     )>,
-    expire_plan_before_next_capabilities: Option<(
-        Arc<std::sync::Mutex<Option<Uuid>>>,
-        Arc<std::sync::atomic::AtomicBool>,
-    )>,
-    change_plan_digest_before_next_capabilities: Option<(
-        Arc<std::sync::Mutex<Option<Uuid>>>,
-        Arc<std::sync::atomic::AtomicBool>,
-    )>,
-    disable_principal_before_next_capabilities: Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
-    disable_discovery_authorization_before_next_capabilities:
-        Option<(Uuid, Arc<std::sync::atomic::AtomicBool>)>,
     verify_fails: bool,
     rollback_fails: bool,
+}
+
+impl FakeOperationsBridge {
+    async fn maybe_revoke_phase_policy(
+        &self,
+        tenant_id: Uuid,
+        point: PhasePolicyRevocationPoint,
+    ) -> Result<(), AdapterError> {
+        let Some((configured_point, policy_rule_id, resource_id, action, armed)) =
+            &self.phase_policy_revocation
+        else {
+            return Ok(());
+        };
+        if *configured_point != point || !armed.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let deleted = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM policy_rules WHERE tenant_id=$1 AND id=$2 AND resource_id=$3 AND action=$4 AND effect='allow'",
+                vec![
+                    tenant_id.into(),
+                    (*policy_rule_id).into(),
+                    (*resource_id).into(),
+                    action.clone().into(),
+                ],
+            ))
+            .await
+            .map_err(|error| AdapterError::Failed(error.to_string()))?;
+        if deleted.rows_affected() != 1 {
+            return Err(AdapterError::Failed(format!(
+                "test Resource-scoped {action} revocation did not delete exactly one Allow rule"
+            )));
+        }
+        Ok(())
+    }
 }
 
 struct ApplyGate {
@@ -425,6 +472,8 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<CapabilityReport, AdapterError> {
+        self.maybe_revoke_phase_policy(tenant_id, PhasePolicyRevocationPoint::BeforeCapabilities)
+            .await?;
         if let Some((policy_rule_id, armed)) = &self.revoke_policy_before_next_capabilities
             && armed.swap(false, Ordering::SeqCst)
         {
@@ -575,6 +624,13 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         _authorization_targets: &BTreeMap<Uuid, Value>,
         _target: &Value,
     ) -> Result<Value, AdapterError> {
+        if let Some((armed, gate)) = &self.pause_precondition_once
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let released = gate.release.notified();
+            gate.started.notify_one();
+            released.await;
+        }
         Ok(json!({"link": "up", "mtu": 1500}))
     }
 
@@ -660,6 +716,11 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
             gate.started.notify_one();
             released.await;
         }
+        self.maybe_revoke_phase_policy(
+            request.plan.tenant_id,
+            PhasePolicyRevocationPoint::AfterApply,
+        )
+        .await?;
         assert_eq!(
             request.backup_references.len(),
             request.plan.resource_ids.len()
@@ -676,6 +737,11 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
         request: &AdapterExecutionRequest,
     ) -> Result<AdapterVerifyReport, AdapterError> {
         self.verify_calls.fetch_add(1, Ordering::SeqCst);
+        self.maybe_revoke_phase_policy(
+            request.plan.tenant_id,
+            PhasePolicyRevocationPoint::AfterVerify,
+        )
+        .await?;
         Ok(AdapterVerifyReport {
             verified: !self.verify_fails,
             summary: if self.verify_fails {
@@ -720,6 +786,7 @@ struct ApplyOperationsJobHandler {
     ownership_returned: Arc<AtomicUsize>,
     force_handoff_rollback_once: bool,
     compete_first_handoff: bool,
+    handoff_gate: Option<Arc<ApplyGate>>,
 }
 
 #[async_trait]
@@ -893,6 +960,13 @@ impl crate::jobs::JobHandler for ApplyOperationsJobHandler {
                 .reserve_resources_for_operations(&self.resource_ids)
                 .await
                 .map_err(|error| fail(error.to_string()))?;
+            if phase == "apply"
+                && let Some(gate) = &self.handoff_gate
+            {
+                let released = gate.release.notified();
+                gate.started.notify_one();
+                released.await;
+            }
             let response = match phase {
                 "apply" => {
                     if self.compete_first_handoff {
@@ -1225,6 +1299,8 @@ async fn phase3_job_operations_atomic_handoff_integration() {
         change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
         verify_fails: true,
         rollback_fails: true,
     });
@@ -1287,6 +1363,7 @@ async fn phase3_job_operations_atomic_handoff_integration() {
                 ownership_returned: ownership_returned.clone(),
                 force_handoff_rollback_once: true,
                 compete_first_handoff: true,
+                handoff_gate: None,
             },
         )
         .expect("register test-only Job Operations handler");
@@ -1746,6 +1823,8 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
             authorization_id,
             disable_authorization_armed.clone(),
         )),
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
         verify_fails: false,
         rollback_fails: false,
     });
@@ -1808,6 +1887,7 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
                 ownership_returned: ownership_returned.clone(),
                 force_handoff_rollback_once: false,
                 compete_first_handoff: false,
+                handoff_gate: None,
             },
         )
         .expect("register the Job Operations handler");
@@ -3070,6 +3150,1154 @@ async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary()
 }
 
 #[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable integration PostgreSQL database"]
+async fn phase3_d2_job_phase_policy_revocation_after_handoff_blocks_phase_boundary() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(16)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Job phase Policy revocation integration database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "job-phase-policy-owner").await;
+    let approver = create_identity(&db, Some(owner.tenant_id), "job-phase-policy-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let removed_global_phase_grants = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND resource_id IS NULL AND action IN ('devices:backup','operations:verify','operations:rollback') AND effect='allow'",
+            vec![owner.tenant_id.into(), owner.principal_id.into()],
+        ))
+        .await
+        .expect("remove global Backup, Verify, and Rollback grants");
+    assert_eq!(
+        removed_global_phase_grants.rows_affected(),
+        3,
+        "each phase must depend on its matching Resource-scoped Allow"
+    );
+
+    let source_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'job-phase-policy-source','fake-operations',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create Job phase Policy Discovery source");
+
+    let cases = [
+        (
+            "backup",
+            "devices:backup",
+            PhasePolicyRevocationPoint::BeforeCapabilities,
+            false,
+            "failed",
+            "apply",
+            "apply",
+            "failed",
+            false,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        ),
+        (
+            "verify",
+            "operations:verify",
+            PhasePolicyRevocationPoint::AfterApply,
+            false,
+            "indeterminate",
+            "verify",
+            "apply",
+            "succeeded",
+            true,
+            1usize,
+            0usize,
+            0usize,
+            1usize,
+        ),
+        (
+            "rollback",
+            "operations:rollback",
+            PhasePolicyRevocationPoint::AfterVerify,
+            true,
+            "indeterminate",
+            "rollback",
+            "verify",
+            "failed",
+            true,
+            1usize,
+            1usize,
+            0usize,
+            1usize,
+        ),
+    ];
+
+    for (
+        case_name,
+        revoked_action,
+        revocation_point,
+        verify_fails,
+        expected_job_status,
+        blocked_phase,
+        expected_last_phase,
+        expected_last_run_status,
+        expected_last_run_external,
+        expected_apply_calls,
+        expected_verify_calls,
+        expected_rollback_calls,
+        expected_backup_count,
+    ) in cases
+    {
+        let resource_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server',$3)",
+            vec![
+                resource_id.into(),
+                owner.tenant_id.into(),
+                format!("job-phase-policy-{case_name}-resource").into(),
+            ],
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("create {case_name} Resource: {error}"));
+
+        let authorization_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+            vec![
+                authorization_id.into(),
+                owner.tenant_id.into(),
+                source_id.into(),
+                resource_id.into(),
+                json!({"endpoint":format!("192.0.2.{}",150+cases.iter().position(|item| item.0 == case_name).unwrap())}).into(),
+                owner.principal_id.into(),
+            ],
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("create {case_name} Discovery authorization: {error}"));
+
+        let mut revoked_policy_rule_id = None;
+        for action in ["devices:backup", "operations:verify", "operations:rollback"] {
+            auth::create_policy_rule(
+                &db,
+                owner.tenant_id,
+                CreatePolicyRule {
+                    principal_id: owner.principal_id,
+                    resource_id: Some(resource_id),
+                    action: action.into(),
+                    effect: "allow".into(),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("grant Resource-scoped {action}: {error}"));
+            if action == revoked_action {
+                revoked_policy_rule_id = Some(
+                    db.query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT id FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND resource_id=$3 AND action=$4 AND effect='allow' ORDER BY created_at DESC LIMIT 1",
+                        vec![
+                            owner.tenant_id.into(),
+                            owner.principal_id.into(),
+                            resource_id.into(),
+                            action.into(),
+                        ],
+                    ))
+                    .await
+                    .expect("find the exact Resource-scoped phase Policy grant")
+                    .expect("Resource-scoped phase Policy grant exists")
+                    .try_get_by("id")
+                    .expect("decode Resource-scoped phase Policy rule ID"),
+                );
+            }
+        }
+        let revoked_policy_rule_id =
+            revoked_policy_rule_id.expect("the selected phase Allow rule was created");
+
+        let revocation_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge = Arc::new(FakeOperationsBridge {
+            db: db.clone(),
+            apply_calls: Arc::new(AtomicUsize::new(0)),
+            verify_calls: Arc::new(AtomicUsize::new(0)),
+            rollback_calls: Arc::new(AtomicUsize::new(0)),
+            apply_gate: None,
+            revoke_policy_before_next_capabilities: None,
+            revoke_resource_policy_before_next_capabilities: None,
+            expire_plan_before_next_capabilities: None,
+            change_plan_digest_before_next_capabilities: None,
+            disable_principal_before_next_capabilities: None,
+            disable_discovery_authorization_before_next_capabilities: None,
+            pause_precondition_once: None,
+            phase_policy_revocation: Some((
+                revocation_point,
+                revoked_policy_rule_id,
+                resource_id,
+                revoked_action.into(),
+                revocation_armed.clone(),
+            )),
+            verify_fails,
+            rollback_fails: false,
+        });
+
+        let operations_app = httpapi::router_with_components(
+            db.clone(),
+            adapters::default_registry(),
+            None,
+            bridge.clone(),
+        );
+        let created_plan = request(
+            &operations_app,
+            Method::POST,
+            "/api/v1/operations/plans",
+            Some(&owner.token),
+            Some(json!({
+                "title":format!("Post-handoff {revoked_action} revocation"),
+                "operation":"configure-interface",
+                "adapter_id":"fake-operations",
+                "resource_ids":[resource_id],
+                "authorization_ids":{resource_id.to_string():authorization_id},
+                "desired_state":{"interface":"eth0","mtu":9200}
+            })),
+        )
+        .await;
+        assert_eq!(created_plan.status(), StatusCode::CREATED);
+        let created_plan = json_body(created_plan).await;
+        let plan_id = Uuid::parse_str(created_plan["id"].as_str().unwrap()).unwrap();
+        let preview = request(
+            &operations_app,
+            Method::POST,
+            &format!("/api/v1/operations/plans/{plan_id}/preview"),
+            Some(&owner.token),
+            None,
+        )
+        .await;
+        assert_eq!(preview.status(), StatusCode::OK);
+        let preview = json_body(preview).await;
+        let plan_digest = preview["plan_digest"].as_str().unwrap().to_owned();
+        assert_eq!(preview["status"], "approval_required");
+        let approved = request(
+            &operations_app,
+            Method::POST,
+            &format!("/api/v1/operations/plans/{plan_id}/approvals"),
+            Some(&approver.token),
+            Some(json!({"plan_digest":plan_digest,"decision":"approved"})),
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+
+        let ownership_returned = Arc::new(AtomicUsize::new(0));
+        let mut registry = crate::jobs::JobRegistry::new();
+        registry
+            .register(
+                "general",
+                crate::jobs::JobRetrySafety::NonReplayable,
+                ApplyOperationsJobHandler {
+                    db: db.clone(),
+                    bridge: bridge.clone(),
+                    resource_ids: vec![resource_id],
+                    ownership_returned: ownership_returned.clone(),
+                    force_handoff_rollback_once: false,
+                    compete_first_handoff: false,
+                    handoff_gate: None,
+                },
+            )
+            .expect("register the phase Policy revocation Job handler");
+        let workplans_app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+        let job_id = enqueue_operation_job(
+            &workplans_app,
+            &owner,
+            resource_id,
+            plan_id,
+            &plan_digest,
+            &format!("Test post-handoff {revoked_action} revocation"),
+        )
+        .await;
+
+        // The exact scoped Allow is deleted only after the durable handoff.
+        // Backup is revoked immediately before its first external boundary;
+        // Verify and Rollback are revoked from the preceding successful phase.
+        revocation_armed.store(true, Ordering::SeqCst);
+        let worker =
+            crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+                .expect("create phase Policy revocation Job Worker");
+        let tick = worker
+            .run_once()
+            .await
+            .unwrap_or_else(|error| panic!("run {case_name} phase Policy revocation Job: {error}"));
+        assert!(
+            matches!(
+                tick,
+                crate::jobs::WorkerTick::Processed { job_id: processed, status }
+                    if processed == job_id && status == expected_job_status
+            ),
+            "unexpected {case_name} Job result: {tick:?}"
+        );
+
+        assert_eq!(
+            bridge.apply_calls.load(Ordering::SeqCst),
+            expected_apply_calls
+        );
+        assert_eq!(
+            bridge.verify_calls.load(Ordering::SeqCst),
+            expected_verify_calls
+        );
+        assert_eq!(
+            bridge.rollback_calls.load(Ordering::SeqCst),
+            expected_rollback_calls
+        );
+        assert_eq!(
+            ownership_returned.load(Ordering::SeqCst),
+            expected_apply_calls + expected_verify_calls,
+            "each completed earlier phase must return the complete Resource owner set to the Job"
+        );
+
+        let backups: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM device_config_backups WHERE tenant_id=$1 AND resource_id=$2",
+                vec![owner.tenant_id.into(), resource_id.into()],
+            ))
+            .await
+            .expect("inspect phase revocation backup side effects")
+            .expect("backup count row")
+            .try_get_by("count")
+            .expect("decode backup count");
+        assert_eq!(backups, expected_backup_count as i64);
+
+        let blocked_phase_runs: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND phase=$3",
+                vec![owner.tenant_id.into(), plan_id.into(), blocked_phase.into()],
+            ))
+            .await
+            .expect("inspect blocked phase Run count")
+            .expect("blocked phase Run count row")
+            .try_get_by("count")
+            .expect("decode blocked phase Run count");
+        if blocked_phase == "apply" {
+            assert_eq!(blocked_phase_runs, 1);
+        } else {
+            assert_eq!(
+                blocked_phase_runs, 0,
+                "revoked {revoked_action} must prevent creation of its phase Run"
+            );
+        }
+        let latest_run = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT phase,status,external_started_at IS NOT NULL AS external_started FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 ORDER BY started_at DESC LIMIT 1",
+                vec![owner.tenant_id.into(), plan_id.into()],
+            ))
+            .await
+            .expect("inspect latest Operation Run after phase revocation")
+            .expect("the preceding or blocked phase Run exists");
+        assert_eq!(
+            latest_run.try_get_by::<String, _>("phase").unwrap(),
+            expected_last_phase
+        );
+        assert_eq!(
+            latest_run.try_get_by::<String, _>("status").unwrap(),
+            expected_last_run_status
+        );
+        assert_eq!(
+            latest_run
+                .try_get_by::<bool, _>("external_started")
+                .unwrap(),
+            expected_last_run_external,
+            "the revoked phase must not cross its external-start boundary"
+        );
+
+        let attempt = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status,external_started_at IS NOT NULL AS external_started FROM job_attempts WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=1",
+                vec![owner.tenant_id.into(), job_id.into()],
+            ))
+            .await
+            .expect("inspect phase revocation Job Attempt")
+            .expect("phase revocation Job Attempt exists");
+        assert_eq!(
+            attempt.try_get_by::<String, _>("status").unwrap(),
+            if expected_job_status == "failed" {
+                "failed"
+            } else {
+                "indeterminate"
+            }
+        );
+        assert_eq!(
+            attempt.try_get_by::<bool, _>("external_started").unwrap(),
+            expected_job_status == "indeterminate"
+        );
+
+        let owners: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='job' AND job_id=$3 AND state='indeterminate'",
+                vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+            ))
+            .await
+            .expect("inspect phase revocation Resource fencing")
+            .expect("Resource owner count row")
+            .try_get_by("count")
+            .expect("decode Resource owner count");
+        assert_eq!(
+            owners,
+            if expected_job_status == "indeterminate" {
+                1
+            } else {
+                0
+            },
+            "known-safe failure releases the Resource; earlier external effects keep it fenced"
+        );
+
+        let revoked_allows: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM policy_rules WHERE tenant_id=$1 AND id=$2 AND resource_id=$3 AND action=$4 AND effect='allow'",
+                vec![
+                    owner.tenant_id.into(),
+                    revoked_policy_rule_id.into(),
+                    resource_id.into(),
+                    revoked_action.into(),
+                ],
+            ))
+            .await
+            .expect("inspect deleted Resource-scoped phase Allow")
+            .expect("revoked phase Allow count row")
+            .try_get_by("count")
+            .expect("decode revoked phase Allow count");
+        assert_eq!(revoked_allows, 0);
+    }
+
+    db.close()
+        .await
+        .expect("close Job phase Policy revocation integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable integration PostgreSQL database"]
+async fn phase3_d2_job_policy_revocation_while_waiting_for_resource_lock_blocks_handoff() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(16)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Resource-lock Policy race integration database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "resource-lock-policy-owner").await;
+    let approver =
+        create_identity(&db, Some(owner.tenant_id), "resource-lock-policy-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','resource-lock-policy-race')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create Resource for Policy lock-wait race");
+    let source_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'resource-lock-policy-source','fake-operations',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create Discovery source for Policy lock-wait race");
+    let authorization_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            json!({"endpoint":"192.0.2.199"}).into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create Discovery authorization for Policy lock-wait race");
+
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
+        verify_fails: false,
+        rollback_fails: false,
+    });
+    let operations_app = httpapi::router_with_components(
+        db.clone(),
+        adapters::default_registry(),
+        None,
+        bridge.clone(),
+    );
+    let created_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Policy revoked while waiting for Resource lock",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9300}
+        })),
+    )
+    .await;
+    assert_eq!(created_plan.status(), StatusCode::CREATED);
+    let created_plan = json_body(created_plan).await;
+    let plan_id = Uuid::parse_str(created_plan["id"].as_str().unwrap()).unwrap();
+    let preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = json_body(preview).await;
+    let plan_digest = preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["status"], "approval_required");
+    let approved = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":plan_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    let policy_rule_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND action='operations:apply' AND resource_id IS NULL AND effect='allow' ORDER BY created_at LIMIT 1",
+            vec![owner.tenant_id.into(), owner.principal_id.into()],
+        ))
+        .await
+        .expect("find the exact global Apply grant for the lock-wait race")
+        .expect("global Apply grant exists")
+        .try_get_by("id")
+        .expect("decode global Apply grant ID");
+
+    let ownership_returned = Arc::new(AtomicUsize::new(0));
+    let handoff_gate = Arc::new(ApplyGate {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut registry = crate::jobs::JobRegistry::new();
+    registry
+        .register(
+            "general",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ApplyOperationsJobHandler {
+                db: db.clone(),
+                bridge: bridge.clone(),
+                resource_ids: vec![resource_id],
+                ownership_returned,
+                force_handoff_rollback_once: false,
+                compete_first_handoff: false,
+                handoff_gate: Some(handoff_gate.clone()),
+            },
+        )
+        .expect("register Resource-lock Policy race Job handler");
+    let workplans_app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+    let job_id = enqueue_operation_job(
+        &workplans_app,
+        &owner,
+        resource_id,
+        plan_id,
+        &plan_digest,
+        "Policy lock-wait revocation Job",
+    )
+    .await;
+
+    let handler_ready = handoff_gate.started.notified();
+    let worker =
+        crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+            .expect("create Resource-lock Policy race Job Worker");
+    let worker_task = tokio::spawn(async move { worker.run_once().await });
+    tokio::time::timeout(Duration::from_secs(5), handler_ready)
+        .await
+        .expect("Job handler must reserve the Resource before the handoff gate");
+
+    // The handler has committed Job ownership but is paused immediately
+    // before apply_plan_for_job. Hold the Resource row so the handoff checks
+    // Policy, then waits on the lock before its ownership transfer.
+    let resource_locker = db
+        .begin()
+        .await
+        .expect("begin external Resource row lock transaction");
+    let locked_resource = resource_locker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("lock the target Resource row");
+    assert!(locked_resource.is_some());
+    handoff_gate.release.notify_one();
+
+    let mut waiting_for_resource_lock = false;
+    for _ in 0..200 {
+        let waiters: i64 = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM pg_stat_activity \
+                 WHERE datname=current_database() AND pid<>pg_backend_pid() \
+                   AND state='active' AND wait_event_type='Lock' \
+                   AND query ILIKE '%FROM resources%' AND query ILIKE '%FOR UPDATE%'",
+            ))
+            .await
+            .expect("inspect PostgreSQL Resource lock waiters")
+            .expect("Resource lock waiter count row")
+            .try_get_by("count")
+            .expect("decode Resource lock waiter count");
+        if waiters > 0 {
+            waiting_for_resource_lock = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        waiting_for_resource_lock,
+        "Job-to-Operation handoff must reach and wait on the locked Resource row"
+    );
+
+    // This transaction uses the same exclusive Principal lock as the Policy
+    // API. It must be able to commit while the handoff is still waiting for
+    // the Resource, because execution has not yet acquired its shared lock.
+    let policy_mutation = db
+        .begin()
+        .await
+        .expect("begin concurrent Policy revocation transaction");
+    assert!(
+        auth::delete_policy_rule(&policy_mutation, owner.tenant_id, policy_rule_id)
+            .await
+            .expect("revoke global Apply grant during Resource lock wait")
+    );
+    policy_mutation
+        .commit()
+        .await
+        .expect("commit Policy revocation while handoff waits");
+    resource_locker
+        .commit()
+        .await
+        .expect("release Resource row lock after Policy revocation");
+
+    let tick = tokio::time::timeout(Duration::from_secs(10), worker_task)
+        .await
+        .expect("Job Worker must finish after the Resource lock is released")
+        .expect("join Resource-lock Policy race Job Worker")
+        .expect("execute Resource-lock Policy race Job Worker");
+    assert!(
+        matches!(
+            tick,
+            crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+                if processed == job_id
+        ),
+        "revoked Apply authority must fail the Job before handoff: {tick:?}"
+    );
+
+    let persisted_runs: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND job_id=$3",
+            vec![owner.tenant_id.into(), plan_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect Operation Runs after lock-wait revocation")
+        .expect("Operation Run count row")
+        .try_get_by("count")
+        .expect("decode Operation Run count");
+    assert_eq!(
+        persisted_runs, 0,
+        "stale authority must not complete handoff"
+    );
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+
+    let backups: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM device_config_backups WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Backup side effects after lock-wait revocation")
+        .expect("Backup count row")
+        .try_get_by("count")
+        .expect("decode Backup count");
+    assert_eq!(
+        backups, 0,
+        "no Adapter Backup may run after Policy revocation"
+    );
+
+    let attempt = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status,external_started_at FROM job_attempts WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=1",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect Job Attempt after lock-wait revocation")
+        .expect("Job Attempt exists");
+    assert_eq!(attempt.try_get_by::<String, _>("status").unwrap(), "failed");
+    assert!(
+        attempt
+            .try_get_by::<Option<chrono::DateTime<Utc>>, _>("external_started_at")
+            .unwrap()
+            .is_none()
+    );
+
+    let owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND job_id=$3 AND state IN ('active','indeterminate')",
+            vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect Job Resource ownership after lock-wait revocation")
+        .expect("Job Resource ownership count row")
+        .try_get_by("count")
+        .expect("decode Job Resource ownership count");
+    assert_eq!(owners, 0, "safe pre-handoff failure releases Job ownership");
+
+    db.close()
+        .await
+        .expect("close Resource-lock Policy race integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable integration PostgreSQL database"]
+async fn phase3_d2_job_policy_revocation_while_execution_waits_for_resource_lock_blocks_external_start()
+ {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(16)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect execution-lock Policy race integration database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "execution-lock-policy-owner").await;
+    let approver =
+        create_identity(&db, Some(owner.tenant_id), "execution-lock-policy-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','execution-lock-policy-race')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create Resource for execution Policy lock-wait race");
+    let source_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'execution-lock-policy-source','fake-operations',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create Discovery source for execution Policy lock-wait race");
+    let authorization_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            json!({"endpoint":"192.0.2.198"}).into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create Discovery authorization for execution Policy lock-wait race");
+
+    let precondition_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let precondition_gate = Arc::new(ApplyGate {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: Some((precondition_armed.clone(), precondition_gate.clone())),
+        phase_policy_revocation: None,
+        verify_fails: false,
+        rollback_fails: false,
+    });
+    let operations_app = httpapi::router_with_components(
+        db.clone(),
+        adapters::default_registry(),
+        None,
+        bridge.clone(),
+    );
+    let created_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Policy revoked while execution waits for Resource lock",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9400}
+        })),
+    )
+    .await;
+    assert_eq!(created_plan.status(), StatusCode::CREATED);
+    let created_plan = json_body(created_plan).await;
+    let plan_id = Uuid::parse_str(created_plan["id"].as_str().unwrap()).unwrap();
+    let preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = json_body(preview).await;
+    let plan_digest = preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["status"], "approval_required");
+    let approved = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":plan_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    let policy_rule_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND action='operations:apply' AND resource_id IS NULL AND effect='allow' ORDER BY created_at LIMIT 1",
+            vec![owner.tenant_id.into(), owner.principal_id.into()],
+        ))
+        .await
+        .expect("find global Apply grant for execution lock-wait race")
+        .expect("global Apply grant exists")
+        .try_get_by("id")
+        .expect("decode global Apply grant ID");
+
+    let ownership_returned = Arc::new(AtomicUsize::new(0));
+    let mut registry = crate::jobs::JobRegistry::new();
+    registry
+        .register(
+            "general",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ApplyOperationsJobHandler {
+                db: db.clone(),
+                bridge: bridge.clone(),
+                resource_ids: vec![resource_id],
+                ownership_returned,
+                force_handoff_rollback_once: false,
+                compete_first_handoff: false,
+                handoff_gate: None,
+            },
+        )
+        .expect("register execution-lock Policy race Job handler");
+    let workplans_app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+    let job_id = enqueue_operation_job(
+        &workplans_app,
+        &owner,
+        resource_id,
+        plan_id,
+        &plan_digest,
+        "Execution lock-wait revocation Job",
+    )
+    .await;
+
+    precondition_armed.store(true, Ordering::SeqCst);
+    let precondition_ready = precondition_gate.started.notified();
+    let worker =
+        crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+            .expect("create execution-lock Policy race Job Worker");
+    let worker_task = tokio::spawn(async move { worker.run_once().await });
+    tokio::time::timeout(Duration::from_secs(10), precondition_ready)
+        .await
+        .expect("Job Apply must complete handoff and pause during device precondition read");
+
+    let resource_locker = db
+        .begin()
+        .await
+        .expect("begin external Resource lock before execution authority revalidation");
+    let locked_resource = resource_locker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("lock Resource before execution authority revalidation");
+    assert!(locked_resource.is_some());
+    precondition_gate.release.notify_one();
+
+    let mut waiting_for_resource_lock = false;
+    for _ in 0..200 {
+        let waiters: i64 = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM pg_stat_activity \
+                 WHERE datname=current_database() AND pid<>pg_backend_pid() \
+                   AND state='active' AND wait_event_type='Lock' \
+                   AND query ILIKE '%FROM resources%' AND query ILIKE '%FOR UPDATE%'",
+            ))
+            .await
+            .expect("inspect PostgreSQL execution Resource lock waiters")
+            .expect("execution Resource lock waiter count row")
+            .try_get_by("count")
+            .expect("decode execution Resource lock waiter count");
+        if waiters > 0 {
+            waiting_for_resource_lock = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        waiting_for_resource_lock,
+        "external-boundary authority revalidation must wait on the locked Resource"
+    );
+
+    let policy_mutation = db
+        .begin()
+        .await
+        .expect("begin Policy revocation while execution waits on Resource");
+    assert!(
+        auth::delete_policy_rule(&policy_mutation, owner.tenant_id, policy_rule_id)
+            .await
+            .expect("revoke Apply grant while external-boundary validation waits")
+    );
+    policy_mutation
+        .commit()
+        .await
+        .expect("commit Policy revocation while external-boundary validation waits");
+    resource_locker
+        .commit()
+        .await
+        .expect("release Resource row after execution Policy revocation");
+
+    let tick = tokio::time::timeout(Duration::from_secs(10), worker_task)
+        .await
+        .expect("Job Worker must finish after execution Resource lock is released")
+        .expect("join execution-lock Policy race Job Worker")
+        .expect("execute execution-lock Policy race Job Worker");
+    assert!(
+        matches!(
+            tick,
+            crate::jobs::WorkerTick::Processed { job_id: processed, status: "failed" }
+                if processed == job_id
+        ),
+        "revoked Apply authority must block before Backup and external start: {tick:?}"
+    );
+
+    let run = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status,external_started_at FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND job_id=$3 AND phase='apply'",
+            vec![owner.tenant_id.into(), plan_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect handed-off Operation Run after execution Policy revocation")
+        .expect("Job handoff must have created an Operation Run before precondition pause");
+    assert_eq!(run.try_get_by::<String, _>("status").unwrap(), "failed");
+    assert!(
+        run.try_get_by::<Option<chrono::DateTime<Utc>>, _>("external_started_at")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+
+    let backups: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM device_config_backups WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Backup side effects after execution Policy revocation")
+        .expect("Backup count row")
+        .try_get_by("count")
+        .expect("decode Backup count");
+    assert_eq!(
+        backups, 0,
+        "Backup must not run after Apply authority is revoked"
+    );
+
+    let attempt = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status,external_started_at FROM job_attempts WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=1",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect Job Attempt after execution Policy revocation")
+        .expect("Job Attempt exists");
+    assert_eq!(attempt.try_get_by::<String, _>("status").unwrap(), "failed");
+    assert!(
+        attempt
+            .try_get_by::<Option<chrono::DateTime<Utc>>, _>("external_started_at")
+            .unwrap()
+            .is_none()
+    );
+
+    let remaining_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND state IN ('active','indeterminate')",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect Resource ownership after execution Policy revocation")
+        .expect("remaining Resource owner count row")
+        .try_get_by("count")
+        .expect("decode remaining Resource owner count");
+    assert_eq!(
+        remaining_owners, 0,
+        "known-safe pre-effect failure releases ownership"
+    );
+
+    db.close()
+        .await
+        .expect("close execution-lock Policy race integration database");
+}
+
+#[tokio::test]
 #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn phase2_operations_http_api_integration() {
     let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
@@ -3141,6 +4369,8 @@ async fn phase2_operations_http_api_integration() {
         change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
         verify_fails: false,
         rollback_fails: false,
     });
@@ -3611,6 +4841,8 @@ async fn phase2_operations_http_api_integration() {
         change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
         verify_fails: false,
         rollback_fails: false,
     };
@@ -3729,6 +4961,8 @@ async fn phase2_operations_http_api_integration() {
         change_plan_digest_before_next_capabilities: None,
         disable_principal_before_next_capabilities: None,
         disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
         verify_fails: false,
         rollback_fails: false,
     };
