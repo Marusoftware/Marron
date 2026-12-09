@@ -144,6 +144,22 @@ mod tests {
         ))
         .await
         .expect("create Resource Execution test Resource");
+        let other_tenant_id = Uuid::new_v4();
+        let other_resource_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO tenants (id,slug,name) VALUES ($1,$2,'Resource Execution other Tenant fixture')",
+            vec![other_tenant_id.into(), format!("execution-other-{}", other_tenant_id.simple()).into()],
+        ))
+        .await
+        .expect("create second Tenant for ownership isolation check");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','execution-other-tenant-fixture')",
+            vec![other_resource_id.into(), other_tenant_id.into()],
+        ))
+        .await
+        .expect("create second Tenant Resource for ownership isolation check");
         let principal_id = Uuid::new_v4();
         let work_plan_id = Uuid::new_v4();
         let task_id = Uuid::new_v4();
@@ -233,6 +249,18 @@ mod tests {
             .await
             .expect("acquire the Resource for the first Job");
         assert_eq!(first_owner.rows_affected(), 1);
+        let cross_tenant_owner = db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,work_plan_id,task_id,acquired_at,heartbeat_at,lease_expires_at) \
+                 VALUES ($1,$2,'job',$3,1,1,$4,1,'active',(SELECT work_plan_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$3),(SELECT task_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$3),clock_timestamp(),clock_timestamp(),'infinity'::timestamptz)",
+                vec![tenant_id.into(), other_resource_id.into(), job_ids[0].into(), lease_owners[0].into()],
+            ))
+            .await;
+        assert!(
+            cross_tenant_owner.is_err(),
+            "a Job from one Tenant must not acquire a Resource owned by another Tenant"
+        );
         let competing_owner = db
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,

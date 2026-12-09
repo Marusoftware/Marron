@@ -895,6 +895,7 @@ struct AuthorizationTargetRow {
     resource_id: Uuid,
     adapter_id: String,
     target: JsonValue,
+    enabled: bool,
 }
 
 struct AuthorizationTargetSnapshot {
@@ -923,7 +924,7 @@ async fn authorization_target_snapshot(
         }
         let row: Option<AuthorizationTargetRow> = fetch_one(
             db,
-            "SELECT resource_id, adapter_id, target FROM discovery_authorizations \
+            "SELECT resource_id, adapter_id, target, enabled FROM discovery_authorizations \
              WHERE tenant_id = $1 AND id = $2 AND resource_id = $3",
             vec![
                 tenant_id.into(),
@@ -940,6 +941,11 @@ async fn authorization_target_snapshot(
         if row.resource_id != *resource_id || row.adapter_id != adapter_id {
             return Err(OperationsError::Conflict(
                 "a selected Discovery authorization belongs to a different Resource or Adapter",
+            ));
+        }
+        if !row.enabled {
+            return Err(OperationsError::Conflict(
+                "a selected Discovery authorization was disabled before Operations execution",
             ));
         }
         let fingerprint = json_digest(&json!({
@@ -2037,6 +2043,53 @@ async fn start_job_run(
     // Registry check happens only after these locks have been acquired.
     lock_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
     ensure_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+
+    // The initial Policy check above may have preceded a wait on one of the
+    // Resource row locks. Re-check after that wait, while holding a shared
+    // lock on the requester row. Policy/user mutation paths take the matching
+    // exclusive lock, so authority cannot be revoked between this check and
+    // the committed Job-to-Operation handoff.
+    auth::lock_policy_subject_for_execution(
+        &tx,
+        lease.tenant_id,
+        binding.requested_by_principal_id,
+    )
+    .await?;
+    let principal: OperationsJobPrincipal = fetch_one(
+        &tx,
+        "SELECT principal.kind,principal.is_system_admin, \
+                COALESCE(local_user.disabled_at IS NOT NULL,false) AS disabled \
+         FROM principals principal LEFT JOIN local_users local_user \
+           ON local_user.principal_id=principal.id \
+         WHERE principal.tenant_id=$1 AND principal.id=$2",
+        vec![
+            lease.tenant_id.into(),
+            binding.requested_by_principal_id.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::PermissionDenied)?;
+    if principal.disabled {
+        return Err(OperationsError::PermissionDenied);
+    }
+    for resource_id in &details.resource_ids {
+        for required in &required_actions {
+            if !auth::authorize_principal(
+                &tx,
+                lease.tenant_id,
+                binding.requested_by_principal_id,
+                &principal.kind,
+                principal.is_system_admin,
+                required,
+                Some(*resource_id),
+            )
+            .await?
+            {
+                return Err(OperationsError::PermissionDenied);
+            }
+        }
+    }
+
     let expected_owners: Option<JobOperationOwnerSet> = fetch_one(
         &tx,
         "SELECT \
@@ -2688,6 +2741,13 @@ async fn revalidate_job_run_authority(
             "immutable Job requester changed after the Operations handoff",
         ));
     }
+
+    // lock_current_job_run has already waited for and acquired every sorted
+    // Resource row. Share the requester lock with Policy mutation paths
+    // before reading authority, and retain it through the external-start
+    // marker transaction commit.
+    auth::lock_policy_subject_for_execution(tx, lease.tenant_id, binding.requested_by_principal_id)
+        .await?;
 
     let principal: OperationsJobPrincipal = fetch_one(
         tx,
