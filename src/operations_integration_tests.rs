@@ -789,6 +789,68 @@ struct ApplyOperationsJobHandler {
     handoff_gate: Option<Arc<ApplyGate>>,
 }
 
+#[derive(Clone)]
+struct ApplyOnlyOperationsJobHandler {
+    db: sea_orm::DatabaseConnection,
+    bridge: Arc<FakeOperationsBridge>,
+    resource_ids: Vec<Uuid>,
+}
+
+#[async_trait]
+impl crate::jobs::JobHandler for ApplyOnlyOperationsJobHandler {
+    async fn execute(
+        &self,
+        context: crate::jobs::JobContext,
+        payload: Value,
+    ) -> Result<Value, crate::jobs::JobHandlerError> {
+        let fail = |message: String| {
+            crate::jobs::JobHandlerError::Failed(crate::jobs::JobExecutionError::new(
+                "operations_job_apply_failed",
+                message,
+                false,
+            ))
+        };
+        let task_payload = payload
+            .get("task_payload")
+            .ok_or_else(|| fail("WorkPlan Task payload is missing".into()))?;
+        let plan_id = task_payload
+            .get("operation_plan_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| fail("Operation Plan ID is missing or invalid".into()))?;
+        let plan_digest = task_payload
+            .get("plan_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("Operation Plan digest is missing".into()))?
+            .to_owned();
+
+        context
+            .reserve_resources_for_operations(&self.resource_ids)
+            .await
+            .map_err(|error| fail(error.to_string()))?;
+        let response = operations::apply_plan_for_job(
+            &self.db,
+            self.bridge.as_ref(),
+            context.lease(),
+            plan_id,
+            ExecutePlan { plan_digest },
+        )
+        .await
+        .map_err(|error| fail(error.to_string()))?;
+        if response.run.status != "succeeded" {
+            return Err(fail(format!(
+                "Operations Apply completed with Run status {}",
+                response.run.status
+            )));
+        }
+        Ok(json!({
+            "operation_plan_id": plan_id,
+            "operation_run_id": response.run.id,
+            "phase": "apply",
+        }))
+    }
+}
+
 #[async_trait]
 impl crate::jobs::JobHandler for ApplyOperationsJobHandler {
     async fn execute(
@@ -1695,6 +1757,357 @@ async fn phase3_job_operations_atomic_handoff_integration() {
     db.close()
         .await
         .expect("close Job Operations handoff integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_d2_job_preview_refresh_racing_handoff_cannot_replace_executed_plan() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(16)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Preview refresh and Job handoff race integration database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "preview-handoff-owner").await;
+    let approver = create_identity(&db, Some(owner.tenant_id), "preview-handoff-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "operations:preview",
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','preview-handoff-resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the isolated Preview refresh Resource");
+    let source_id = Uuid::new_v4();
+    let authorization_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'preview-handoff-source','fake-operations',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create test Discovery source");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            json!({"endpoint":"192.0.2.91"}).into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create test Discovery authorization");
+
+    let preview_pause_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let preview_gate = Arc::new(ApplyGate {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: Some((preview_pause_armed.clone(), preview_gate.clone())),
+        phase_policy_revocation: None,
+        verify_fails: false,
+        rollback_fails: false,
+    });
+    let operations_app = httpapi::router_with_components(
+        db.clone(),
+        adapters::default_registry(),
+        None,
+        bridge.clone(),
+    );
+    let created_plan = request(
+        &operations_app,
+        Method::POST,
+        "/api/v1/operations/plans",
+        Some(&owner.token),
+        Some(json!({
+            "title":"Preview refresh concurrent with Job handoff",
+            "operation":"configure-interface",
+            "adapter_id":"fake-operations",
+            "resource_ids":[resource_id],
+            "authorization_ids":{resource_id.to_string():authorization_id},
+            "desired_state":{"interface":"eth0","mtu":9100}
+        })),
+    )
+    .await;
+    assert_eq!(created_plan.status(), StatusCode::CREATED);
+    let created_plan = json_body(created_plan).await;
+    let plan_id = Uuid::parse_str(created_plan["id"].as_str().unwrap()).unwrap();
+    let preview = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/preview"),
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = json_body(preview).await;
+    let plan_digest = preview["plan_digest"].as_str().unwrap().to_owned();
+    assert_eq!(preview["status"], "approval_required");
+    let approval = request(
+        &operations_app,
+        Method::POST,
+        &format!("/api/v1/operations/plans/{plan_id}/approvals"),
+        Some(&approver.token),
+        Some(json!({"plan_digest":plan_digest,"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(approval.status(), StatusCode::OK);
+
+    let mut registry = crate::jobs::JobRegistry::new();
+    registry
+        .register(
+            "general",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ApplyOnlyOperationsJobHandler {
+                db: db.clone(),
+                bridge: bridge.clone(),
+                resource_ids: vec![resource_id],
+            },
+        )
+        .expect("register test-only Job Operations handler");
+    let workplans_app = workplans_httpapi::router_with_registry(db.clone(), registry.clone());
+    let job_id = enqueue_operation_job(
+        &workplans_app,
+        &owner,
+        resource_id,
+        plan_id,
+        &plan_digest,
+        "Preview refresh competing with Job handoff",
+    )
+    .await;
+
+    let before_refresh = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT plan_digest,expires_at FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), plan_id.into()],
+        ))
+        .await
+        .expect("read the approved Plan before concurrent Preview refresh")
+        .expect("approved Operation Plan exists");
+    let original_expiry: chrono::DateTime<Utc> = before_refresh
+        .try_get_by("expires_at")
+        .expect("read original Preview expiry");
+    assert_eq!(
+        before_refresh
+            .try_get_by::<String, _>("plan_digest")
+            .expect("read original Plan digest"),
+        plan_digest
+    );
+
+    // Pause the refresh after it has read the approved Plan and entered the
+    // Adapter precondition path, but before it reaches the Plan update lock.
+    // The Job can then acquire the Plan lock, complete Apply, and make
+    // the old Preview update ineligible before the refresh resumes.
+    preview_pause_armed.store(true, Ordering::SeqCst);
+    let preview_started = preview_gate.started.notified();
+    let refresh_app = operations_app.clone();
+    let refresh_token = owner.token.clone();
+    let refresh_uri = format!("/api/v1/operations/plans/{plan_id}/preview");
+    let refresh = tokio::spawn(async move {
+        request(
+            &refresh_app,
+            Method::POST,
+            &refresh_uri,
+            Some(&refresh_token),
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), preview_started)
+        .await
+        .expect("Preview refresh reaches the controlled Adapter precondition pause");
+
+    let worker =
+        crate::jobs::JobWorker::new(db.clone(), registry, crate::jobs::WorkerConfig::default())
+            .expect("create Job Operations handoff race worker");
+    let worker_tick = worker
+        .run_once()
+        .await
+        .expect("complete the approved Job while Preview refresh is paused");
+    let job_diagnostics = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT jsonb_build_object('job_status',job.status,'job_error_code',job.last_error_code,'job_error_message',job.last_error_message,'attempt_status',attempt.status,'attempt_error_code',attempt.error_code,'attempt_error_message',attempt.error_message) AS state \
+             FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id \
+               AND attempt.attempt_number=(SELECT max(latest.attempt_number) FROM job_attempts latest WHERE latest.tenant_id=job.tenant_id AND latest.job_id=job.id) \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect Job and Attempt state after execution");
+    let job_diagnostics: Value = job_diagnostics
+        .expect("Job and Attempt row exists")
+        .try_get_by("state")
+        .expect("decode Job and Attempt diagnostic state");
+    let run_diagnostics: Value = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT COALESCE(jsonb_agg(jsonb_build_object('phase',phase,'status',status,'external_started',external_started_at IS NOT NULL,'error',error) ORDER BY started_at,id),'[]'::jsonb) AS states FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2",
+            vec![owner.tenant_id.into(), plan_id.into()],
+        ))
+        .await
+        .expect("inspect Operation Run state after execution")
+        .first()
+        .expect("Operation Run diagnostic row exists")
+        .try_get_by("states")
+        .expect("decode Operation Run diagnostic state");
+    assert!(
+        matches!(
+            worker_tick,
+            crate::jobs::WorkerTick::LeaseLost { job_id: processed } if processed == job_id
+        ),
+        "the completed Apply must remain fenced pending external-effect resolution: {worker_tick:?}; Job/Attempt={job_diagnostics:?}; Runs={run_diagnostics:?}"
+    );
+    assert_eq!(job_diagnostics["job_status"], "running");
+    assert_eq!(job_diagnostics["attempt_status"], "running");
+    assert_eq!(run_diagnostics[0]["phase"], "apply");
+    assert_eq!(run_diagnostics[0]["status"], "succeeded");
+    assert_eq!(run_diagnostics[0]["external_started"], true);
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.verify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.rollback_calls.load(Ordering::SeqCst), 0);
+
+    preview_gate.release.notify_one();
+    let refresh_response = refresh
+        .await
+        .expect("await the resumed concurrent Preview refresh");
+    assert_eq!(
+        refresh_response.status(),
+        StatusCode::CONFLICT,
+        "a Preview that started before handoff must not overwrite an executed Plan"
+    );
+
+    let after_refresh = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT plan_digest,expires_at,status FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), plan_id.into()],
+        ))
+        .await
+        .expect("read the Plan after the stale Preview refresh is rejected")
+        .expect("Operation Plan remains present after execution");
+    assert_eq!(
+        after_refresh
+            .try_get_by::<String, _>("plan_digest")
+            .expect("read retained Plan digest"),
+        plan_digest,
+        "the stale Preview must not replace the digest approved for execution"
+    );
+    let final_expiry: chrono::DateTime<Utc> = after_refresh
+        .try_get_by("expires_at")
+        .expect("read retained Preview expiry");
+    assert_eq!(
+        final_expiry, original_expiry,
+        "the rejected Preview must not extend or replace the original Preview expiry"
+    );
+    let final_status: String = after_refresh
+        .try_get_by("status")
+        .expect("read final Operation Plan status");
+    assert_eq!(
+        final_status, "applied",
+        "the completed Apply state must survive the rejected Preview refresh"
+    );
+
+    let retained_job_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='job' AND job_id=$3 AND state='active'",
+            vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect retained Job Resource ownership after Apply")
+        .expect("retained Job owner count row")
+        .try_get_by("count")
+        .expect("decode retained Job owner count");
+    assert_eq!(
+        retained_job_owners, 1,
+        "the Resource owner must remain with the Job while its external effect is unresolved"
+    );
+
+    let boundary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status AS run_status,run.external_started_at IS NOT NULL AS run_external,attempt.status AS attempt_status,attempt.external_started_at IS NOT NULL AS attempt_external,job.status AS job_status \
+             FROM operation_runs run JOIN jobs job ON job.tenant_id=run.tenant_id AND job.id=run.job_id \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=run.job_attempt_number \
+             WHERE run.tenant_id=$1 AND run.plan_id=$2 AND run.execution_origin='job' AND run.phase='apply'",
+            vec![owner.tenant_id.into(), plan_id.into()],
+        ))
+        .await
+        .expect("inspect successful Job execution markers after the Preview race")
+        .expect("Job Apply phase Run exists");
+    assert_eq!(
+        boundary.try_get_by::<String, _>("run_status").unwrap(),
+        "succeeded"
+    );
+    assert!(boundary.try_get_by::<bool, _>("run_external").unwrap());
+    assert_eq!(
+        boundary.try_get_by::<String, _>("attempt_status").unwrap(),
+        "running"
+    );
+    assert!(boundary.try_get_by::<bool, _>("attempt_external").unwrap());
+    assert_eq!(
+        boundary.try_get_by::<String, _>("job_status").unwrap(),
+        "running"
+    );
+
+    db.close()
+        .await
+        .expect("close Preview refresh and Job handoff race database");
 }
 
 #[tokio::test]
