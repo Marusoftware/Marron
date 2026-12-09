@@ -1116,6 +1116,7 @@ async fn phase3_job_operations_atomic_handoff_integration() {
         .await
         .expect("create Job Operations target Resource");
     }
+
     // Verify that each Job phase can rely on Resource-scoped grants. Remove
     // the requester's global grants for pre-change backup, Verify, and
     // Rollback, then grant those actions separately on both target Resources.
