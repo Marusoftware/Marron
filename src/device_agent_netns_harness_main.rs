@@ -1,0 +1,816 @@
+#[path = "device_agent.rs"]
+mod device_agent;
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use chrono::Utc;
+use ring::digest::{SHA256, digest};
+use serde_json::{Value, json};
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+use device_agent::{
+    DeviceAgent, DeviceAgentClientConfig, DeviceAgentConfig, DeviceCommandEnvelope,
+    DeviceCommandRequest, DeviceOperationStatus, DeviceResolutionRequest,
+};
+
+const WAIT_LIMIT: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+struct AgentSpec {
+    config: DeviceAgentConfig,
+    client: DeviceAgentClientConfig,
+    gate_dir: PathBuf,
+    log_path: PathBuf,
+    interface: String,
+}
+
+struct RunningAgent {
+    spec: AgentSpec,
+    child: Option<Child>,
+}
+
+impl RunningAgent {
+    fn start(spec: AgentSpec, gate: Option<&str>) -> Result<Self, String> {
+        let mut agent = Self { spec, child: None };
+        agent.spawn(gate)?;
+        Ok(agent)
+    }
+
+    fn spawn(&mut self, gate: Option<&str>) -> Result<(), String> {
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.spec.log_path)
+            .map_err(|error| format!("open Agent log: {error}"))?;
+        let stderr = log
+            .try_clone()
+            .map_err(|error| format!("clone Agent log: {error}"))?;
+        let config = &self.spec.config;
+        let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+        command
+            .arg("agent")
+            .env(
+                "MARRON_DEVICE_AGENT_TENANT_ID",
+                config.tenant_id.to_string(),
+            )
+            .env(
+                "MARRON_DEVICE_AGENT_RESOURCE_ID",
+                config.resource_id.to_string(),
+            )
+            .env(
+                "MARRON_DEVICE_AGENT_DEVICE_IDENTITY",
+                config.device_identity.to_string(),
+            )
+            .env(
+                "MARRON_DEVICE_AGENT_DEVICE_EPOCH",
+                config.device_epoch.to_string(),
+            )
+            .env("MARRON_DEVICE_AGENT_DATABASE_PATH", &config.database_path)
+            .env("MARRON_DEVICE_AGENT_SOCKET_PATH", &config.socket_path)
+            .env(
+                "MARRON_DEVICE_AGENT_SHARED_KEY_FILE",
+                &config.shared_key_file,
+            )
+            .env(
+                "MARRON_DEVICE_AGENT_ALLOWED_INTERFACES",
+                config.allowed_interfaces.join(","),
+            )
+            .env("MARRON_DEVICE_AGENT_IP_BINARY", &config.ip_binary)
+            .env("MARRON_DEVICE_AGENT_BRIDGE_BINARY", &config.bridge_binary)
+            .env("MARRON_DEVICE_AGENT_TEST_ALLOW_ISOLATED_NETNS", "1")
+            .env("MARRON_DEVICE_AGENT_TEST_GATE_DIR", &self.spec.gate_dir)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr));
+        if let Some(gate) = gate {
+            command.env("MARRON_DEVICE_AGENT_TEST_GATE", gate);
+        } else {
+            command.env_remove("MARRON_DEVICE_AGENT_TEST_GATE");
+        }
+        self.child = Some(
+            command
+                .spawn()
+                .map_err(|error| format!("start Device Agent: {error}"))?,
+        );
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        match child.kill() {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(format!("stop Device Agent: {error}")),
+        }
+        child
+            .wait()
+            .map_err(|error| format!("wait for Device Agent exit: {error}"))?;
+        Ok(())
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().ok().flatten().is_none())
+    }
+
+    async fn restart(&mut self, gate: Option<&str>) -> Result<(), String> {
+        self.stop()?;
+        self.spawn(gate)?;
+        wait_agent_ready(&self.spec.client).await?;
+        Ok(())
+    }
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match std::env::args().nth(1).as_deref().unwrap_or("campaign") {
+        "agent" => {
+            let config = DeviceAgentConfig::from_env().map_err(std::io::Error::other)?;
+            let agent = DeviceAgent::open(config)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            agent.serve().await?;
+        }
+        "campaign" => run_campaign().await.map_err(std::io::Error::other)?,
+        _ => return Err("usage: marron-device-agent-netns-harness [campaign|agent]".into()),
+    }
+    Ok(())
+}
+
+async fn run_campaign() -> Result<(), String> {
+    ensure_test_namespace()?;
+    ensure_cap_net_admin()?;
+    if std::env::var("MARRON_ENABLE_DEVICE_AGENT_MUTATIONS").as_deref() != Ok("1") {
+        return Err("campaign requires MARRON_ENABLE_DEVICE_AGENT_MUTATIONS=1".into());
+    }
+
+    let root = std::env::temp_dir().join(format!("marron-device-agent-netns-{}", Uuid::new_v4()));
+    fs::create_dir(&root).map_err(|error| format!("create campaign directory: {error}"))?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("protect campaign directory: {error}"))?;
+    let result = run_campaign_in(&root).await;
+    if let Err(error) = &result {
+        eprintln!("Device Agent campaign failed: {error}");
+        eprintln!("Agent logs and state retained at {}", root.display());
+    } else {
+        fs::remove_dir_all(&root)
+            .map_err(|error| format!("remove completed campaign state: {error}"))?;
+    }
+    result
+}
+
+async fn run_campaign_in(root: &Path) -> Result<(), String> {
+    let gates = root.join("gates");
+    fs::create_dir(&gates).map_err(|error| format!("create gate directory: {error}"))?;
+    fs::set_permissions(&gates, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("protect gate directory: {error}"))?;
+
+    let wrapper = root.join("ip-test-wrapper");
+    write_private(&wrapper, IP_WRAPPER.as_bytes(), 0o700)?;
+    let control_dir = root.to_path_buf();
+    let spec_a = create_agent_spec(root, &gates, &wrapper, "marron0", "a")?;
+    let spec_b = create_agent_spec(root, &gates, &wrapper, "marron1", "b")?;
+    provision_agent(&spec_a).await?;
+    provision_agent(&spec_b).await?;
+
+    let mut agent_a = RunningAgent::start(spec_a.clone(), None)?;
+    let mut agent_b = RunningAgent::start(spec_b.clone(), None)?;
+    wait_agent_ready(&spec_a.client).await?;
+    wait_agent_ready(&spec_b.client).await?;
+    println!("PASS: both Resource Agents are ready over protected Unix sockets");
+
+    let first = command(&spec_a, 20, 1400);
+    let first_id = first.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, first.clone()).await?,
+        first_id,
+        "first command",
+    )?;
+    assert_mtu("marron0", 1400).await?;
+
+    let wrapper_log = fs::read_to_string(root.join("ip-command.log")).unwrap_or_default();
+    let expected = "link set dev marron0 mtu 1400";
+    if wrapper_log.lines().filter(|line| *line == expected).count() != 1 {
+        return Err("first command did not execute exactly once".into());
+    }
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, first.clone()).await?,
+        first_id,
+        "duplicate command",
+    )?;
+    let same_generation = command_with_ids(&spec_a, 20, 1410, Uuid::new_v4());
+    expect_error(
+        device_agent::submit_device_command(&spec_a.client, same_generation).await,
+        "generation_conflict",
+        "second operation at the same generation",
+    )?;
+    let stale = command_with_ids(&spec_a, 19, 1420, Uuid::new_v4());
+    expect_error(
+        device_agent::submit_device_command(&spec_a.client, stale).await,
+        "stale_fence",
+        "older generation",
+    )?;
+    let wrapper_log = fs::read_to_string(root.join("ip-command.log")).unwrap_or_default();
+    if wrapper_log.lines().filter(|line| *line == expected).count() != 1 {
+        return Err("duplicate / stale requests caused a second device command".into());
+    }
+    println!("PASS: stale generations are rejected and duplicate operation IDs are idempotent");
+
+    set_ip_gate(&control_dir, "link set dev marron0 mtu 1300", "before")?;
+    let lower = command(&spec_a, 21, 1300);
+    let lower_id = lower.envelope.operation_id;
+    let lower_client = spec_a.client.clone();
+    let lower_task =
+        tokio::spawn(
+            async move { device_agent::submit_device_command(&lower_client, lower).await },
+        );
+    wait_file(&root.join("ip-command-entered"), &mut agent_a).await?;
+    let higher = command(&spec_a, 22, 1350);
+    let higher_client = spec_a.client.clone();
+    let higher_task =
+        tokio::spawn(
+            async move { device_agent::submit_device_command(&higher_client, higher).await },
+        );
+    sleep(Duration::from_millis(250)).await;
+    if higher_task.is_finished() {
+        return Err("higher generation bypassed the active Resource mutation queue".into());
+    }
+    touch(&root.join("ip-command-release"))?;
+    assert_succeeded(
+        lower_task
+            .await
+            .map_err(|error| format!("join lower generation request: {error}"))??,
+        lower_id,
+        "serialized lower generation",
+    )?;
+    let higher_status = timeout(WAIT_LIMIT, higher_task)
+        .await
+        .map_err(|_| "higher generation did not finish after queue release".to_owned())?
+        .map_err(|error| format!("join higher generation request: {error}"))??;
+    if higher_status.status != "succeeded" {
+        return Err(format!(
+            "higher generation ended as {}",
+            higher_status.status
+        ));
+    }
+    assert_mtu("marron0", 1350).await?;
+    clear_ip_gate(&control_dir)?;
+    println!("PASS: concurrent Resource commands serialize in generation order");
+
+    let accepted = command(&spec_a, 23, 1460);
+    let accepted_id = accepted.envelope.operation_id;
+    agent_a.restart(Some("after-accept")).await?;
+    let accepted_client = spec_a.client.clone();
+    let accepted_task = tokio::spawn(async move {
+        device_agent::submit_device_command(&accepted_client, accepted).await
+    });
+    wait_file(
+        &gates.join(format!("after-accept-{accepted_id}.entered")),
+        &mut agent_a,
+    )
+    .await?;
+    agent_a.stop()?;
+    let _ = timeout(Duration::from_secs(7), accepted_task).await;
+    agent_a.restart(None).await?;
+    let recovered = wait_status(&spec_a.client, accepted_id, "succeeded").await?;
+    assert_succeeded(recovered, accepted_id, "accepted command restart recovery")?;
+    assert_mtu("marron0", 1460).await?;
+    println!("PASS: an accepted command resumes after Agent restart with the same operation ID");
+
+    let lost_reply = command(&spec_a, 24, 1470);
+    let lost_reply_id = lost_reply.envelope.operation_id;
+    agent_a.restart(Some("before-command-response")).await?;
+    let lost_reply_client = spec_a.client.clone();
+    let lost_reply_task = tokio::spawn(async move {
+        device_agent::submit_device_command(&lost_reply_client, lost_reply).await
+    });
+    wait_file(
+        &gates.join(format!("before-command-response-{lost_reply_id}.entered")),
+        &mut agent_a,
+    )
+    .await?;
+    let reconciled = timeout(Duration::from_secs(9), lost_reply_task)
+        .await
+        .map_err(|_| "Core-side client did not recover the withheld Agent response".to_owned())?
+        .map_err(|error| format!("join lost-response client: {error}"))??;
+    assert_succeeded(reconciled, lost_reply_id, "lost-response status lookup")?;
+    touch(&gates.join(format!("before-command-response-{lost_reply_id}.release")))?;
+    assert_mtu("marron0", 1470).await?;
+    println!(
+        "PASS: a withheld HTTP response is reconciled by status lookup for the same operation ID"
+    );
+
+    set_ip_gate(&control_dir, "link set dev marron0 mtu 1480", "after")?;
+    let interrupted = command(&spec_a, 25, 1480);
+    let interrupted_id = interrupted.envelope.operation_id;
+    let interrupted_client = spec_a.client.clone();
+    let interrupted_task = tokio::spawn(async move {
+        device_agent::submit_device_command(&interrupted_client, interrupted).await
+    });
+    wait_file(&root.join("ip-command-applied"), &mut agent_a).await?;
+    let in_progress = device_agent::lookup_device_operation_status(&spec_a.client, interrupted_id)
+        .await?
+        .ok_or_else(|| "status lookup lost the running command".to_owned())?;
+    if in_progress.status != "running" {
+        return Err(format!(
+            "expected running before crash, got {}",
+            in_progress.status
+        ));
+    }
+    agent_a.stop()?;
+    let _ = timeout(Duration::from_secs(7), interrupted_task).await;
+    clear_ip_gate(&control_dir)?;
+    agent_a.restart(None).await?;
+    let unknown = wait_status(&spec_a.client, interrupted_id, "unknown").await?;
+    if unknown.status != "unknown" {
+        return Err(format!(
+            "interrupted command was not recovered as unknown: {}",
+            unknown.status
+        ));
+    }
+    assert_mtu("marron0", 1480).await?;
+    let blocked = command(&spec_a, 26, 1490);
+    expect_error(
+        device_agent::submit_device_command(&spec_a.client, blocked).await,
+        "resource_blocked",
+        "higher generation while an earlier command is unknown",
+    )?;
+    resolve_succeeded(&spec_a, interrupted_id).await?;
+    let after_resolution = command(&spec_a, 26, 1490);
+    let after_resolution_id = after_resolution.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, after_resolution).await?,
+        after_resolution_id,
+        "command after explicit reconciliation",
+    )?;
+    assert_mtu("marron0", 1490).await?;
+    println!(
+        "PASS: restart during a device write yields unknown, blocks later writes, and requires signed reconciliation"
+    );
+
+    let resource_b_first = command(&spec_b, 1, 1410);
+    let resource_b_first_id = resource_b_first.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, resource_b_first).await?,
+        resource_b_first_id,
+        "second Resource first command",
+    )?;
+    set_ip_gate(&control_dir, "link set dev marron1 mtu 1450", "after")?;
+    let resource_b_partial = command(&spec_b, 2, 1450);
+    let resource_b_partial_id = resource_b_partial.envelope.operation_id;
+    let partial_client = spec_b.client.clone();
+    let partial_task = tokio::spawn(async move {
+        device_agent::submit_device_command(&partial_client, resource_b_partial).await
+    });
+    wait_file(&root.join("ip-command-applied"), &mut agent_b).await?;
+    let resource_a_terminal =
+        device_agent::lookup_device_operation_status(&spec_a.client, after_resolution_id)
+            .await?
+            .ok_or_else(|| "first Resource status disappeared".to_owned())?;
+    let resource_b_running =
+        device_agent::lookup_device_operation_status(&spec_b.client, resource_b_partial_id)
+            .await?
+            .ok_or_else(|| "second Resource status disappeared".to_owned())?;
+    if resource_a_terminal.status != "succeeded" || resource_b_running.status != "running" {
+        return Err(format!(
+            "two-Resource partial state mismatch: Resource A={}, Resource B={}",
+            resource_a_terminal.status, resource_b_running.status
+        ));
+    }
+    agent_b.stop()?;
+    let _ = timeout(Duration::from_secs(7), partial_task).await;
+    clear_ip_gate(&control_dir)?;
+    agent_b.restart(None).await?;
+    let resource_b_unknown = wait_status(&spec_b.client, resource_b_partial_id, "unknown").await?;
+    if resource_b_unknown.status != "unknown" {
+        return Err("partial Resource command was not recovered as unknown".into());
+    }
+    let resource_a_still_succeeded =
+        device_agent::lookup_device_operation_status(&spec_a.client, after_resolution_id)
+            .await?
+            .ok_or_else(|| "completed Resource A command disappeared".to_owned())?;
+    if resource_a_still_succeeded.status != "succeeded" {
+        return Err(
+            "completed Resource A command changed status during Resource B recovery".into(),
+        );
+    }
+    assert_mtu("marron0", 1490).await?;
+    assert_mtu("marron1", 1450).await?;
+    let blocked_b = command(&spec_b, 3, 1460);
+    expect_error(
+        device_agent::submit_device_command(&spec_b.client, blocked_b).await,
+        "resource_blocked",
+        "partial Resource B unresolved command",
+    )?;
+    resolve_succeeded(&spec_b, resource_b_partial_id).await?;
+    let resource_b_final = command(&spec_b, 3, 1460);
+    let resource_b_final_id = resource_b_final.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, resource_b_final).await?,
+        resource_b_final_id,
+        "Resource B after explicit reconciliation",
+    )?;
+    assert_mtu("marron1", 1460).await?;
+    println!("PASS: two independent Resources retain separate outcomes during a partial failure");
+
+    agent_a.stop()?;
+    agent_b.stop()?;
+    println!("All Disposable Network Namespace Device Agent checks passed.");
+    Ok(())
+}
+
+fn create_agent_spec(
+    root: &Path,
+    gates: &Path,
+    wrapper: &Path,
+    interface: &str,
+    label: &str,
+) -> Result<AgentSpec, String> {
+    let directory = root.join(label);
+    let state = directory.join("state");
+    let socket = directory.join("socket");
+    fs::create_dir_all(&state).map_err(|error| format!("create Agent state dir: {error}"))?;
+    fs::create_dir_all(&socket).map_err(|error| format!("create Agent socket dir: {error}"))?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("protect Agent dir: {error}"))?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("protect Agent state dir: {error}"))?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("protect Agent socket dir: {error}"))?;
+    let key_path = state.join("agent.key");
+    let mut key = [0_u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut key))
+        .map_err(|error| format!("read random Agent key: {error}"))?;
+    write_private(&key_path, &key, 0o600)?;
+
+    let tenant_id = Uuid::new_v4();
+    let resource_id = Uuid::new_v4();
+    let device_identity = Uuid::new_v4();
+    let device_epoch = Uuid::new_v4();
+    let database_path = state.join("agent.sqlite");
+    let socket_path = socket.join("agent.sock");
+    let config = DeviceAgentConfig {
+        tenant_id,
+        resource_id,
+        device_identity,
+        device_epoch,
+        database_path,
+        socket_path,
+        shared_key_file: key_path,
+        allowed_interfaces: vec![interface.to_owned()],
+        ip_binary: wrapper.to_path_buf(),
+        bridge_binary: PathBuf::from("/usr/sbin/bridge"),
+    };
+    let client = DeviceAgentClientConfig {
+        tenant_id,
+        resource_id,
+        device_identity,
+        device_epoch,
+        socket_path: config.socket_path.clone(),
+        shared_key_file: config.shared_key_file.clone(),
+    };
+    Ok(AgentSpec {
+        config,
+        client,
+        gate_dir: gates.to_path_buf(),
+        log_path: directory.join("agent.log"),
+        interface: interface.to_owned(),
+    })
+}
+
+async fn provision_agent(spec: &AgentSpec) -> Result<(), String> {
+    DeviceAgent::provision(spec.config.clone()).await
+}
+
+fn command(spec: &AgentSpec, generation: i64, mtu: u64) -> DeviceCommandRequest {
+    command_with_ids(spec, generation, mtu, Uuid::new_v4())
+}
+
+fn command_with_ids(
+    spec: &AgentSpec,
+    generation: i64,
+    mtu: u64,
+    operation_id: Uuid,
+) -> DeviceCommandRequest {
+    let intent = json!({
+        "action": "set_mtu",
+        "interface": spec.interface,
+        "mtu": mtu,
+    });
+    let intent_digest = digest_hex(&serde_json::to_vec(&intent).expect("serialize intent"));
+    let issued_at = Utc::now();
+    DeviceCommandRequest {
+        envelope: DeviceCommandEnvelope {
+            schema_version: 1,
+            tenant_id: spec.client.tenant_id,
+            resource_id: spec.client.resource_id,
+            device_identity: spec.client.device_identity,
+            device_epoch: spec.client.device_epoch,
+            operation_run_id: Uuid::new_v4(),
+            operation_id,
+            phase: "apply".into(),
+            step_id: Uuid::new_v4(),
+            ownership_generation: generation,
+            plan_digest: digest_hex(
+                format!("plan-{}-{generation}", spec.client.resource_id).as_bytes(),
+            ),
+            intent_digest,
+            actor_principal_id: Uuid::new_v4(),
+            issued_at,
+            expires_at: issued_at + chrono::Duration::minutes(5),
+            compensates_operation_id: None,
+            retries_operation_id: None,
+            request_signature: String::new(),
+        },
+        intent,
+    }
+}
+
+async fn wait_agent_ready(config: &DeviceAgentClientConfig) -> Result<(), String> {
+    timeout(WAIT_LIMIT, async {
+        loop {
+            if device_agent::device_agent_available(config).await {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Device Agent did not become ready".to_owned())
+}
+
+async fn wait_status(
+    config: &DeviceAgentClientConfig,
+    operation_id: Uuid,
+    expected: &str,
+) -> Result<DeviceOperationStatus, String> {
+    timeout(WAIT_LIMIT, async {
+        loop {
+            if let Ok(Some(status)) =
+                device_agent::lookup_device_operation_status(config, operation_id).await
+                && status.status == expected
+            {
+                return Some(status);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("Agent operation {operation_id} did not reach {expected}"))?
+    .ok_or_else(|| format!("Agent operation {operation_id} status was not returned"))
+}
+
+async fn resolve_succeeded(spec: &AgentSpec, operation_id: Uuid) -> Result<(), String> {
+    let issued_at = Utc::now();
+    let status = device_agent::submit_device_resolution(
+        &spec.client,
+        DeviceResolutionRequest {
+            schema_version: 1,
+            resolution_id: Uuid::new_v4(),
+            operation_id,
+            tenant_id: spec.client.tenant_id,
+            resource_id: spec.client.resource_id,
+            device_identity: spec.client.device_identity,
+            device_epoch: spec.client.device_epoch,
+            actor_principal_id: Uuid::new_v4(),
+            decision: "confirmed_succeeded".into(),
+            rationale: "Disposable namespace inspection confirmed the target state.".into(),
+            evidence_digest: digest_hex(format!("observed:{operation_id}").as_bytes()),
+            issued_at,
+            expires_at: issued_at + chrono::Duration::minutes(5),
+            request_signature: String::new(),
+        },
+    )
+    .await?;
+    if status.status != "succeeded" {
+        return Err(format!("Agent resolution returned {}", status.status));
+    }
+    Ok(())
+}
+
+fn assert_succeeded(
+    status: DeviceOperationStatus,
+    expected_operation: Uuid,
+    label: &str,
+) -> Result<(), String> {
+    if status.operation_id != expected_operation || status.status != "succeeded" {
+        return Err(format!(
+            "{label}: expected operation {expected_operation} succeeded, got {} {}",
+            status.operation_id, status.status
+        ));
+    }
+    Ok(())
+}
+
+fn expect_error<T>(result: Result<T, String>, expected: &str, label: &str) -> Result<(), String> {
+    match result {
+        Err(error) if error.contains(expected) => Ok(()),
+        Err(error) => Err(format!("{label}: expected {expected}, got {error}")),
+        Ok(_) => Err(format!("{label}: request unexpectedly succeeded")),
+    }
+}
+
+async fn assert_mtu(interface: &str, expected: u64) -> Result<(), String> {
+    let output = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", interface])
+        .output()
+        .map_err(|error| format!("inspect {interface}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not inspect disposable interface {interface}"
+        ));
+    }
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("parse {interface} state: {error}"))?;
+    let actual = value
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("mtu"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{interface} MTU is missing from iproute2 JSON"))?;
+    if actual != expected {
+        return Err(format!("{interface} MTU expected {expected}, got {actual}"));
+    }
+    Ok(())
+}
+
+async fn wait_file(path: &Path, agent: &mut RunningAgent) -> Result<(), String> {
+    timeout(WAIT_LIMIT, async {
+        loop {
+            if path.exists() {
+                return true;
+            }
+            if !agent.is_alive() {
+                return false;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("timed out waiting for checkpoint {}", path.display()))?
+    .then_some(())
+    .ok_or_else(|| {
+        format!(
+            "Agent exited before checkpoint {}; log: {}",
+            path.display(),
+            agent.spec.log_path.display()
+        )
+    })
+}
+
+fn set_ip_gate(root: &Path, selector: &str, mode: &str) -> Result<(), String> {
+    fs::write(root.join("ip-gate-selector"), selector)
+        .map_err(|error| format!("set ip command selector: {error}"))?;
+    fs::write(root.join("ip-gate-mode"), mode)
+        .map_err(|error| format!("set ip command gate mode: {error}"))?;
+    for marker in [
+        "ip-command-entered",
+        "ip-command-applied",
+        "ip-command-release",
+    ] {
+        let _ = fs::remove_file(root.join(marker));
+    }
+    Ok(())
+}
+
+fn clear_ip_gate(root: &Path) -> Result<(), String> {
+    for name in [
+        "ip-gate-selector",
+        "ip-gate-mode",
+        "ip-command-entered",
+        "ip-command-applied",
+        "ip-command-release",
+    ] {
+        let _ = fs::remove_file(root.join(name));
+    }
+    Ok(())
+}
+
+fn touch(path: &Path) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("create release file {}: {error}", path.display()))?;
+    file.write_all(b"release\n")
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("persist release file {}: {error}", path.display()))
+}
+
+fn write_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|error| format!("create {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("write {}: {error}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("protect {}: {error}", path.display()))
+}
+
+fn ensure_test_namespace() -> Result<(), String> {
+    let host = std::env::var("MARRON_DEVICE_AGENT_TEST_HOST_NETNS")
+        .map_err(|_| "namespace launcher did not pass the original host namespace ID".to_owned())?;
+    let current = fs::read_link("/proc/self/ns/net")
+        .map_err(|error| format!("read current namespace identity: {error}"))?
+        .to_string_lossy()
+        .into_owned();
+    if current == host {
+        return Err("refusing to run: process is still in the host network namespace".into());
+    }
+    Ok(())
+}
+
+fn ensure_cap_net_admin() -> Result<(), String> {
+    let status = fs::read_to_string("/proc/self/status")
+        .map_err(|error| format!("read process capabilities: {error}"))?;
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        .ok_or_else(|| "effective capabilities are unavailable".to_owned())?;
+    if effective & (1_u64 << 12) == 0 {
+        return Err("Disposable namespace does not have CAP_NET_ADMIN".into());
+    }
+    Ok(())
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    let value = digest(&SHA256, bytes);
+    value
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+const IP_WRAPPER: &str = r##"#!/usr/bin/python3
+import os
+import subprocess
+import sys
+import time
+
+root = os.environ["MARRON_DEVICE_AGENT_TEST_GATE_DIR"]
+args = sys.argv[1:]
+command = " ".join(args)
+with open(os.path.join(os.path.dirname(root), "ip-command.log"), "a", encoding="utf-8") as log:
+    log.write(command + "\n")
+    log.flush()
+    os.fsync(log.fileno())
+
+selector_path = os.path.join(os.path.dirname(root), "ip-gate-selector")
+mode_path = os.path.join(os.path.dirname(root), "ip-gate-mode")
+selector = open(selector_path, encoding="utf-8").read() if os.path.exists(selector_path) else ""
+mode = open(mode_path, encoding="utf-8").read() if os.path.exists(mode_path) else ""
+gate = bool(selector and selector == command and mode in ("before", "after"))
+base = os.path.dirname(root)
+
+def wait_release():
+    release = os.path.join(base, "ip-command-release")
+    deadline = time.monotonic() + 90
+    while not os.path.exists(release):
+        if time.monotonic() >= deadline:
+            print("test gate timed out", file=sys.stderr)
+            sys.exit(124)
+        time.sleep(0.02)
+
+if gate:
+    marker = "ip-command-entered" if mode == "before" else "ip-command-applied"
+    with open(os.path.join(base, marker), "x", encoding="utf-8") as file:
+        file.write(command)
+        file.flush()
+        os.fsync(file.fileno())
+    if mode == "before":
+        wait_release()
+
+result = subprocess.run(["/usr/sbin/ip", *args], stdin=subprocess.DEVNULL, capture_output=True)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+if result.returncode != 0:
+    sys.exit(result.returncode)
+if gate and mode == "after":
+    wait_release()
+"##;

@@ -61,6 +61,7 @@ mod tests {
                 "m20261206_000021_workplan_job_integration",
                 "m20261207_000022_resource_execution_ownership",
                 "m20261207_000023_job_operations_handoff",
+                "m20261213_000024_operation_device_commands",
             ]
         );
     }
@@ -302,9 +303,7 @@ mod tests {
             "the old lock view must project the canonical owner"
         );
 
-        Migrator::down(&db, Some(1))
-            .await
-            .expect("empty Job Operations binding history should permit Migration 0023 Down");
+        rollback_from(&db, "m20261207_000023_job_operations_handoff").await;
         let handoff_guard_removed = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,

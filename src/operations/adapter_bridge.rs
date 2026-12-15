@@ -53,6 +53,23 @@ fn authorization_target_matches(expected: Option<&Value>, current: &Value) -> bo
 }
 
 impl AdapterRegistryOperationsBridge {
+    fn allows_unfenced_test_adapter(adapter_id: &str) -> bool {
+        #[cfg(test)]
+        {
+            let _ = adapter_id;
+            true
+        }
+        #[cfg(all(not(test), feature = "test-core-harness"))]
+        {
+            adapter_id == "marron-test-crash-gate"
+        }
+        #[cfg(all(not(test), not(feature = "test-core-harness")))]
+        {
+            let _ = adapter_id;
+            false
+        }
+    }
+
     pub fn new(
         db: DatabaseConnection,
         registry: AdapterRegistry,
@@ -336,15 +353,6 @@ impl AdapterRegistryOperationsBridge {
             credential.redact_string(&mut error.message);
         }
         AdapterError::Failed(error.message)
-    }
-
-    fn skipped_step(ordinal: usize, message: &str) -> AdapterStepResult {
-        AdapterStepResult {
-            ordinal: ordinal as u32,
-            status: "skipped".into(),
-            result: json!({}),
-            error: Some(message.to_owned()),
-        }
     }
 
     fn approval_authorization() -> ApplyAuthorization {
@@ -729,23 +737,40 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     "config.apply for selected Resource",
                 ));
             }
-            requests.push((*resource_id, adapter_request));
+            let fencing = request.device_commands.get(resource_id).cloned();
+            if fencing.is_none() && !Self::allows_unfenced_test_adapter(&request.plan.adapter_id) {
+                return Err(AdapterError::Failed(format!(
+                    "Adapter '{}' has no durable Resource fencing record for Resource {resource_id}",
+                    request.plan.adapter_id
+                )));
+            }
+            requests.push((*resource_id, adapter_request, fencing));
         }
 
         let mut steps = Vec::with_capacity(requests.len());
-        let mut failed = false;
-        for (index, (resource_id, adapter_request)) in requests.iter().enumerate() {
-            if failed {
-                steps.push(Self::skipped_step(
-                    index + 1,
-                    "Skipped because an earlier Resource failed",
-                ));
-                continue;
-            }
-            match adapter
-                .apply(adapter_request, Self::approval_authorization())
-                .await
-            {
+        for (index, (resource_id, adapter_request, fencing)) in requests.iter().enumerate() {
+            let applied = match fencing {
+                Some(fencing) => {
+                    adapter
+                        .apply_with_fencing(
+                            adapter_request,
+                            fencing,
+                            Self::approval_authorization(),
+                        )
+                        .await
+                }
+                None if Self::allows_unfenced_test_adapter(&request.plan.adapter_id) => {
+                    adapter
+                        .apply(adapter_request, Self::approval_authorization())
+                        .await
+                }
+                None => Err(crate::adapters::AdapterError::new(
+                    "fencing_unsupported",
+                    "mutating Adapter has no durable Resource fencing record",
+                    false,
+                )),
+            };
+            match applied {
                 Ok(mut result) => {
                     Self::redact_result(adapter_request, &mut result);
                     let succeeded = result
@@ -759,7 +784,6 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                             json!({"resource_id": resource_id, "data": result.data, "metadata": result.metadata}),
                         ));
                     } else {
-                        failed = true;
                         steps.push(Self::failed_step(
                             index + 1,
                             &format!(
@@ -769,10 +793,12 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     }
                 }
                 Err(error) => {
-                    failed = true;
                     steps.push(Self::failed_step(
                         index + 1,
-                        &format!("Apply failed for Resource {resource_id}: {}", error.message),
+                        &format!(
+                            "{}: Apply failed for Resource {resource_id}: {}",
+                            error.code, error.message
+                        ),
                     ));
                 }
             }
@@ -946,23 +972,42 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     "config.rollback for selected Resource",
                 ));
             }
-            requests.push((*resource_id, adapter_request, backup.clone()));
+            let fencing = request.device_commands.get(resource_id).cloned();
+            if fencing.is_none() && !Self::allows_unfenced_test_adapter(&request.plan.adapter_id) {
+                return Err(AdapterError::Failed(format!(
+                    "Adapter '{}' has no durable Rollback fencing record for Resource {resource_id}",
+                    request.plan.adapter_id
+                )));
+            }
+            requests.push((*resource_id, adapter_request, backup.clone(), fencing));
         }
 
         let mut steps = Vec::with_capacity(requests.len());
-        let mut failed = false;
-        for (index, (resource_id, adapter_request, backup)) in requests.iter().enumerate() {
-            if failed {
-                steps.push(Self::skipped_step(
-                    index + 1,
-                    "Skipped because an earlier Resource rollback failed",
-                ));
-                continue;
-            }
-            match adapter
-                .rollback(adapter_request, backup, Self::approval_authorization())
-                .await
-            {
+        for (index, (resource_id, adapter_request, backup, fencing)) in requests.iter().enumerate()
+        {
+            let rolled_back = match fencing {
+                Some(fencing) => {
+                    adapter
+                        .rollback_with_fencing(
+                            adapter_request,
+                            backup,
+                            fencing,
+                            Self::approval_authorization(),
+                        )
+                        .await
+                }
+                None if Self::allows_unfenced_test_adapter(&request.plan.adapter_id) => {
+                    adapter
+                        .rollback(adapter_request, backup, Self::approval_authorization())
+                        .await
+                }
+                None => Err(crate::adapters::AdapterError::new(
+                    "fencing_unsupported",
+                    "mutating Adapter has no durable Resource fencing record for Rollback",
+                    false,
+                )),
+            };
+            match rolled_back {
                 Ok(mut result) => {
                     Self::redact_result(adapter_request, &mut result);
                     let succeeded = result
@@ -976,7 +1021,6 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                             json!({"resource_id": resource_id, "data": result.data, "metadata": result.metadata}),
                         ));
                     } else {
-                        failed = true;
                         steps.push(Self::failed_step(
                             index + 1,
                             &format!("Adapter reported an unsuccessful Rollback for Resource {resource_id}"),
@@ -984,12 +1028,11 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                     }
                 }
                 Err(error) => {
-                    failed = true;
                     steps.push(Self::failed_step(
                         index + 1,
                         &format!(
-                            "Rollback failed for Resource {resource_id}: {}",
-                            error.message
+                            "{}: Rollback failed for Resource {resource_id}: {}",
+                            error.code, error.message
                         ),
                     ));
                 }
@@ -1288,6 +1331,7 @@ mod tests {
             },
             backup_references: Vec::new(),
             backup_payloads: None,
+            device_commands: Default::default(),
         };
 
         let result: AdapterVerifyReport = bridge.verify(&request).await.unwrap();

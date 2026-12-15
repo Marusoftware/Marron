@@ -997,6 +997,32 @@ async fn resolve_linked_job_operation_in(
         }
     };
     let operation_resolution_id = Uuid::new_v4();
+    crate::operations::reconcile_device_agent_commands(
+        transaction,
+        tenant_id,
+        run.id,
+        &resource_ids,
+        actor_principal_id,
+        operation_resolution_id,
+        op_decision,
+        rationale,
+        evidence,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::operations::OperationsError::Database(error) => JobsError::Database(error),
+        crate::operations::OperationsError::PermissionDenied => JobsError::PermissionDenied,
+        crate::operations::OperationsError::Protected(resource_id, reason) => {
+            JobsError::ResourceProtected(resource_id, reason)
+        }
+        crate::operations::OperationsError::NotFound => JobsError::NotFound,
+        crate::operations::OperationsError::Invalid(message)
+        | crate::operations::OperationsError::Conflict(message) => JobsError::Invalid(message),
+        crate::operations::OperationsError::MissingCapability(_)
+        | crate::operations::OperationsError::Adapter(_) => JobsError::Invalid(
+            "Device Agent reconciliation could not safely complete for the linked Operation Run",
+        ),
+    })?;
     execute(
         transaction,
         "INSERT INTO operation_run_resolutions (id,tenant_id,run_id,actor_principal_id,decision,rationale,evidence) \
@@ -1265,13 +1291,24 @@ async fn resolve_indeterminate_job_inner(
     };
 
     let transaction = db.begin().await?;
-    // Acquire the WorkPlan-side locks before the Job/Attempt locks, matching
-    // the D.2-A lock order used by Job execution and Operations handoff.
     let prelock_binding: Option<WorkPlanJobBinding> = fetch_one(
         &transaction,
         "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
         vec![tenant_id.into(), job_id.into()],
     ).await?;
+    // Job Recovery locks the Job before fencing its linked Operation and
+    // Resource owners. Resolution must take the same first lock; otherwise
+    // a Task lock held here can deadlock Recovery's Job -> owner transition.
+    let Some(state): Option<IndeterminateJobState> = fetch_one(
+        &transaction,
+        "SELECT status, retry_safety FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        vec![tenant_id.into(), job_id.into()],
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(JobsError::NotFound);
+    };
     if let Some(binding) = prelock_binding {
         if fetch_one::<RowId>(
             &transaction,
@@ -1305,16 +1342,6 @@ async fn resolve_indeterminate_job_inner(
             return Err(JobsError::Invalid("linked WorkPlan Task no longer exists; resolution is blocked"));
         }
     }
-    let Some(state): Option<IndeterminateJobState> = fetch_one(
-        &transaction,
-        "SELECT status, retry_safety FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-        vec![tenant_id.into(), job_id.into()],
-    )
-    .await?
-    else {
-        transaction.rollback().await?;
-        return Err(JobsError::NotFound);
-    };
     if let Some(context) = &actor {
         authorize_job_action(&transaction, context, job_id, "jobs:resolve").await?;
     }
@@ -1765,6 +1792,16 @@ async fn acquire_work_plan_resources(
     .ok_or(JobsError::Invalid(
         "Resource-scoped execution requires a WorkPlan Task Job link",
     ))?;
+    // Match peer Recovery's Job-first lock order. A Worker must not hold
+    // WorkPlan rows while waiting for Recovery to finish fencing this Job.
+    let claim = lock_current_claim(&transaction, lease)
+        .await?
+        .ok_or(JobsError::LeaseLost)?;
+    if claim.cancel_requested {
+        return Err(JobsError::Invalid(
+            "Job cancellation was requested before its external operation started",
+        ));
+    }
     let plan: Option<RowId> = fetch_one(
         &transaction,
         "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
@@ -1801,14 +1838,6 @@ async fn acquire_work_plan_resources(
         ));
     }
 
-    let claim = lock_current_claim(&transaction, lease)
-        .await?
-        .ok_or(JobsError::LeaseLost)?;
-    if claim.cancel_requested {
-        return Err(JobsError::Invalid(
-            "Job cancellation was requested before its external operation started",
-        ));
-    }
     let principal: JobPrincipal = fetch_one(
         &transaction,
         "SELECT kind,is_system_admin FROM principals WHERE tenant_id=$1 AND id=$2",
@@ -2143,7 +2172,7 @@ impl JobWorker {
                 _ = sleep(self.config.heartbeat_interval) => {
                     let renewal = timeout(
                         self.config.heartbeat_interval,
-                        renew_job_lease(&self.db, &claim.lease, self.config.lease_duration),
+                        renew_job_lease_once(&self.db, &claim.lease, self.config.lease_duration),
                     ).await;
                     match renewal {
                         Ok(Ok(Some(cancel_requested))) => {
@@ -2697,7 +2726,7 @@ struct ClaimedRow {
     lease_until: DateTime<Utc>,
 }
 
-async fn renew_job_lease(
+pub(crate) async fn renew_job_lease_once(
     db: &DatabaseConnection,
     lease: &JobLease,
     duration: Duration,
@@ -3091,6 +3120,15 @@ async fn reconcile_active_job_operation_in(
                 "Indeterminate Operation Run did not retain every Resource owner row",
             ));
         }
+        execute(
+            transaction,
+            "UPDATE operation_device_commands SET status='indeterminate', \
+                    result_summary=COALESCE(result_summary,'Job Recovery fenced the Run after external dispatch'), \
+                    updated_at=clock_timestamp() \
+             WHERE tenant_id=$1 AND run_id=$2 AND status NOT IN ('succeeded','failed')",
+            vec![lease.tenant_id.into(), run.id.into()],
+        )
+        .await?;
         execute(
             transaction,
             "UPDATE operation_plans SET last_error=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
@@ -3808,9 +3846,17 @@ fn validate_event_envelope(
 
 pub(crate) fn contains_sensitive_key(value: &JsonValue) -> bool {
     match value {
-        JsonValue::Object(object) => object
-            .iter()
-            .any(|(key, value)| is_sensitive_key(key) || contains_sensitive_key(value)),
+        JsonValue::Object(object) => object.iter().any(|(key, value)| {
+            // `authorization_id` is a safe reference only when its value is
+            // actually a UUID. Keep rejecting bearer tokens or other secret
+            // strings even when they are placed under this field name.
+            let is_discovery_authorization_reference = key.eq_ignore_ascii_case("authorization_id")
+                && value
+                    .as_str()
+                    .is_some_and(|candidate| Uuid::parse_str(candidate).is_ok());
+            (!is_discovery_authorization_reference && is_sensitive_key(key))
+                || contains_sensitive_key(value)
+        }),
         JsonValue::Array(items) => items.iter().any(contains_sensitive_key),
         _ => false,
     }
@@ -3981,6 +4027,27 @@ mod tests {
         assert!(matches!(
             validate_enqueue(EnqueueJob {
                 payload: json!({ "nested": { "api_token": "not-persisted" } }),
+                ..sample_job()
+            }),
+            Err(JobsError::Invalid(_))
+        ));
+        assert!(
+            validate_enqueue(EnqueueJob {
+                payload: json!({ "authorization_id": Uuid::new_v4() }),
+                ..sample_job()
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_enqueue(EnqueueJob {
+                payload: json!({ "authorization": "Bearer secret" }),
+                ..sample_job()
+            }),
+            Err(JobsError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate_enqueue(EnqueueJob {
+                payload: json!({ "authorization_id": "Bearer secret" }),
                 ..sample_job()
             }),
             Err(JobsError::Invalid(_))

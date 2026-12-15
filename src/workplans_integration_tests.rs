@@ -13,6 +13,7 @@ use axum::{
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Set, Statement,
+    TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{Value, json};
@@ -3169,7 +3170,6 @@ async fn phase3_d2_real_core_processes_claim_shared_job_once() {
     assert_eq!(task_response.status(), StatusCode::CREATED);
     let task = json_body(task_response).await;
     let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
-
     let planned = request(
         &app,
         Method::POST,
@@ -3284,6 +3284,339 @@ async fn phase3_d2_real_core_processes_claim_shared_job_once() {
     );
 }
 
+/// Hold the shared Resource row until both real Core Worker loops have claimed
+/// distinct production Jobs and are waiting at the same Resource lock. After
+/// releasing it, exactly one Job may cross the external boundary; the other
+/// must fail before its marker. The deliberately missing Adapter ID makes any
+/// device operation impossible. Run via scripts/test-core-processes.sh.
+#[tokio::test]
+#[ignore = "requires two real Marron Core processes sharing the disposable PostgreSQL database"]
+async fn phase3_d2_full_core_distinct_jobs_compete_for_one_resource_across_processes() {
+    use std::time::{Duration, Instant};
+
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable Core-process test database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(12)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect shared Core-process test PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("ensure the shared Core-process schema is current");
+
+    let owner = create_identity(&db, None, "full-core-distinct-job-contention").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:task_start",
+            "jobs:read",
+            "jobs:execute",
+        ],
+    )
+    .await;
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','full-core-distinct-job-contention')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the shared Resource targeted by both production Jobs");
+
+    // This router validates and enqueues the real production task kind. The
+    // separate Core processes perform all Job claims and Handler execution.
+    let mut registry = crate::jobs::JobRegistry::new();
+    let bridge: std::sync::Arc<dyn crate::operations::adapter::OperationsAdapterBridge> =
+        std::sync::Arc::new(crate::operations::adapter::UnavailableOperationsAdapterBridge);
+    crate::job_handlers::register_production_handlers(&mut registry, db.clone(), bridge)
+        .expect("register production read-only Job handler for enqueue validation");
+    let app = workplans_httpapi::router_with_registry(db.clone(), registry);
+
+    let mut task_bindings = Vec::new();
+    for index in 0..2 {
+        let (work_plan_id, work_plan_version) = create_targeted_work_plan(
+            &app,
+            &owner,
+            resource_id,
+            &format!("distinct production Job {index} against one Resource"),
+        )
+        .await;
+        let task_response = request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+            Some(&owner.token),
+            Some(json!({
+                "expected_version":work_plan_version,
+                "title":format!("read-only Resource state collection {index}"),
+                "task_type":"automated",
+                "task_kind":"resource.state.collect",
+                "ordinal":1,
+                "task_payload":{
+                    "adapter_id":"missing-full-core-contention-test-adapter",
+                    "target":{"test_only":true,"case":index}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(task_response.status(), StatusCode::CREATED);
+        let task = json_body(task_response).await;
+        let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+        let task_version = task["version"].clone();
+
+        let planned = request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+            Some(&owner.token),
+            Some(json!({"expected_version":work_plan_version + 1})),
+        )
+        .await;
+        assert_eq!(planned.status(), StatusCode::OK);
+        let planned = json_body(planned).await;
+        let started = request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/work-plans/{work_plan_id}/start"),
+            Some(&owner.token),
+            Some(json!({
+                "expected_version":planned["version"],
+                "reason":"exercise two production Job IDs across two live Core processes"
+            })),
+        )
+        .await;
+        assert_eq!(started.status(), StatusCode::OK);
+        task_bindings.push((task_id, task_version));
+    }
+
+    // Keep both production Workers at the Resource row lock. A Core's Worker
+    // loop runs one Job at a time, so two simultaneously claimed Jobs waiting
+    // here prove that both live Core processes are processing separate Jobs.
+    let resource_locker = db
+        .begin()
+        .await
+        .expect("begin deterministic Resource acquisition gate");
+    let locked_resource = resource_locker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("lock shared Resource until both Core Workers reach acquisition");
+    assert!(locked_resource.is_some());
+    let resource_locker_pid: i32 = resource_locker
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid".to_owned(),
+        ))
+        .await
+        .expect("identify the PostgreSQL backend holding the test Resource lock")
+        .expect("Resource lock backend PID row")
+        .try_get_by("pid")
+        .expect("read Resource lock backend PID");
+
+    let mut job_ids = Vec::new();
+    for (task_id, task_version) in task_bindings {
+        let enqueued = request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+            Some(&owner.token),
+            Some(json!({"expected_version":task_version})),
+        )
+        .await;
+        assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+        let enqueued = json_body(enqueued).await;
+        job_ids.push(Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap());
+    }
+    assert_ne!(job_ids[0], job_ids[1]);
+
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut both_workers_waiting = false;
+    let mut last_running = 0_i64;
+    let mut last_waiters = 0_i64;
+    while Instant::now() < deadline {
+        let running: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM jobs WHERE tenant_id=$1 AND id=ANY($2) AND status='running' AND lease_owner IS NOT NULL",
+                vec![owner.tenant_id.into(), job_ids.clone().into()],
+            ))
+            .await
+            .expect("inspect distinct Job claims while Resource is locked")
+            .expect("running Job count row")
+            .try_get_by("count")
+            .expect("decode running Job count");
+        let waiters: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "WITH RECURSIVE wait_chain(waiter_pid,blocking_pid,depth,visited) AS ( \
+                   SELECT activity.pid,blocker.pid,1,ARRAY[activity.pid,blocker.pid] \
+                   FROM pg_stat_activity activity \
+                   CROSS JOIN LATERAL unnest(pg_blocking_pids(activity.pid)) AS blocker(pid) \
+                   WHERE activity.datname=current_database() AND activity.pid<>pg_backend_pid() \
+                     AND activity.state='active' AND activity.wait_event_type='Lock' \
+                     AND activity.query ILIKE '%FROM resources%' AND activity.query ILIKE '%FOR UPDATE%' \
+                   UNION ALL \
+                   SELECT chain.waiter_pid,next_blocker.pid,chain.depth+1,chain.visited||next_blocker.pid \
+                   FROM wait_chain chain \
+                   CROSS JOIN LATERAL unnest(pg_blocking_pids(chain.blocking_pid)) AS next_blocker(pid) \
+                   WHERE chain.depth<8 AND NOT next_blocker.pid=ANY(chain.visited) \
+                 ) \
+                 SELECT count(DISTINCT waiter_pid)::bigint AS count FROM wait_chain WHERE blocking_pid=$1",
+                vec![resource_locker_pid.into()],
+            ))
+            .await
+            .expect("inspect Core Worker queries blocked by the test Resource lock")
+            .expect("Resource lock waiter count row")
+            .try_get_by("count")
+            .expect("decode Resource lock waiter count");
+        last_running = running;
+        last_waiters = waiters;
+        if running == 2 && waiters >= 2 {
+            both_workers_waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        both_workers_waiting,
+        "both distinct production Jobs must be claimed by the two Core loops and wait on the shared Resource lock (running={last_running}, waiters={last_waiters}, blocker_pid={resource_locker_pid})"
+    );
+
+    resource_locker
+        .commit()
+        .await
+        .expect("release shared Resource after both Core Workers are waiting");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let completed = loop {
+        let first = crate::jobs::get_job(&db, owner.tenant_id, job_ids[0])
+            .await
+            .expect("read first production Job result")
+            .expect("first production Job remains present");
+        let second = crate::jobs::get_job(&db, owner.tenant_id, job_ids[1])
+            .await
+            .expect("read second production Job result")
+            .expect("second production Job remains present");
+        if matches!(first.status.as_str(), "failed" | "indeterminate")
+            && matches!(second.status.as_str(), "failed" | "indeterminate")
+        {
+            break [first, second];
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both Core Workers must finish after Resource arbitration; statuses were {} and {}",
+            first.status,
+            second.status
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    let winners = completed
+        .iter()
+        .filter(|job| job.status == "indeterminate")
+        .collect::<Vec<_>>();
+    let losers = completed
+        .iter()
+        .filter(|job| job.status == "failed")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one Job may cross the external boundary"
+    );
+    assert_eq!(
+        losers.len(),
+        1,
+        "the competing Job must fail before that boundary"
+    );
+    let winning_job_id = winners[0].id;
+    let losing_job_id = losers[0].id;
+    for job in &completed {
+        assert_eq!(job.attempts, 1, "neither competing Job may be replayed");
+        let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job.id, 10)
+            .await
+            .expect("read each production Job Attempt");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, job.status);
+        if job.id == winning_job_id {
+            assert!(attempts[0].external_started_at.is_some());
+            assert_eq!(
+                attempts[0].error_code.as_deref(),
+                Some("external_outcome_unknown")
+            );
+        } else {
+            assert!(
+                attempts[0].external_started_at.is_none(),
+                "the competing Job must fail before its external-start marker"
+            );
+        }
+    }
+
+    let owners = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job_id,owner_kind,state,lease_expires_at='infinity'::timestamptz AS infinite \
+             FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect final shared Resource owner");
+    assert_eq!(
+        owners.len(),
+        1,
+        "the shared Resource may have one owner only"
+    );
+    assert_eq!(
+        owners[0].try_get_by::<Uuid, _>("job_id").unwrap(),
+        winning_job_id
+    );
+    assert_eq!(
+        owners[0].try_get_by::<String, _>("owner_kind").unwrap(),
+        "job"
+    );
+    assert_eq!(
+        owners[0].try_get_by::<String, _>("state").unwrap(),
+        "indeterminate"
+    );
+    assert!(owners[0].try_get_by::<bool, _>("infinite").unwrap());
+    assert_ne!(winning_job_id, losing_job_id);
+
+    let runs: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id=ANY($2)",
+            vec![owner.tenant_id.into(), job_ids.into()],
+        ))
+        .await
+        .expect("inspect Operation Runs for read-only production Job contenders")
+        .expect("Operation Run count row")
+        .try_get_by("count")
+        .expect("decode Operation Run count");
+    assert_eq!(
+        runs, 0,
+        "read-only state collection creates no Operation Run"
+    );
+
+    db.close()
+        .await
+        .expect("close full-Core distinct production Job contention database");
+}
+
 /// Run while the full Core process test script has stopped Core A and left
 /// Core B alive. A seeded expired direct Operation Run owns three Resources;
 /// Core B's real Recovery Worker must retain the complete set as Indeterminate,
@@ -3378,7 +3711,6 @@ async fn phase3_d2_full_core_recovery_worker_fences_job_and_retains_owner_set() 
     assert_eq!(task_response.status(), StatusCode::CREATED);
     let task = json_body(task_response).await;
     let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
-
     let planned = request(
         &app,
         Method::POST,
@@ -3607,4 +3939,897 @@ async fn phase3_d2_full_core_recovery_worker_fences_job_and_retains_owner_set() 
     db.close()
         .await
         .expect("close full-Core Recovery integration database connection");
+}
+
+/// Stop Core A after its real Job Worker has claimed a production Job but is
+/// blocked before the Resource reservation / external-start transaction.
+/// Core B must recover the expired lease, safely retry the pre-effect attempt,
+/// and retain only the second attempt's owner after the deliberately missing
+/// Adapter fails closed. Run via scripts/test-core-processes.sh.
+#[tokio::test]
+#[ignore = "requires two real Marron Core processes sharing the disposable PostgreSQL database"]
+async fn phase3_d2_full_core_crash_after_job_claim_retries_before_external_boundary() {
+    use std::{fs, process::Command, thread, time::Instant};
+
+    use std::time::Duration;
+
+    let core_a_pid = std::env::var("MARRON_CORE_A_PID")
+        .expect("the Core process script must provide MARRON_CORE_A_PID")
+        .parse::<u32>()
+        .expect("Core A PID must be an integer");
+    let core_b_pid = std::env::var("MARRON_CORE_B_PID")
+        .expect("the Core process script must provide MARRON_CORE_B_PID")
+        .parse::<u32>()
+        .expect("Core B PID must be an integer");
+    let signal = |pid: u32, signal: &str| {
+        let status = Command::new("kill")
+            .args([format!("-{signal}"), pid.to_string()])
+            .status()
+            .expect("invoke kill for the isolated Core process test");
+        assert!(
+            status.success(),
+            "could not send SIG{signal} to Core PID {pid}"
+        );
+    };
+    let process_state = |pid: u32| -> Option<char> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status
+            .lines()
+            .find(|line| line.starts_with("State:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|state| state.chars().next())
+    };
+
+    // Freeze the peer before enqueue so this attempt is unambiguously owned
+    // by Core A. The shell script restarts A after this test returns.
+    signal(core_b_pid, "STOP");
+    let stopped_deadline = Instant::now() + Duration::from_secs(5);
+    while process_state(core_b_pid).is_none_or(|state| state != 'T' && state != 't') {
+        assert!(
+            Instant::now() < stopped_deadline,
+            "Core B did not enter SIGSTOP state"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable Core-process test database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(12)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect shared Core-process Job-crash PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("ensure the shared Core-process schema is current");
+
+    let owner = create_identity(&db, None, "full-core-job-claim-crash").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:task_start",
+            "jobs:read",
+            "jobs:execute",
+        ],
+    )
+    .await;
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','full-core-job-claim-crash')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the crash-test target Resource");
+
+    let mut registry = crate::jobs::JobRegistry::new();
+    let bridge: std::sync::Arc<dyn crate::operations::adapter::OperationsAdapterBridge> =
+        std::sync::Arc::new(crate::operations::adapter::UnavailableOperationsAdapterBridge);
+    crate::job_handlers::register_production_handlers(&mut registry, db.clone(), bridge)
+        .expect("register the production read-only Job Handler for enqueue validation");
+    let app = workplans_httpapi::router_with_registry(db.clone(), registry);
+    let (work_plan_id, work_plan_version) =
+        create_targeted_work_plan(&app, &owner, resource_id, "full Core crash after Job claim")
+            .await;
+
+    let task_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version,
+            "title":"read-only state collection for active-claim crash test",
+            "task_type":"automated",
+            "task_kind":"resource.state.collect",
+            "ordinal":1,
+            "task_payload":{
+                "adapter_id":"missing-job-claim-crash-test-adapter",
+                "target":{"test_only":true}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(task_response.status(), StatusCode::CREATED);
+    let task = json_body(task_response).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+
+    let planned = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":work_plan_version + 1})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":planned["version"],
+            "reason":"verify real Core recovery after a pre-effect Job claim crash"
+        })),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+
+    // Resource acquisition happens only after the Core Worker has committed
+    // its Job / Attempt claim and loaded the Task. Holding the Resource row
+    // leaves enqueue free to lock the WorkPlan while guaranteeing that no
+    // Resource owner or external-start marker can be committed yet.
+    let resource_locker = db
+        .begin()
+        .await
+        .expect("begin pre-effect Resource acquisition gate");
+    let locked_resource = resource_locker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("lock Resource until Core A reaches Resource reservation");
+    assert!(locked_resource.is_some());
+
+    let enqueued = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued = json_body(enqueued).await;
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    let claim_deadline = Instant::now() + Duration::from_secs(35);
+    let blocked_backend_pid: i32;
+    loop {
+        let waiter = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT min(pid)::integer AS pid,count(DISTINCT pid)::bigint AS count FROM pg_stat_activity \
+                 WHERE datname=current_database() AND pid<>pg_backend_pid() \
+                   AND state='active' AND wait_event_type='Lock' \
+                   AND query ILIKE '%FROM resources%' AND query ILIKE '%FOR UPDATE%'",
+            ))
+            .await
+            .expect("inspect the Core Resource row-lock wait")
+            .expect("read Resource lock waiter summary");
+        let waiters = waiter
+            .try_get_by::<i64, _>("count")
+            .expect("decode Resource lock waiter count");
+        let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+            .await
+            .expect("inspect the real Core Job claim")
+            .expect("the enqueued Job remains present");
+        if job.status == "running" && job.attempts == 1 && waiters >= 1 {
+            blocked_backend_pid = waiter
+                .try_get_by("pid")
+                .expect("read the Core Worker's blocked PostgreSQL backend PID");
+            break;
+        }
+        assert!(
+            Instant::now() < claim_deadline,
+            "Core A did not reach the pre-effect Resource lock after claiming the Job (status={}, attempts={}, waiters={waiters})",
+            job.status,
+            job.attempts
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let first_attempt = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("inspect the claimed pre-effect Attempt");
+    assert_eq!(first_attempt.len(), 1);
+    assert_eq!(first_attempt[0].status, "running");
+    assert!(first_attempt[0].external_started_at.is_none());
+    let owners_before_crash: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("inspect ownership before the pre-effect crash")
+        .expect("read pre-effect owner count")
+        .try_get_by("count")
+        .expect("decode pre-effect owner count");
+    assert_eq!(owners_before_crash, 0);
+
+    signal(core_a_pid, "KILL");
+    let killed_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match process_state(core_a_pid) {
+            None | Some('Z') | Some('X') => break,
+            _ => {}
+        }
+        assert!(
+            Instant::now() < killed_deadline,
+            "Core A did not exit after SIGKILL"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // A PostgreSQL backend waiting on a row lock may not observe the dead
+    // client's socket closure until the lock wait ends. Terminate only the
+    // captured Worker backend so its interrupted transaction rolls back and
+    // releases the Job row; this is not a Recovery action or state mutation.
+    let backend_still_exists: bool = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1) AS exists",
+            vec![blocked_backend_pid.into()],
+        ))
+        .await
+        .expect("check whether the killed Core's PostgreSQL backend is still waiting")
+        .expect("read blocked backend presence")
+        .try_get_by("exists")
+        .expect("decode blocked backend presence");
+    if backend_still_exists {
+        let terminated: bool = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_terminate_backend($1) AS terminated",
+                vec![blocked_backend_pid.into()],
+            ))
+            .await
+            .expect("terminate the orphaned PostgreSQL backend from the killed Core")
+            .expect("read PostgreSQL backend termination result")
+            .try_get_by("terminated")
+            .expect("decode PostgreSQL backend termination result");
+        assert!(
+            terminated,
+            "the killed Core's PostgreSQL backend must be terminated"
+        );
+    }
+
+    // The production default lease is 60s. Expire this already-claimed Job
+    // immediately after the process death so the peer recovery path is tested
+    // without a wall-clock delay; no execution state is fabricated or edited.
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1 AND id=$2 AND status='running'",
+        vec![owner.tenant_id.into(), job_id.into()],
+    ))
+    .await
+    .expect("expire the crashed Core A Job lease");
+    resource_locker
+        .commit()
+        .await
+        .expect("release the Resource row after Core A has died");
+    signal(core_b_pid, "CONT");
+
+    let recovery_deadline = Instant::now() + Duration::from_secs(45);
+    let recovered_job = loop {
+        let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+            .await
+            .expect("read Job after peer-Core lease recovery")
+            .expect("Job remains present after Recovery");
+        if matches!(
+            job.status.as_str(),
+            "failed" | "succeeded" | "indeterminate"
+        ) {
+            break job;
+        }
+        assert!(
+            Instant::now() < recovery_deadline,
+            "Core B did not recover and finish the pre-effect-crash Job; last state was {} (attempts={})",
+            job.status,
+            job.attempts
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        recovered_job.status, "indeterminate",
+        "the retry reaches the deliberately unavailable Adapter only after its own marker"
+    );
+    assert_eq!(
+        recovered_job.attempts, 2,
+        "the pre-effect claim is retried once"
+    );
+
+    let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("inspect both Attempts after peer-Core recovery");
+    assert_eq!(attempts.len(), 2);
+    // list_job_attempts returns newest first.
+    assert_eq!(attempts[0].attempt_number, 2);
+    assert_eq!(attempts[0].status, "indeterminate");
+    assert!(
+        attempts[0].external_started_at.is_some(),
+        "only the peer's second Attempt may cross the read-only Adapter boundary"
+    );
+    assert_eq!(attempts[1].attempt_number, 1);
+    assert_eq!(attempts[1].status, "lease_lost");
+    assert!(
+        attempts[1].external_started_at.is_none(),
+        "the crashed pre-effect Attempt must never receive an external marker"
+    );
+
+    let owner_summary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS total, \
+                    count(*) FILTER (WHERE owner_kind='job' AND state='indeterminate' AND lease_expires_at='infinity'::timestamptz AND job_id=$3 AND job_attempt_number=2)::bigint AS fenced, \
+                    count(DISTINCT resource_id)::bigint AS resources \
+             FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect final peer-Core Resource owner")
+        .expect("read final owner summary");
+    assert_eq!(
+        owner_summary.try_get_by::<i64, _>("total").unwrap(),
+        1,
+        "the Resource must have one owner after Recovery"
+    );
+    assert_eq!(
+        owner_summary.try_get_by::<i64, _>("fenced").unwrap(),
+        1,
+        "only the second Attempt's uncertain owner remains Indeterminate"
+    );
+    assert_eq!(owner_summary.try_get_by::<i64, _>("resources").unwrap(), 1);
+
+    db.close()
+        .await
+        .expect("close full-Core active-claim crash integration database connection");
+}
+
+/// Stop Core A after its production Job handler has committed both the
+/// external-start marker and its Resource owner, but before the second
+/// Discovery Authorization read can reach the Adapter. Core B must safely
+/// retry the Idempotent read, then retain Indeterminate ownership when the
+/// deliberately unbound Linux Native Adapter rejects the retry. Run via
+/// scripts/test-core-processes.sh.
+#[tokio::test]
+#[ignore = "requires two real Marron Core processes sharing the disposable PostgreSQL database"]
+async fn phase3_d2_full_core_crash_after_external_marker_retries_idempotent_read_and_retains_owner()
+{
+    use std::{fs, process::Command, thread, time::Instant};
+
+    use std::time::Duration;
+
+    let core_a_pid = std::env::var("MARRON_CORE_A_PID")
+        .expect("the Core process script must provide MARRON_CORE_A_PID")
+        .parse::<u32>()
+        .expect("Core A PID must be an integer");
+    let core_b_pid = std::env::var("MARRON_CORE_B_PID")
+        .expect("the Core process script must provide MARRON_CORE_B_PID")
+        .parse::<u32>()
+        .expect("Core B PID must be an integer");
+    let signal = |pid: u32, signal: &str| {
+        let status = Command::new("kill")
+            .args([format!("-{signal}"), pid.to_string()])
+            .status()
+            .expect("invoke kill for the isolated Core process test");
+        assert!(
+            status.success(),
+            "could not send SIG{signal} to Core PID {pid}"
+        );
+    };
+    let process_state = |pid: u32| -> Option<char> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status
+            .lines()
+            .find(|line| line.starts_with("State:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|state| state.chars().next())
+    };
+
+    // Keep the peer from claiming the Job so the external boundary belongs to
+    // Core A. It resumes only after A is dead and its lease is expired.
+    signal(core_b_pid, "STOP");
+    signal(core_a_pid, "STOP");
+    let stopped_deadline = Instant::now() + Duration::from_secs(5);
+    while process_state(core_b_pid).is_none_or(|state| state != 'T' && state != 't')
+        || process_state(core_a_pid).is_none_or(|state| state != 'T' && state != 't')
+    {
+        assert!(
+            Instant::now() < stopped_deadline,
+            "both Core processes did not enter SIGSTOP state"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable Core-process test database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(12)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect shared Core-process external-marker PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("ensure the shared Core-process schema is current");
+
+    let owner = create_identity(&db, None, "full-core-external-marker-crash").await;
+    grant_actions(
+        &db,
+        &owner,
+        &[
+            "workplans:read",
+            "workplans:write",
+            "workplans:assign",
+            "workplans:plan",
+            "workplans:start",
+            "workplans:task_start",
+            "jobs:read",
+            "jobs:execute",
+        ],
+    )
+    .await;
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','full-core-external-marker-crash')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the external-marker crash-test Resource");
+
+    let source_id = Uuid::new_v4();
+    let authorization_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'full-core-external-marker-source','linux-native',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create the Linux Native Discovery source");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'linux-native','[]'::jsonb,'[\"state.read\"]'::jsonb,$5,true,false,true,$6)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            json!({"interface":"lo","tenant_id":owner.tenant_id,"resource_id":resource_id}).into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create the read-only Linux Native Discovery authorization");
+
+    let mut registry = crate::jobs::JobRegistry::new();
+    let bridge: std::sync::Arc<dyn crate::operations::adapter::OperationsAdapterBridge> =
+        std::sync::Arc::new(crate::operations::adapter::UnavailableOperationsAdapterBridge);
+    crate::job_handlers::register_production_handlers(&mut registry, db.clone(), bridge)
+        .expect("register the production read-only Job Handler for enqueue validation");
+    let app = workplans_httpapi::router_with_registry(db.clone(), registry);
+    let (work_plan_id, work_plan_version) = create_targeted_work_plan(
+        &app,
+        &owner,
+        resource_id,
+        "full Core crash after external marker",
+    )
+    .await;
+
+    let task_response = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":work_plan_version,
+            "title":"read-only state collection held after its external marker",
+            "task_type":"automated",
+            "task_kind":"resource.state.collect",
+            "ordinal":1,
+            "task_payload":{
+                "adapter_id":"linux-native",
+                "authorization_id":authorization_id,
+                "target":{"interface":"lo"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(task_response.status(), StatusCode::CREATED);
+    let task = json_body(task_response).await;
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let persisted_task_payload = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT task_payload FROM work_plan_tasks WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), task_id.into()],
+        ))
+        .await
+        .expect("verify the typed Authorization reference is stored on the Task")
+        .expect("the newly created state-collection Task remains present")
+        .try_get_by::<serde_json::Value, _>("task_payload")
+        .expect("decode persisted state-collection Task payload");
+    let authorization_id_text = authorization_id.to_string();
+    assert_eq!(
+        persisted_task_payload["authorization_id"].as_str(),
+        Some(authorization_id_text.as_str())
+    );
+
+    let planned = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        Some(&owner.token),
+        Some(json!({"expected_version":work_plan_version + 1})),
+    )
+    .await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let planned = json_body(planned).await;
+    let started = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        Some(&owner.token),
+        Some(json!({
+            "expected_version":planned["version"],
+            "reason":"verify peer-Core recovery after the durable external marker"
+        })),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+
+    // The Handler validates this authorization before acquiring the Resource.
+    // Once the Worker is blocked on the Resource row, taking an ACCESS EXCLUSIVE
+    // table lock guarantees that its second authorization read (inside the
+    // Adapter bridge, after the marker transaction commits) cannot complete.
+    let resource_locker = db
+        .begin()
+        .await
+        .expect("begin Resource acquisition gate before the external marker");
+    let locked_resource = resource_locker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM resources WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            vec![owner.tenant_id.into(), resource_id.into()],
+        ))
+        .await
+        .expect("lock the Resource until Core A reaches ownership acquisition");
+    assert!(locked_resource.is_some());
+
+    let enqueued = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        Some(&owner.token),
+        Some(json!({"expected_version":task["version"]})),
+    )
+    .await;
+    if enqueued.status() != StatusCode::ACCEPTED {
+        let status = enqueued.status();
+        let body = to_bytes(enqueued.into_body(), usize::MAX)
+            .await
+            .expect("read external-marker Job enqueue error response");
+        panic!(
+            "expected external-marker Job enqueue to be accepted, got {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let enqueued = json_body(enqueued).await;
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+
+    signal(core_a_pid, "CONT");
+
+    let claim_deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        let waiter = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT min(pid)::integer AS pid,count(DISTINCT pid)::bigint AS count FROM pg_stat_activity \
+                 WHERE datname=current_database() AND pid<>pg_backend_pid() \
+                   AND state='active' AND wait_event_type='Lock' \
+                   AND query ILIKE '%FROM resources%' AND query ILIKE '%FOR UPDATE%'",
+            ))
+            .await
+            .expect("inspect the Core Resource row-lock wait")
+            .expect("read Resource lock waiter summary");
+        let waiters = waiter
+            .try_get_by::<i64, _>("count")
+            .expect("decode Resource lock waiter count");
+        let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+            .await
+            .expect("inspect the real Core Job claim")
+            .expect("the enqueued Job remains present");
+        if job.status == "running" && job.attempts == 1 && waiters >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < claim_deadline,
+            "Core A did not reach Resource acquisition after claiming the Job (status={}, attempts={}, waiters={waiters})",
+            job.status,
+            job.attempts
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let first_attempt = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("inspect the claimed pre-marker Attempt");
+    assert_eq!(first_attempt.len(), 1);
+    assert_eq!(first_attempt[0].status, "running");
+    assert!(first_attempt[0].external_started_at.is_none());
+
+    let authorization_locker = db
+        .begin()
+        .await
+        .expect("begin post-marker Adapter authorization gate");
+    authorization_locker
+        .execute_unprepared("SET LOCAL lock_timeout = '5s'")
+        .await
+        .expect("bound the test authorization-table lock acquisition");
+    authorization_locker
+        .execute_unprepared("LOCK TABLE discovery_authorizations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("block Adapter authorization reads after the external marker");
+    let authorization_lock_pid: i32 = authorization_locker
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid()::integer AS pid",
+        ))
+        .await
+        .expect("inspect the Authorization gate backend")
+        .expect("read Authorization gate backend PID")
+        .try_get_by("pid")
+        .expect("decode Authorization gate backend PID");
+    let authorization_lock_held: bool = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=$1 \
+               AND locktype='relation' AND relation='discovery_authorizations'::regclass \
+               AND mode='AccessExclusiveLock' AND granted) AS held",
+            vec![authorization_lock_pid.into()],
+        ))
+        .await
+        .expect("verify the test owns the Authorization relation lock")
+        .expect("read Authorization relation lock state")
+        .try_get_by("held")
+        .expect("decode Authorization relation lock state");
+    assert!(authorization_lock_held);
+
+    resource_locker
+        .commit()
+        .await
+        .expect("release the Resource row so Core A can commit its owner and marker");
+
+    let marker_deadline = Instant::now() + Duration::from_secs(20);
+    let adapter_waiter_count: i64;
+    loop {
+        let waiter = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT min(activity.pid)::integer AS pid,count(DISTINCT activity.pid)::bigint AS count \
+                 FROM pg_stat_activity activity JOIN pg_locks waiting ON waiting.pid=activity.pid \
+                 WHERE activity.datname=current_database() AND activity.pid<>pg_backend_pid() \
+                   AND activity.application_name='marron-core-a' AND activity.state='active' \
+                   AND waiting.locktype='relation' \
+                   AND waiting.relation='discovery_authorizations'::regclass AND NOT waiting.granted",
+            ))
+            .await
+            .expect("inspect the Adapter authorization-table lock wait")
+            .expect("read authorization lock waiter summary");
+        let waiters = waiter
+            .try_get_by::<i64, _>("count")
+            .expect("decode authorization lock waiter count");
+        let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+            .await
+            .expect("inspect the Attempt after Resource acquisition");
+        if waiters >= 1 && attempts.len() == 1 && attempts[0].external_started_at.is_some() {
+            adapter_waiter_count = waiters;
+            break;
+        }
+        assert!(
+            Instant::now() < marker_deadline,
+            "Core A did not commit the external marker and block its Adapter authorization read (waiters={waiters}, marker={})",
+            attempts
+                .first()
+                .is_some_and(|attempt| attempt.external_started_at.is_some())
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let owner_before_crash: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships \
+             WHERE tenant_id=$1 AND resource_id=$2 AND owner_kind='job' AND job_id=$3 \
+               AND state='active' AND lease_expires_at='infinity'::timestamptz \
+               AND job_attempt_number=1",
+            vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect the active Resource owner before the post-marker crash")
+        .expect("read pre-crash owner count")
+        .try_get_by("count")
+        .expect("decode pre-crash owner count");
+    assert_eq!(owner_before_crash, 1);
+
+    signal(core_a_pid, "KILL");
+    let killed_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match process_state(core_a_pid) {
+            None | Some('Z') | Some('X') => break,
+            _ => {}
+        }
+        assert!(
+            Instant::now() < killed_deadline,
+            "Core A did not exit after SIGKILL at the post-marker Adapter boundary"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // The Worker backend can remain attached while blocked on the table lock.
+    // Terminate only that orphaned connection, then expire the already-marked
+    // lease. The read-only Handler is Idempotent, so peer Recovery may safely
+    // start a second Attempt; that Attempt must still fail closed because the
+    // Linux Native Adapter is unbound in both real Core processes.
+    let orphaned_waiters = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT activity.pid::integer AS pid FROM pg_stat_activity activity \
+             JOIN pg_locks waiting ON waiting.pid=activity.pid \
+             WHERE activity.datname=current_database() AND activity.pid<>pg_backend_pid() \
+               AND activity.application_name='marron-core-a' AND waiting.locktype='relation' \
+               AND waiting.relation='discovery_authorizations'::regclass AND NOT waiting.granted",
+        ))
+        .await
+        .expect("list Core A PostgreSQL sessions blocked on the Authorization gate");
+    assert!(
+        orphaned_waiters.len() as i64 >= adapter_waiter_count,
+        "all observed Authorization waiters must remain accounted for until termination"
+    );
+    for waiter in orphaned_waiters {
+        let backend_pid: i32 = waiter
+            .try_get_by("pid")
+            .expect("decode orphaned Authorization waiter backend PID");
+        let terminated: bool = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_terminate_backend($1) AS terminated",
+                vec![backend_pid.into()],
+            ))
+            .await
+            .expect("terminate an orphaned backend from killed Core A")
+            .expect("read orphaned backend termination result")
+            .try_get_by("terminated")
+            .expect("decode orphaned backend termination result");
+        assert!(
+            terminated,
+            "orphaned Core A backend {backend_pid} must terminate"
+        );
+    }
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' \
+         WHERE tenant_id=$1 AND id=$2 AND status='running'",
+        vec![owner.tenant_id.into(), job_id.into()],
+    ))
+    .await
+    .expect("expire the crashed Core A lease after its durable marker");
+
+    authorization_locker
+        .commit()
+        .await
+        .expect("release the Adapter authorization-table lock after Core A has died");
+    signal(core_b_pid, "CONT");
+
+    let recovery_deadline = Instant::now() + Duration::from_secs(35);
+    let recovered_job = loop {
+        let job = crate::jobs::get_job(&db, owner.tenant_id, job_id)
+            .await
+            .expect("read Job after peer-Core Recovery")
+            .expect("Job remains present after Recovery");
+        if matches!(
+            job.status.as_str(),
+            "failed" | "succeeded" | "indeterminate"
+        ) {
+            break job;
+        }
+        assert!(
+            Instant::now() < recovery_deadline,
+            "Core B did not reconcile the already-marked Job; last state was {} (attempts={})",
+            job.status,
+            job.attempts
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        recovered_job.status, "indeterminate",
+        "the retried read still must not release ownership after an external marker"
+    );
+    assert_eq!(recovered_job.attempts, 2);
+    assert_eq!(
+        recovered_job.last_error_code.as_deref(),
+        Some("external_outcome_unknown")
+    );
+
+    let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job_id, 10)
+        .await
+        .expect("inspect both Attempts after post-marker Recovery");
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].attempt_number, 2);
+    assert_eq!(attempts[0].status, "indeterminate");
+    assert!(attempts[0].external_started_at.is_some());
+    assert_eq!(
+        attempts[0].error_code.as_deref(),
+        Some("external_outcome_unknown")
+    );
+    assert_eq!(attempts[1].attempt_number, 1);
+    assert_eq!(attempts[1].status, "lease_lost");
+    assert!(
+        attempts[1].external_started_at.is_some(),
+        "the crashed Attempt must retain its committed external-start marker"
+    );
+
+    let owner_summary = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS total, \
+                    count(*) FILTER (WHERE owner_kind='job' AND state='indeterminate' \
+                      AND lease_expires_at='infinity'::timestamptz AND job_id=$3 \
+                      AND job_attempt_number=2)::bigint AS fenced \
+             FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), resource_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("inspect Resource ownership after post-marker Recovery")
+        .expect("read post-marker owner summary");
+    assert_eq!(owner_summary.try_get_by::<i64, _>("total").unwrap(), 1);
+    assert_eq!(owner_summary.try_get_by::<i64, _>("fenced").unwrap(), 1);
+
+    let operation_runs: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id=$2",
+            vec![owner.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("confirm read-only state collection did not create an Operation Run")
+        .expect("read Operation Run count")
+        .try_get_by("count")
+        .expect("decode Operation Run count");
+    assert_eq!(operation_runs, 0);
+
+    db.close()
+        .await
+        .expect("close full-Core post-marker crash integration database connection");
 }
