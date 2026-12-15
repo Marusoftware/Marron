@@ -1,8 +1,10 @@
 # Phase 3.2-D.2 — Release Gate Verification
 
 **Date:** 2026-12-15
-**Code baseline:** `main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276` (PR #13 merge).  
-**Verification branch:** `codex/phase3-2-d2-release-gate`.  
+**Code baseline:** `main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276` (PR #13 merge).
+
+**Verification branch:** `codex/phase3-2-d2-release-gate`.
+
 **Decision:** The current implementation / development blocker is cleared after the full build and verification rerun on 2026-12-15. The separate production release gate remains blocked: do not enable a production mutating Job Handler until the outstanding safety evidence in Sections 5–6 is complete. The checks below include live Job-origin and direct Operations crashes across two Core processes, plus a PostgreSQL-backed full Operations run through multiple real Linux Device Agents in a disposable network namespace. Direct and Job-origin partial failure, Core restart Recovery, successful Apply / Verify / Rollback, and all three Job-origin `ConfirmSucceeded` / `ConfirmFailed` / `ConfirmNotApplied` Resolution decisions against real Agent command rows now pass. Each decision has partial multi-Resource owner-transition rollback and idempotent retry coverage. Real-Agent Core-stop / peer-Core retry evidence now covers `ConfirmSucceeded` at Audit and Outbox INSERT, `ConfirmFailed` at `operation_run_resolutions` INSERT, and `ConfirmNotApplied` during the Operation-to-Job owner UPDATE. Focused PostgreSQL tests also cover Preview-time Discovery Authorization retarget / configuration-permission revocation, Maintenance-versus-Operations Resource locking in both orders, and clean Agent enrollment replacement followed by another Apply. Remaining are the wider Resolution decision / transaction-boundary matrix, exhaustive overlapping Resource sets, Maintenance resume races, the broader Preview / Authorization matrix, unresolved-command enrollment recovery, and broader Rollback actions.
 
 ## 1. Purpose and boundary
