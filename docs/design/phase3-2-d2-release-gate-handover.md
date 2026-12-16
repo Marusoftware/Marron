@@ -1,37 +1,31 @@
 # Phase 3.2-D.2 Release Gate — Handover
 
-**Updated:** 2026-12-14<br>
+**Updated:** 2026-12-17<br>
 **Repository:** `Marusoftware/Marron`<br>
 **Working directory:** `/home/maruo/ドキュメント/programs/Marron`<br>
 **Branch:** `codex/phase3-2-d2-release-gate`<br>
-**HEAD:** `bc535586f28079f0efc77067f03a96ddd1eecb3a`<br>
+**Starting HEAD:** `abbc6ddddb040e1e4de676a5b46235ab55b92555`<br>
 **Base:** `origin/main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276`
 
 ## 1. Current decision
 
-**D.2-D remains blocked. Do not register or enable a production mutating WorkPlan Job Handler.**
+**D.2-D development may proceed. The production release gate remains Blocked; do not register or enable a production mutating WorkPlan Job Handler.**
 
 The current production WorkPlan handler is the read-only `resource.state.collect` handler. It intentionally supports one target Resource. Database ownership fencing and the tested Core process behavior do not establish endpoint-side fencing for a mutating Adapter. No automatic Approval, arbitrary command execution, replay of uncertain non-idempotent work, or automatic release of an Indeterminate owner is permitted.
 
 ## 2. Working-tree safety
 
-The worktree contains the following earlier, intentionally uncommitted changes; preserve them:
+The 2026-12-17 closure increment is the current uncommitted delta on this branch. It consists of these five tracked files:
 
 | Path | Scope |
 |---|---|
-| `docs/design/phase3-2-d2-release-gate-verification.md` | Main evidence record and remaining-gate matrix |
-| `scripts/test-core-processes.sh` | Disposable-PostgreSQL full-Core process campaign, including Job-to-Operation handoff, Apply dispatch / post-Adapter-completion, and Verify / Rollback crash checkpoints for Job-origin and direct Operations |
-| `scripts/test-integration.sh` | 30 PostgreSQL integration cases, including new D.2 authorization / contention checks |
-| `src/auth.rs` | Shared Principal-row locks serializing Policy/user mutation against execution-time authorization |
-| `src/jobs.rs` | UUID-validated `authorization_id` payload exception and regression tests; other secret values remain rejected |
-| `src/operations/mod.rs` | Discovery Authorization enabled-state revalidation and post-lock Policy / Principal revalidation for Job handoff and execution boundary |
-| `src/operations_integration_tests.rs` | D.2 acquisition, phase authorization, revocation, Preview-race, Full-Core contention, and direct-Apply process-crash integration tests |
-| `src/workplans_integration_tests.rs` | Full-Core distinct-Job contention with blocker-chain attribution, peer Recovery, and active-Job crash tests |
-| `scripts/test-device-agent-operations.sh` | Disposable PostgreSQL and isolated network namespace campaign for real Linux Device Agents and Operations Runs |
+| `src/operations/mod.rs` | Stable Preview precondition digest for Bridge runtime countdowns, state-drift diagnostics, and Bridge VLAN filtering Rollback intent. |
+| `src/operations_integration_tests.rs` | Overlapping Service-level Resource acquisition, due Maintenance scheduler Recovery, Direct Operations real-Agent Resolution for all three decisions, and real-Agent Link State / Bridge VLAN filtering Rollback. |
+| `scripts/test-integration.sh` | Adds the due Maintenance scheduler Recovery case to the disposable PostgreSQL integration suite. |
+| `docs/design/phase3-2-d2-release-gate-verification.md` | Verification status, evidence, and release-gate matrix updated through 2026-12-17. |
+| `docs/design/phase3-2-d2-release-gate-handover.md` | This chronological handover and latest closure record. |
 
-The table is not exhaustive of every file-level change in the current worktree. In particular, keep the already-added `Cargo.toml`, `src/main.rs`, `src/core_runtime.rs`, `src/test_core_harness_main.rs`, `src/test_support/core_crash_adapter.rs`, `src/test_support/core_crash_job_handler.rs`, `src/device_agent.rs`, `src/device_agent_main.rs`, `src/migration/m20261213_000024_operation_device_commands.rs`, `migrations/0024_operation_device_commands.sql`, `migrations/0024_operation_device_commands_down.sql`, `docs/design/phase3-2-d2-test-adapter-harness.md`, and this handover. `src/operations/mod.rs` has a feature-gated Job-handoff checkpoint that is absent from the production build. `scripts/test-core-processes.sh` covers the synthetic Adapter crash boundaries; `scripts/test-device-agent-operations.sh` additionally exercises actual Linux Native / Device Agent commands through real Core processes and PostgreSQL. Preserve all current modifications and untracked files. Do not run `git reset`, `git checkout --`, `git clean`, or another operation that discards or rewrites the worktree. Nothing has been committed, pushed, or merged; do not do so without an explicit later request.
-
-On 2026-12-11 and 2026-12-12, the test-only Core harness work added further uncommitted changes: `Cargo.toml`, `src/main.rs`, `src/core_runtime.rs`, `src/test_core_harness_main.rs`, `src/test_support/core_crash_adapter.rs`, `src/test_support/core_crash_job_handler.rs`, and `docs/design/phase3-2-d2-test-adapter-harness.md`. The process test and integration coverage were also extended in `scripts/test-core-processes.sh`, `src/operations_integration_tests.rs`, and `src/workplans_integration_tests.rs`. Preserve these along with all earlier modifications and this handover.
+Earlier D.2 implementation changes are already part of the current branch baseline. The complete test and evidence history below is retained chronologically. Do not reset, clean, force-push, or rewrite existing branch history. The current delta is intended to be committed and pushed to this same PR branch; keep PR #14 in Draft and do not approve, mark ready, or merge it.
 
 ## 3. Verification completed on 2026-12-12
 
@@ -307,3 +301,19 @@ Continue on branch `codex/phase3-2-d2-release-gate` while preserving all current
 - Reran the complete integration script after these fixes; it passed. Then reran the full build / unit / lint / feature-check chain; it passed. No production Mutation enablement was performed, and no production mutating Job Handler was added.
 - Decision: clear the current implementation / development verification blocker and proceed with the next D.2-D work. This does not clear the separate production release gate. Keep `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` unset by default and do not enable production mutation until the outstanding Section 5 evidence is complete. In particular, overlapping-but-not-identical multi-Core Resource-set contention, Maintenance resume / scheduled recovery races, the wider Resolution / direct Operations transaction-boundary matrix, unresolved-command Agent replacement recovery, and broader Rollback end-to-end coverage remain open.
 - All changes remain in the existing worktree. Do not reset, clean, commit, push, or merge. Preserve all pre-existing changes.
+
+
+## 28. Progress update — 2026-12-17 (Remaining release-gate closure)
+
+- Preserved the existing PR branch and its three dirty implementation files. Extended `src/operations/mod.rs` with a stable Preview precondition digest that ignores Linux Bridge runtime countdown fields (`gc_timer`, `hello_timer`, `tcn_timer`, `topology_change_timer`) while still detecting configuration changes, and diagnostic logs for changed top-level fields / JSON paths. Added fenced Bridge VLAN filtering restore intent using the saved pre-change boolean.
+- Expanded `src/operations_integration_tests.rs` with a Service-level overlapping Resource-set race: Job A owns Resources 1 / 2, Job B requests 2 / 3, and Operations requests 1 / 3. It verifies conflict rollback leaves no partial owner, and rejects cross-Tenant ownership. This does not prove the same contention across multiple full Core processes; the production Job Handler still supports only its current single-Resource state-collection case.
+- Added the due Scheduled Maintenance worker transaction-abort / concurrent scheduler test. After a deliberate transaction failure, two schedulers converge on one `confirmation_pending` transition and one Outbox event.
+- Extended the real-Agent full Operations campaign to eighteen Resource-bound Agent processes and two Core processes. It now verifies Direct Operations `ConfirmSucceeded`, `ConfirmFailed`, and `ConfirmNotApplied` with real Agent command rows. Each scenario injects a later owner DELETE failure, proves complete PostgreSQL Core-side rollback while the Agent's terminal decision remains durable, and retries the identical authenticated request successfully. The `ConfirmNotApplied` fixture retains the same SQLite DB, key, identity, and epoch when switching the peer Agent to a test-only pre-dispatch crash wrapper; it compares the final interface MTU with the captured pre-Apply baseline.
+- Added real-Agent Link State and Bridge VLAN filtering Apply / Verify / Rollback checks. Link State Rollback restores the dummy link to UP; filtering Rollback restores the prior bridge filtering boolean and checks the kernel-visible bridge state. MTU Rollback remains covered. Only MTU, Link State, and Bridge VLAN filtering advertise fenced Rollback.
+- `scripts/test-integration.sh` passed all 34 configured PostgreSQL 18 cases in one disposable container, including the new multi-Resource and due-Maintenance cases. The direct Operations heartbeat / peer-Recovery and Job heartbeat / peer-Recovery races passed. `scripts/test-core-processes.sh` passed the two-Core production / test-harness crash campaign, including Peer Recovery across Job / direct Apply / Verify / Rollback stops. It used two Core processes at a time; Core A was killed and restarted at each checkpoint while Core B stayed ready and recovered the shared PostgreSQL state.
+- `scripts/test-device-agent-operations.sh` passed (`1 passed; 0 failed; 0 ignored`; test body 68.99 seconds), with two Core processes and eighteen Agent processes in the disposable PostgreSQL / isolated user-network namespace harness. All temporary namespace state and the PostgreSQL container were cleaned by the scripts. Two earlier failed runs preserved diagnostics under `/tmp/mda-350f00a5df274c8295eae14349ffa6ed` and `/tmp/mda-80c256482470464b84371218c38be69a`; after confirming no matching Core / Agent processes remained, these two failed-run artifact directories were removed.
+- `cargo test --all-targets --locked`: 65 passed, 0 failed, 47 ignored. `cargo clippy --all-targets --locked -- -D warnings`, `cargo fmt --all -- --check`, `git diff --check`, all three script `bash -n` checks, and `cargo check --locked --features test-core-harness,device-agent-netns-tests --all-targets` passed. Feature check retains the existing test-harness `workplans_httpapi::router` dead-code warning. The full PostgreSQL suite and dedicated process / Agent scripts provide the database-backed evidence for ignored cases.
+- The two intermediate real-Agent failures were test fixture issues corrected before the successful final run: (1) a Direct Operations `ConfirmNotApplied` case reused a Resource pair that the earlier Job-origin `ConfirmNotApplied` scenario intentionally retained as active Job ownership; the direct case now uses the already released pair; (2) the test hard-coded MTU 1500 even though a previous successful Apply had changed that isolated link, so it now compares against each interface's captured pre-Apply MTU.
+- Verification classifications: implemented and tested — bridge runtime countdown filtering for Preview digest, bridge filtering restore intent, Service-level overlapping Resource acquisition rollback, due Maintenance transaction Recovery, real-Agent Direct Operations Resolution rollback / retry for all three decisions, and real-Agent Link State / Bridge VLAN filtering Rollback. Code-path only / not comprehensively tested — some transaction lock ordering and wider authorization combinations. Still unverified — simultaneous overlapping multi-Resource acquisition across full Cores; Maintenance resume / scheduled Recovery / Assignee / Protection / completion races; broader Plan / Preview / Approval / Discovery Authorization / Principal / Policy mutation matrix; Direct Operations physical Core-stop / peer-Core retry during Resolution; remaining Job-origin Core-stop decision / SQL boundary combinations; unresolved-command Agent replacement and lost / corrupt ledger recovery; partial multi-action Apply failure and Indeterminate Rollback recovery; sustained failover / SQL-latency / clock stress.
+- Decision: D.2-D development may proceed. The production release gate remains Blocked. Keep `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` default-off outside isolated test harness processes, do not register a production mutating Job Handler, retain human Approval, and never auto-replay uncertain non-idempotent operations or auto-release Indeterminate owners.
+- GitHub remained unreachable during the initial status check because this runtime could not resolve `github.com`. The cached local `origin/main` base snapshot is `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276`; PR #14 remote freshness and write operations must be retried before reporting a push / PR-body update. The branch worktree has not been reset or cleaned. Commit / push and PR-body update remain pending.

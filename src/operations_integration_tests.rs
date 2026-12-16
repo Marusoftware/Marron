@@ -1216,6 +1216,81 @@ async fn create_due_maintenance_for_resource(
     (work_plan.id, maintenance.maintenance.id, context)
 }
 
+async fn create_scheduled_maintenance_for_resource(
+    db: &sea_orm::DatabaseConnection,
+    identity: &Identity,
+    resource_id: Uuid,
+    label: &str,
+) -> (Uuid, Uuid, auth::AuthContext) {
+    let context = auth::AuthContext {
+        principal_id: identity.principal_id,
+        tenant_id: identity.tenant_id,
+        kind: "user".into(),
+        is_system_admin: false,
+        session_id: Uuid::new_v4(),
+    };
+    let work_plan = workplans::create_work_plan(
+        db,
+        &context,
+        CreateWorkPlan {
+            client_request_id: None,
+            title: format!("{label} WorkPlan"),
+            description: None,
+            work_type: Some("maintenance".into()),
+            priority: None,
+            planned_start_at: Some(Utc::now() - ChronoDuration::hours(1)),
+            planned_end_at: Some(Utc::now() + ChronoDuration::hours(4)),
+            progress_mode: None,
+        },
+    )
+    .await
+    .expect("create scheduled Maintenance WorkPlan");
+    workplans::assign_work_plan(
+        db,
+        &context,
+        work_plan.id,
+        AssignWorkPlan {
+            expected_version: work_plan.version,
+            principal_id: identity.principal_id,
+            assignment_kind: "responsible".into(),
+            reason: None,
+        },
+    )
+    .await
+    .expect("assign scheduled Maintenance responsible Principal");
+    workplans::add_resource_target(
+        db,
+        &context,
+        work_plan.id,
+        AddResourceTarget {
+            expected_version: work_plan.version + 1,
+            resource_id,
+            target_role: Some("target".into()),
+        },
+    )
+    .await
+    .expect("add scheduled Maintenance Resource target");
+    let maintenance = maintenance::create_maintenance(
+        db,
+        &context,
+        work_plan.id,
+        CreateMaintenance {
+            client_request_id: None,
+            resource_id,
+            planned_start_at: Utc::now() - ChronoDuration::minutes(5),
+            planned_end_at: Utc::now() + ChronoDuration::hours(2),
+            responsible_principal_id: identity.principal_id,
+            participant_principal_ids: Vec::new(),
+            protection_reason: format!("{label} Protection"),
+            details: Some("Disposable PostgreSQL due-worker recovery verification".into()),
+        },
+    )
+    .await
+    .expect("create scheduled Maintenance");
+    assert_eq!(maintenance.maintenance.status, "scheduled");
+    (work_plan.id, maintenance.maintenance.id, context)
+}
+
 async fn request(
     app: &Router,
     method: Method,
@@ -3758,7 +3833,7 @@ async fn phase3_d2_job_and_direct_operations_acquisition_are_mutually_exclusive(
     .await;
     let job_first_worker = crate::jobs::JobWorker::new(
         db.clone(),
-        job_first_registry,
+        job_first_registry.clone(),
         crate::jobs::WorkerConfig::default(),
     )
     .expect("create Job-first contention Worker");
@@ -4048,18 +4123,15 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
         .unwrap_or_else(|error| panic!("grant {action}: {error}"));
     }
 
-    let mut job_first_resources = vec![Uuid::new_v4(), Uuid::new_v4()];
-    let mut direct_first_resources = vec![Uuid::new_v4(), Uuid::new_v4()];
-    job_first_resources.sort_unstable();
-    direct_first_resources.sort_unstable();
-    for (name, resource_id) in job_first_resources
+    let mut overlap_resources = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    overlap_resources.sort_unstable();
+    let job_first_resources = overlap_resources[..2].to_vec(); // Job A: Resource 1, 2.
+    let direct_first_resources = overlap_resources[1..].to_vec(); // Job B: Resource 2, 3.
+    let direct_plan_resources = vec![overlap_resources[0], overlap_resources[2]]; // Operations: 1, 3.
+    for (name, resource_id) in overlap_resources
         .iter()
-        .map(|id| ("job-first", *id))
-        .chain(
-            direct_first_resources
-                .iter()
-                .map(|id| ("direct-first", *id)),
-        )
+        .enumerate()
+        .map(|(index, id)| (["resource-1", "resource-2", "resource-3"][index], *id))
     {
         db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -4100,8 +4172,8 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
         &job_first_operations_app,
         &owner,
         &approver,
-        &job_first_resources,
-        "Direct Apply targets both Job-owned Resources",
+        &direct_plan_resources,
+        "Direct Apply overlaps Job A and Job B on different Resources",
     )
     .await;
     let job_first_gate = Arc::new(ApplyGate {
@@ -4119,6 +4191,16 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
             },
         )
         .expect("register multi-Resource reservation handler");
+    job_first_registry
+        .register(
+            "d2.reserve.overlap.contender",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ReserveResourcesJobHandler {
+                resource_ids: direct_first_resources.clone(),
+                gate: None,
+            },
+        )
+        .expect("register overlapping Job B reservation handler");
     let job_first_workplans_app =
         workplans_httpapi::router_with_registry(db.clone(), job_first_registry.clone());
     let job_first_id = enqueue_operation_job_for_resources(
@@ -4132,7 +4214,7 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
     .await;
     let job_first_worker = crate::jobs::JobWorker::new(
         db.clone(),
-        job_first_registry,
+        job_first_registry.clone(),
         crate::jobs::WorkerConfig::default(),
     )
     .expect("create multi-Resource Job-first Worker");
@@ -4141,6 +4223,62 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
     tokio::time::timeout(Duration::from_secs(10), reservation_started)
         .await
         .expect("Job must reserve both Resources before direct Apply");
+
+    // While Job A owns Resources 1 and 2, Job B (2 and 3) must fail without
+    // retaining Resource 3. The direct Operation (1 and 3) must also fail;
+    // all three differently shaped sets now contend in one campaign.
+    let overlap_job_b_id = enqueue_operation_job_for_resources_with_kind(
+        &job_first_workplans_app,
+        &owner,
+        &direct_first_resources,
+        job_first_plan_id,
+        &job_first_digest,
+        "d2.reserve.overlap.contender",
+        "Job B reserves Resources 2 and 3 while Job A owns Resources 1 and 2",
+    )
+    .await;
+    let overlap_job_b_worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        job_first_registry.clone(),
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create overlapping Job B Worker");
+    let overlap_job_b_tick =
+        tokio::time::timeout(Duration::from_secs(10), overlap_job_b_worker.run_once())
+            .await
+            .expect("Job B must resolve the shared Resource conflict")
+            .expect("run overlapping Job B Worker");
+    assert!(matches!(
+        overlap_job_b_tick,
+        crate::jobs::WorkerTick::Processed {
+            job_id,
+            status: "failed"
+        } if job_id == overlap_job_b_id
+    ));
+    let job_b_partial_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=$2",
+            vec![owner.tenant_id.into(), overlap_job_b_id.into()],
+        ))
+        .await
+        .expect("inspect Job B after overlapping reservation rollback")
+        .expect("Job B owner count row")
+        .try_get_by("count")
+        .expect("decode Job B owner count");
+    assert_eq!(job_b_partial_owners, 0);
+    let resource_three_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2",
+            vec![owner.tenant_id.into(), overlap_resources[2].into()],
+        ))
+        .await
+        .expect("inspect Resource 3 while Job A holds Resources 1 and 2")
+        .expect("Resource 3 owner count row")
+        .try_get_by("count")
+        .expect("decode Resource 3 owner count");
+    assert_eq!(resource_three_owners, 0);
 
     let reserved_ids: Vec<Uuid> = db
         .query_all_raw(Statement::from_sql_and_values(
@@ -4239,8 +4377,8 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
             &direct_first_operations_app,
             &owner,
             &approver,
-            &direct_first_resources[1..],
-            "Direct Apply owns only the overlapping Resource",
+            &direct_plan_resources,
+            "Direct Apply owns Resources 1 and 3 while Job B targets 2 and 3",
         )
         .await;
     let mut direct_first_registry = crate::jobs::JobRegistry::new();
@@ -4353,7 +4491,7 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
         .into_iter()
         .map(|row| row.try_get_by("resource_id").expect("read direct owner Resource ID"))
         .collect();
-    assert_eq!(direct_owners, vec![direct_first_resources[1]]);
+    assert_eq!(direct_owners, direct_plan_resources);
     assert_eq!(direct_first_bridge.apply_calls.load(Ordering::SeqCst), 1);
 
     apply_gate.release.notify_one();
@@ -4369,7 +4507,7 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=ANY($2)",
-            vec![owner.tenant_id.into(), direct_first_resources.into()],
+            vec![owner.tenant_id.into(), overlap_resources.clone().into()],
         ))
         .await
         .expect("inspect final direct-first multi-Resource owner count")
@@ -4377,6 +4515,94 @@ async fn phase3_d2_multi_resource_job_reservation_conflicts_atomically_with_dire
         .try_get_by("count")
         .expect("decode final owner count");
     assert_eq!(final_direct_owner_count, 0);
+
+    // A WorkPlan in another Tenant must not be able to reserve a foreign
+    // Resource by supplying its ID in a test-only Handler. The Job's actual
+    // tenant-local target set is checked before any owner row is written.
+    let other_tenant = create_identity(&db, None, "overlap-cross-tenant-owner").await;
+    for action in [
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "jobs:read",
+        "jobs:execute",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            other_tenant.tenant_id,
+            CreatePolicyRule {
+                principal_id: other_tenant.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant cross-Tenant {action}: {error}"));
+    }
+    let local_resource = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','cross-tenant-local-resource')",
+        vec![local_resource.into(), other_tenant.tenant_id.into()],
+    ))
+    .await
+    .expect("create local Resource for cross-Tenant WorkPlan");
+    let mut cross_tenant_registry = crate::jobs::JobRegistry::new();
+    cross_tenant_registry
+        .register(
+            "d2.cross.tenant",
+            crate::jobs::JobRetrySafety::NonReplayable,
+            ReserveResourcesJobHandler {
+                resource_ids: vec![overlap_resources[0]],
+                gate: None,
+            },
+        )
+        .expect("register test-only cross-Tenant Resource reservation handler");
+    let cross_tenant_app =
+        workplans_httpapi::router_with_registry(db.clone(), cross_tenant_registry.clone());
+    let cross_tenant_job_id = enqueue_operation_job_for_resources_with_kind(
+        &cross_tenant_app,
+        &other_tenant,
+        &[local_resource],
+        Uuid::new_v4(),
+        "test-only-cross-tenant-payload",
+        "d2.cross.tenant",
+        "Reject cross-Tenant Resource acquisition",
+    )
+    .await;
+    let cross_tenant_worker = crate::jobs::JobWorker::new(
+        db.clone(),
+        cross_tenant_registry,
+        crate::jobs::WorkerConfig::default(),
+    )
+    .expect("create cross-Tenant Resource reservation Worker");
+    let cross_tenant_tick = cross_tenant_worker
+        .run_once()
+        .await
+        .expect("reject cross-Tenant Resource acquisition");
+    assert!(matches!(
+        cross_tenant_tick,
+        crate::jobs::WorkerTick::Processed {
+            job_id,
+            status: "failed"
+        } if job_id == cross_tenant_job_id
+    ));
+    let foreign_owner_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE (tenant_id=$1 AND resource_id=$2) OR (tenant_id=$3 AND resource_id=$2)",
+            vec![other_tenant.tenant_id.into(), overlap_resources[0].into(), owner.tenant_id.into()],
+        ))
+        .await
+        .expect("inspect foreign Resource ownership after rejected cross-Tenant reservation")
+        .expect("cross-Tenant owner count row")
+        .try_get_by("count")
+        .expect("decode cross-Tenant owner count");
+    assert_eq!(foreign_owner_count, 0);
 
     db.close()
         .await
@@ -5638,6 +5864,263 @@ async fn phase3_d2_maintenance_and_operations_resource_lock_contention_is_serial
     db.close()
         .await
         .expect("close Maintenance / Operations contention database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_d2_due_maintenance_scheduler_recovers_after_transaction_abort() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(16)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect scheduled Maintenance recovery database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "scheduled-maintenance-recovery-owner").await;
+    for action in [
+        "maintenance:schedule",
+        "maintenance:start",
+        "operations:protect",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action} to scheduled Maintenance owner: {error}"));
+    }
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','scheduled-maintenance-recovery-resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create scheduled Maintenance Resource");
+    let (_work_plan_id, maintenance_id, context) = create_scheduled_maintenance_for_resource(
+        &db,
+        &owner,
+        resource_id,
+        "Scheduled Maintenance due-worker recovery",
+    )
+    .await;
+
+    // Stop a due-worker transaction after it has claimed the WorkPlan and
+    // Maintenance rows but before the confirmation-pending transition can
+    // commit. This is a service-process cancellation simulation; the next
+    // worker pass must see the original Scheduled row and retry safely.
+    let suffix = maintenance_id.simple().to_string();
+    let function = format!("test_pause_due_maintenance_fn_{suffix}");
+    let trigger = format!("test_pause_due_maintenance_{suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.id = '{maintenance_id}' AND OLD.status = 'scheduled' AND NEW.status = 'confirmation_pending' THEN \
+               PERFORM pg_sleep(5); \
+             END IF; RETURN NEW; END $$"
+        ),
+    ))
+    .await
+    .expect("create scheduled Maintenance due-worker pause");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {trigger} BEFORE UPDATE ON maintenances FOR EACH ROW EXECUTE FUNCTION {function}()"
+        ),
+    ))
+    .await
+    .expect("install scheduled Maintenance due-worker pause");
+
+    let worker_db = db.clone();
+    let worker =
+        tokio::spawn(async move { maintenance::process_due_maintenances(&worker_db).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let sleeping: bool = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query ILIKE '%UPDATE maintenances SET status=%') AS sleeping",
+                ))
+                .await
+                .expect("inspect due-worker SQL checkpoint")
+                .expect("due-worker SQL checkpoint row")
+                .try_get_by("sleeping")
+                .expect("decode due-worker SQL checkpoint");
+            if sleeping {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("due worker reaches the in-transaction Maintenance update");
+    worker.abort();
+    let aborted = worker.await.expect_err("cancel the paused due worker");
+    assert!(aborted.is_cancelled());
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let sleeping: bool = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query ILIKE '%UPDATE maintenances SET status=%') AS sleeping",
+                ))
+                .await
+                .expect("wait for cancelled due-worker SQL to leave PostgreSQL")
+                .expect("cancelled due-worker SQL observation row")
+                .try_get_by("sleeping")
+                .expect("decode cancelled due-worker SQL state");
+            if !sleeping {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled due-worker transaction releases PostgreSQL locks");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {trigger} ON maintenances"),
+    ))
+    .await
+    .expect("remove scheduled Maintenance due-worker pause");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {function}()"),
+    ))
+    .await
+    .expect("remove scheduled Maintenance due-worker pause function");
+
+    let rolled_back = maintenance::get_maintenance(&db, owner.tenant_id, maintenance_id)
+        .await
+        .expect("read Maintenance after due-worker transaction cancellation");
+    assert_eq!(rolled_back.maintenance.status, "scheduled");
+    assert_eq!(rolled_back.maintenance.version, 1);
+    let event_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=$2 AND event_type='confirmation_requested'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count rolled-back Maintenance events")
+        .expect("rolled-back Maintenance event count row")
+        .try_get_by("count")
+        .expect("decode rolled-back Maintenance event count");
+    let outbox_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='maintenance.confirmation_requested'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count rolled-back Maintenance Outbox events")
+        .expect("rolled-back Maintenance Outbox count row")
+        .try_get_by("count")
+        .expect("decode rolled-back Maintenance Outbox count");
+    assert_eq!(event_count, 0);
+    assert_eq!(outbox_count, 0);
+
+    // Two scheduler instances race after the interrupted transaction. Their
+    // row locks and the versioned status predicate must commit one transition
+    // and one Outbox key across both workers.
+    let worker_a_db = db.clone();
+    let worker_b_db = db.clone();
+    let (worker_a, worker_b) = tokio::join!(
+        maintenance::process_due_maintenances(&worker_a_db),
+        maintenance::process_due_maintenances(&worker_b_db),
+    );
+    let transitioned = worker_a.expect("retry due Maintenance on worker A")
+        + worker_b.expect("retry due Maintenance on worker B");
+    assert_eq!(transitioned, 1);
+    assert_eq!(
+        maintenance::process_due_maintenances(&db)
+            .await
+            .expect("repeat due Maintenance processing after commit"),
+        0
+    );
+
+    let pending = maintenance::get_maintenance(&db, owner.tenant_id, maintenance_id)
+        .await
+        .expect("read assignee-pending Maintenance after recovery");
+    assert_eq!(pending.maintenance.status, "confirmation_pending");
+    assert_eq!(pending.maintenance.version, 2);
+    let event_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=$2 AND event_type='confirmation_requested'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count committed Maintenance events")
+        .expect("committed Maintenance event count row")
+        .try_get_by("count")
+        .expect("decode committed Maintenance event count");
+    let outbox_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='maintenance.confirmation_requested'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count committed Maintenance Outbox events")
+        .expect("committed Maintenance Outbox count row")
+        .try_get_by("count")
+        .expect("decode committed Maintenance Outbox count");
+    assert_eq!(event_count, 1);
+    assert_eq!(outbox_count, 1);
+
+    let protection_pending: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.status FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.protection_request_id=r.id WHERE r.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("inspect Maintenance Protection while awaiting assignee")
+        .expect("pending Maintenance Protection Request")
+        .try_get_by("status")
+        .expect("decode pending Maintenance Protection status");
+    assert_eq!(protection_pending, "pending_activation");
+    assert_eq!(
+        maintenance::confirm_start(&db, &context, maintenance_id, 2)
+            .await
+            .expect("responsible assignee confirms the recovered Maintenance")
+            .maintenance
+            .status,
+        "active"
+    );
+    let protection_active: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.status FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.protection_request_id=r.id WHERE r.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("inspect Maintenance Protection after assignee confirmation")
+        .expect("active Maintenance Protection Request")
+        .try_get_by("status")
+        .expect("decode active Maintenance Protection status");
+    assert_eq!(protection_active, "active");
+
+    db.close()
+        .await
+        .expect("close scheduled Maintenance recovery database");
 }
 
 #[tokio::test]
@@ -10926,6 +11409,13 @@ struct DeviceAgentOperationsTempDir(PathBuf);
 
 impl Drop for DeviceAgentOperationsTempDir {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "preserving failed Device Agent integration artifacts at {}",
+                self.0.display()
+            );
+            return;
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -11230,6 +11720,27 @@ async fn create_device_agent_operation_plan(
     title: &str,
     mtu: u64,
 ) -> (Uuid, String) {
+    create_device_agent_action_plan(
+        db,
+        core_url,
+        owner,
+        approver,
+        resource_specs,
+        title,
+        json!({"action":"set_mtu","mtu":mtu}),
+    )
+    .await
+}
+
+async fn create_device_agent_action_plan(
+    db: &sea_orm::DatabaseConnection,
+    core_url: &str,
+    owner: &Identity,
+    approver: &Identity,
+    resource_specs: &[(Uuid, String)],
+    title: &str,
+    desired_state: Value,
+) -> (Uuid, String) {
     let source_id = Uuid::new_v4();
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -11287,7 +11798,7 @@ async fn create_device_agent_operation_plan(
             "adapter_id":"linux-native",
             "resource_ids":resource_ids,
             "authorization_ids":authorization_ids,
-            "desired_state":{"action":"set_mtu","mtu":mtu}
+            "desired_state":desired_state
         }),
     );
     assert_eq!(status, 201, "create real Linux Native Plan: {created}");
@@ -11361,11 +11872,12 @@ async fn wait_operation_run_status(
     expected: &str,
 ) -> Uuid {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last_observed = "no Operation Run row".to_owned();
     loop {
         if let Some(row) = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT id,status FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 ORDER BY started_at DESC,id DESC LIMIT 1",
+                "SELECT id,status,error,summary FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 ORDER BY started_at DESC,id DESC LIMIT 1",
                 vec![tenant_id.into(), plan_id.into()],
             ))
             .await
@@ -11373,13 +11885,16 @@ async fn wait_operation_run_status(
         {
             let run_id: Uuid = row.try_get_by("id").expect("read Operation Run ID");
             let status: String = row.try_get_by("status").expect("read Operation Run status");
+            let error: Option<String> = row.try_get_by("error").expect("read Operation Run error");
+            let summary: Option<String> = row.try_get_by("summary").expect("read Operation Run summary");
+            last_observed = format!("run={run_id} status={status} error={error:?} summary={summary:?}");
             if status == expected {
                 return run_id;
             }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "Operation Run did not reach status {expected}"
+            "Operation Run did not reach status {expected}; last observation: {last_observed}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -11695,7 +12210,7 @@ async fn run_job_resolution_core_stop_case(
     let (function_sql, trigger_sql, activity_query, boundary_label) = match crash_point {
         JobResolutionCrashPoint::OperationResolutionInsert => (
             format!(
-                r#"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.run_id = '{run_id}' THEN PERFORM pg_sleep(120); END IF; RETURN NEW; END $$"#
+                r#"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.run_id = '{run_id}' THEN PERFORM pg_sleep(5); END IF; RETURN NEW; END $$"#
             ),
             format!(
                 "CREATE TRIGGER {trigger} BEFORE INSERT ON operation_run_resolutions FOR EACH ROW EXECUTE FUNCTION {function}()"
@@ -11705,7 +12220,7 @@ async fn run_job_resolution_core_stop_case(
         ),
         JobResolutionCrashPoint::OwnerReturnUpdate => (
             format!(
-                r#"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.operation_run_id = '{run_id}' AND OLD.owner_kind = 'operation' AND NEW.owner_kind = 'job' THEN PERFORM pg_sleep(120); END IF; RETURN NEW; END $$"#
+                r#"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.operation_run_id = '{run_id}' AND OLD.owner_kind = 'operation' AND NEW.owner_kind = 'job' AND pg_try_advisory_xact_lock(39101,hashtext('{run_id}')) THEN PERFORM pg_sleep(5); END IF; RETURN NEW; END $$"#
             ),
             format!(
                 "CREATE TRIGGER {trigger} BEFORE UPDATE ON resource_execution_ownerships FOR EACH ROW EXECUTE FUNCTION {function}()"
@@ -11959,6 +12474,376 @@ async fn run_job_resolution_core_stop_case(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_agent_resolution_rollback_retry(
+    db: &sea_orm::DatabaseConnection,
+    core_url: &str,
+    owner: &Identity,
+    approver: &Identity,
+    resource_specs: &[(Uuid, String)],
+    agents: &mut [DeviceAgentOperationsAgent],
+    title: &str,
+    mtu: u64,
+    decision: &str,
+) {
+    assert_eq!(resource_specs.len(), 2);
+    let mut operation_ids = Vec::with_capacity(resource_specs.len());
+    // ConfirmNotApplied requires every Agent command to stop after durable
+    // acceptance and before invoking iproute2. Some earlier scenarios use a
+    // healthy peer Agent from this pair, so switch that already-terminal
+    // enrollment to a test-only pre-command crash wrapper while retaining
+    // its exact SQLite ledger, key, identity, and epoch.
+    if decision == "confirmed_not_applied" {
+        for (resource_id, _) in resource_specs {
+            let agent = agents
+                .iter_mut()
+                .find(|agent| agent.client.resource_id == *resource_id)
+                .expect("find Direct Operations ConfirmNotApplied Agent");
+            if agent.crash_marker.is_none() {
+                let directory = agent
+                    .log_path
+                    .parent()
+                    .expect("Device Agent log has a parent directory");
+                let marker = directory.join("agent-command-not-applied-checkpoint");
+                let wrapper = directory.join("ip-agent-not-applied-wrapper");
+                let marker_literal = marker.display().to_string().replace('\'', "'\\''");
+                let script = format!(
+                    "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' not-applied > '{marker_literal}'\nsync -f '{marker_literal}'\nkill -KILL \"$PPID\"\nexit 137\n"
+                );
+                fs::write(&wrapper, script)
+                    .expect("write Direct Operations pre-command crash wrapper");
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
+                    .expect("make Direct Operations crash wrapper executable");
+                agent.config.ip_binary = wrapper;
+                agent.crash_marker = Some(marker);
+                agent.restart().await;
+            }
+        }
+    }
+    for (resource_id, _) in resource_specs {
+        let agent = agents
+            .iter_mut()
+            .find(|agent| agent.client.resource_id == *resource_id)
+            .expect("find direct Resolution Agent");
+        if let Some(marker) = agent.crash_marker.as_ref()
+            && marker.exists()
+        {
+            fs::remove_file(marker).expect("remove previous Agent crash marker");
+        }
+        if !agent.process.process_alive() {
+            agent.restart().await;
+        }
+    }
+
+    let baseline_mtus = resource_specs
+        .iter()
+        .map(|(resource_id, interface)| {
+            let output = Command::new("/usr/sbin/ip")
+                .args(["-j", "link", "show", "dev", interface])
+                .output()
+                .expect("inspect isolated Resource interface before Direct Operations Apply");
+            assert!(
+                output.status.success(),
+                "read baseline interface state for {interface}"
+            );
+            let state: Value =
+                serde_json::from_slice(&output.stdout).expect("decode baseline interface state");
+            let mtu = state[0]["mtu"]
+                .as_u64()
+                .expect("read baseline Resource MTU");
+            (*resource_id, mtu)
+        })
+        .collect::<Vec<_>>();
+
+    let (plan_id, plan_digest) = create_device_agent_operation_plan(
+        db,
+        core_url,
+        owner,
+        approver,
+        resource_specs,
+        title,
+        mtu,
+    )
+    .await;
+    let (apply_status, apply_body) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/operations/plans/{plan_id}/apply"),
+        &owner.token,
+        &json!({"plan_digest":plan_digest}),
+    );
+    assert!(
+        apply_status >= 500,
+        "the deliberately interrupted real Agent Apply must reach the Agent failure boundary, not stop at Preview / authorization conflict (HTTP {apply_status}): {apply_body}"
+    );
+    let run_id = wait_operation_run_status(db, owner.tenant_id, plan_id, "indeterminate").await;
+    let pre_resolution = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT (SELECT count(*) FROM operation_plan_resources WHERE tenant_id=$1 AND plan_id=$2)::bigint AS plan_resources, \
+                    (SELECT count(*) FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$3)::bigint AS commands, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=$3 AND owner_kind='operation' AND state='indeterminate')::bigint AS indeterminate_owners",
+            vec![owner.tenant_id.into(), plan_id.into(), run_id.into()],
+        ))
+        .await
+        .expect("inspect Direct Operations owner set before human Resolution")
+        .expect("Direct Operations pre-Resolution evidence row");
+    assert_eq!(
+        pre_resolution
+            .try_get_by::<i64, _>("plan_resources")
+            .unwrap(),
+        2
+    );
+    assert_eq!(pre_resolution.try_get_by::<i64, _>("commands").unwrap(), 2);
+    assert_eq!(
+        pre_resolution
+            .try_get_by::<i64, _>("indeterminate_owners")
+            .unwrap(),
+        2
+    );
+    eprintln!(
+        "Direct Operations pre-Resolution evidence: decision={decision}, plan={plan_id}, run={run_id}, plan_resources=2, commands=2, indeterminate_owners=2"
+    );
+
+    let mut observed_interfaces = Vec::with_capacity(resource_specs.len());
+    for (resource_id, interface) in resource_specs {
+        let agent = agents
+            .iter_mut()
+            .find(|agent| agent.client.resource_id == *resource_id)
+            .expect("find direct Resolution Agent after Apply");
+        if let Some(marker) = agent.crash_marker.as_ref() {
+            wait_device_agent_marker(marker).await;
+            agent.restart().await;
+        }
+        let command = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT operation_id FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND resource_id=$3 AND phase='apply'",
+                vec![owner.tenant_id.into(), run_id.into(), (*resource_id).into()],
+            ))
+            .await
+            .expect("read direct Agent command identity before Resolution")
+            .expect("direct Agent command row exists");
+        let operation_id: Uuid = command
+            .try_get_by("operation_id")
+            .expect("decode direct Agent operation identity");
+        operation_ids.push(operation_id);
+        let status = device_agent::lookup_device_operation_status(&agent.client, operation_id)
+            .await
+            .expect("query real Agent before human Resolution")
+            .expect("Agent retains direct Operation command");
+
+        let interface_state = Command::new("/usr/sbin/ip")
+            .args(["-j", "link", "show", "dev", interface])
+            .output()
+            .expect("inspect isolated Resource interface before human Resolution");
+        assert!(interface_state.status.success());
+        let interface_state: Value = serde_json::from_slice(&interface_state.stdout)
+            .expect("decode isolated Resource interface state");
+        let observed_mtu = interface_state[0]["mtu"]
+            .as_u64()
+            .expect("read isolated Resource MTU");
+        let baseline_mtu = baseline_mtus
+            .iter()
+            .find(|(baseline_resource_id, _)| baseline_resource_id == resource_id)
+            .map(|(_, mtu)| *mtu)
+            .expect("baseline MTU exists for every Resolution Resource");
+        observed_interfaces.push(json!({
+            "resource_id":resource_id,
+            "interface":interface,
+            "mtu":observed_mtu,
+            "baseline_mtu":baseline_mtu,
+            "agent_status":status.status
+        }));
+
+        if decision == "confirmed_failed" && *resource_id == resource_specs[0].0 {
+            assert_eq!(status.status, "unknown");
+            assert_eq!(observed_mtu, baseline_mtu);
+        } else if decision == "confirmed_failed" {
+            assert_eq!(status.status, "succeeded");
+            assert_eq!(observed_mtu, mtu);
+        } else {
+            assert_eq!(decision, "confirmed_not_applied");
+            assert_eq!(status.status, "unknown");
+            assert_eq!(observed_mtu, baseline_mtu);
+        }
+    }
+
+    let mut evidence = json!({
+        "source":"isolated-network-namespace-interface-inspection",
+        "observed_interfaces":observed_interfaces
+    });
+    if decision == "confirmed_failed" {
+        evidence["device_operation_resolutions"] = json!([{
+            "resource_id":resource_specs[0].0,
+            "decision":"confirmed_not_applied"
+        }]);
+    }
+    let payload = json!({
+        "decision":decision,
+        "rationale":format!("Operator inspected both isolated interfaces and reconciled the {title} outcome."),
+        "evidence":evidence
+    });
+    let resolution_path = format!("/api/v1/operations/runs/{run_id}/resolve");
+    let trigger_suffix = run_id.simple().to_string();
+    let trigger_name = format!("test_fail_direct_resolution_{trigger_suffix}");
+    let function_name = format!("test_fail_direct_resolution_fn_{trigger_suffix}");
+    let failed_resource_id = resource_specs[1].0;
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {function_name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.operation_run_id = '{run_id}' AND OLD.resource_id = '{failed_resource_id}' THEN \
+               RAISE EXCEPTION 'injected Direct Operations {decision} owner release failure'; \
+             END IF; RETURN OLD; END $$"
+        ),
+    ))
+    .await
+    .expect("create Direct Operations owner release failure function");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {trigger_name} BEFORE DELETE ON resource_execution_ownerships FOR EACH ROW EXECUTE FUNCTION {function_name}()"
+        ),
+    ))
+    .await
+    .expect("install Direct Operations owner release failure trigger");
+    let (failed_status, failed_body) =
+        core_process_http_post(core_url, &resolution_path, &owner.token, &payload);
+    assert_eq!(
+        failed_status, 500,
+        "injected Direct Operations {decision} owner failure must roll back Core Resolution: {failed_body}"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {trigger_name} ON resource_execution_ownerships"),
+    ))
+    .await
+    .expect("remove Direct Operations owner release failure trigger");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {function_name}()"),
+    ))
+    .await
+    .expect("remove Direct Operations owner release failure function");
+
+    let rollback = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=$2)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=$2)::bigint AS resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_resolved' AND metadata->>'run_id'=$3)::bigint AS audits, \
+                    (SELECT count(*) FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND status='indeterminate')::bigint AS indeterminate_commands, \
+                    (SELECT count(*) FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND status='succeeded')::bigint AS succeeded_commands \
+             FROM operation_runs run WHERE run.tenant_id=$1 AND run.id=$2",
+            vec![owner.tenant_id.into(), run_id.into(), run_id.to_string().into()],
+        ))
+        .await
+        .expect("inspect direct Resolution rollback after owner failure")
+        .expect("direct Resolution rollback row");
+    assert_eq!(
+        rollback.try_get_by::<String, _>("status").unwrap(),
+        "indeterminate"
+    );
+    let owner_rows: Vec<String> = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT resource_id::text || ':' || owner_kind || ':' || state || ':plan=' || COALESCE(operation_plan_id::text,'null') || ':run=' || COALESCE(operation_run_id::text,'null') || ':job=' || COALESCE(job_id::text,'null') || ':lease=' || lease_expires_at::text AS detail FROM resource_execution_ownerships WHERE tenant_id=$1 ORDER BY resource_id",
+            vec![owner.tenant_id.into()],
+        ))
+        .await
+        .expect("inspect all Tenant owner rows after failed Direct Resolution")
+        .into_iter()
+        .map(|row| row.try_get_by("detail").expect("decode owner row detail"))
+        .collect();
+    assert_eq!(
+        rollback.try_get_by::<i64, _>("owners").unwrap(),
+        2,
+        "failed Direct Resolution must restore both owners; rows={owner_rows:?}"
+    );
+    assert_eq!(rollback.try_get_by::<i64, _>("resolutions").unwrap(), 0);
+    assert_eq!(rollback.try_get_by::<i64, _>("audits").unwrap(), 0);
+    assert_eq!(
+        rollback
+            .try_get_by::<i64, _>("indeterminate_commands")
+            .unwrap(),
+        if decision == "confirmed_failed" { 1 } else { 2 }
+    );
+    assert_eq!(
+        rollback.try_get_by::<i64, _>("succeeded_commands").unwrap(),
+        if decision == "confirmed_failed" { 1 } else { 0 }
+    );
+
+    let retry = core_process_http_post(core_url, &resolution_path, &owner.token, &payload);
+    assert_eq!(
+        retry.0, 200,
+        "identical Agent Resolution retry: {}",
+        retry.1
+    );
+    assert_eq!(retry.1["status"], "failed");
+    let completed = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=$2)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=$2)::bigint AS resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_resolved' AND metadata->>'run_id'=$3)::bigint AS audits, \
+                    (SELECT count(*) FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND status='failed' AND resolution_decision='confirmed_not_applied')::bigint AS failed_commands \
+             FROM operation_runs run WHERE run.tenant_id=$1 AND run.id=$2",
+            vec![owner.tenant_id.into(), run_id.into(), run_id.to_string().into()],
+        ))
+        .await
+        .expect("inspect completed Direct Operations human Resolution retry")
+        .expect("completed direct Resolution row");
+    assert_eq!(
+        completed.try_get_by::<String, _>("status").unwrap(),
+        "failed"
+    );
+    assert_eq!(completed.try_get_by::<i64, _>("owners").unwrap(), 0);
+    assert_eq!(completed.try_get_by::<i64, _>("resolutions").unwrap(), 1);
+    assert_eq!(completed.try_get_by::<i64, _>("audits").unwrap(), 1);
+    assert_eq!(
+        completed.try_get_by::<i64, _>("failed_commands").unwrap(),
+        if decision == "confirmed_failed" { 1 } else { 2 }
+    );
+
+    for (index, (resource_id, _)) in resource_specs.iter().enumerate() {
+        let command_status = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status,resolution_decision FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND resource_id=$3",
+                vec![owner.tenant_id.into(), run_id.into(), (*resource_id).into()],
+            ))
+            .await
+            .expect("inspect final per-Resource Core command state")
+            .expect("per-Resource Core command remains present");
+        if decision == "confirmed_failed" && index == 1 {
+            assert_eq!(
+                command_status.try_get_by::<String, _>("status").unwrap(),
+                "succeeded"
+            );
+            assert_eq!(
+                command_status
+                    .try_get_by::<String, _>("resolution_decision")
+                    .unwrap(),
+                "confirmed_succeeded"
+            );
+        } else {
+            assert_eq!(
+                command_status.try_get_by::<String, _>("status").unwrap(),
+                "failed"
+            );
+            assert_eq!(
+                command_status
+                    .try_get_by::<String, _>("resolution_decision")
+                    .unwrap(),
+                "confirmed_not_applied"
+            );
+        }
+    }
+    assert_eq!(operation_ids.len(), resource_specs.len());
+}
+
 async fn create_device_agent_job(
     core_url: &str,
     owner: &Identity,
@@ -12103,12 +12988,17 @@ async fn phase3_d2_full_core_device_agent_operations() {
         .map(|index| (Uuid::new_v4(), format!("marron{index}")))
         .collect::<Vec<_>>();
     resource_specs.sort_by_key(|(resource_id, _)| *resource_id);
+    // Keep the original sixteen-resource scenarios and their deterministic
+    // sorted crash roles intact. Additional Rollback devices are enrolled
+    // later, immediately before their own Preview / Apply campaign.
+    resource_specs.push((Uuid::new_v4(), "marron16".into()));
+    resource_specs.push((Uuid::new_v4(), "marronbr0".into()));
     let all_resource_ids = resource_specs
         .iter()
         .map(|(resource_id, _)| *resource_id)
         .collect::<Vec<_>>();
     let mut agents = Vec::new();
-    for (index, (resource_id, interface)) in resource_specs.iter().enumerate() {
+    for (index, (resource_id, interface)) in resource_specs[..16].iter().enumerate() {
         agents.push(
             DeviceAgentOperationsAgent::create(
                 &root,
@@ -12220,6 +13110,184 @@ async fn phase3_d2_full_core_device_agent_operations() {
         vec![owner.tenant_id.into(), direct_run_id.to_string().into()],
     )).await.expect("count direct partial Apply audit").expect("direct audit count row").try_get_by("count").expect("decode direct audit count");
     assert_eq!(direct_audits, 1);
+
+    // Direct Operations human Resolution uses the real Agent command rows.
+    // Force a later Resource-owner DELETE to fail after the Agent has durably
+    // reconciled the unknown command, then retry the identical request.
+    let direct_resolution_path = format!("/api/v1/operations/runs/{direct_run_id}/resolve");
+    let direct_resolution_payload = json!({
+        "decision":"confirmed_succeeded",
+        "rationale":"Both isolated interfaces were inspected and confirm the requested MTU was applied.",
+        "evidence":{
+            "source":"isolated-network-namespace-interface-inspection",
+            "observed_mtu":1400
+        }
+    });
+    let direct_resolution_failure_resource = direct_specs[1].0;
+    let direct_resolution_trigger_suffix = direct_run_id.simple().to_string();
+    let direct_resolution_trigger =
+        format!("test_fail_direct_owner_release_{direct_resolution_trigger_suffix}");
+    let direct_resolution_function =
+        format!("test_fail_direct_owner_release_fn_{direct_resolution_trigger_suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {direct_resolution_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.operation_run_id = '{direct_run_id}' AND OLD.resource_id = '{direct_resolution_failure_resource}' THEN \
+               RAISE EXCEPTION 'injected direct Operations owner release failure'; \
+             END IF; RETURN OLD; END $$"
+        ),
+    ))
+    .await
+    .expect("create direct Operations owner release failure function");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {direct_resolution_trigger} BEFORE DELETE ON resource_execution_ownerships FOR EACH ROW EXECUTE FUNCTION {direct_resolution_function}()"
+        ),
+    ))
+    .await
+    .expect("install direct Operations owner DELETE failure trigger");
+    let (failed_direct_resolution_status, failed_direct_resolution_body) = core_process_http_post(
+        &core_a.url,
+        &direct_resolution_path,
+        &owner.token,
+        &direct_resolution_payload,
+    );
+    assert_eq!(
+        failed_direct_resolution_status, 500,
+        "injected direct owner release failure must roll back Core Resolution: {failed_direct_resolution_body}"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {direct_resolution_trigger} ON resource_execution_ownerships"),
+    ))
+    .await
+    .expect("remove direct Operations owner failure trigger");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {direct_resolution_function}()"),
+    ))
+    .await
+    .expect("remove direct Operations owner failure function");
+
+    let direct_resolution_rollback = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=$2)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=$2)::bigint AS resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_resolved' AND metadata->>'run_id'=$3)::bigint AS audits \
+             FROM operation_runs run WHERE run.tenant_id=$1 AND run.id=$2",
+            vec![owner.tenant_id.into(), direct_run_id.into(), direct_run_id.to_string().into()],
+        ))
+        .await
+        .expect("inspect direct Operations Resolution transaction rollback")
+        .expect("direct Operations Resolution rollback row");
+    assert_eq!(
+        direct_resolution_rollback
+            .try_get_by::<String, _>("status")
+            .unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        direct_resolution_rollback
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        direct_resolution_rollback
+            .try_get_by::<i64, _>("resolutions")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        direct_resolution_rollback
+            .try_get_by::<i64, _>("audits")
+            .unwrap(),
+        0
+    );
+    let reconciled_direct_command = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT operation_id FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND resource_id=$3",
+            vec![owner.tenant_id.into(), direct_run_id.into(), direct_specs[0].0.into()],
+        ))
+        .await
+        .expect("inspect Agent command after failed direct Core Resolution")
+        .expect("direct unknown command row exists");
+    let reconciled_direct_operation_id: Uuid = reconciled_direct_command
+        .try_get_by("operation_id")
+        .expect("decode direct Agent command identity");
+    let reconciled_direct_agent = agents
+        .iter()
+        .find(|agent| agent.client.resource_id == direct_specs[0].0)
+        .expect("find direct partial Apply Agent");
+    let reconciled_direct_status = device_agent::lookup_device_operation_status(
+        &reconciled_direct_agent.client,
+        reconciled_direct_operation_id,
+    )
+    .await
+    .expect("query direct Agent after Core rollback")
+    .expect("direct Agent command remains durable");
+    assert_eq!(reconciled_direct_status.status, "succeeded");
+
+    let (direct_resolution_status, direct_resolution_body) = core_process_http_post(
+        &core_a.url,
+        &direct_resolution_path,
+        &owner.token,
+        &direct_resolution_payload,
+    );
+    assert_eq!(
+        direct_resolution_status, 200,
+        "identical Direct Operations Resolution must succeed after Agent-side idempotent reconciliation: {direct_resolution_body}"
+    );
+    assert_eq!(direct_resolution_body["status"], "succeeded");
+    let direct_resolution_counts = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=$2)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=$2)::bigint AS resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_resolved' AND metadata->>'run_id'=$3)::bigint AS audits, \
+                    (SELECT count(*) FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND status='succeeded' AND resolution_decision='confirmed_succeeded')::bigint AS commands \
+             FROM operation_runs run WHERE run.tenant_id=$1 AND run.id=$2",
+            vec![owner.tenant_id.into(), direct_run_id.into(), direct_run_id.to_string().into()],
+        ))
+        .await
+        .expect("inspect completed Direct Operations Agent Resolution")
+        .expect("Direct Operations final Resolution row");
+    assert_eq!(
+        direct_resolution_counts
+            .try_get_by::<String, _>("status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        direct_resolution_counts
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        direct_resolution_counts
+            .try_get_by::<i64, _>("resolutions")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        direct_resolution_counts
+            .try_get_by::<i64, _>("audits")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        direct_resolution_counts
+            .try_get_by::<i64, _>("commands")
+            .unwrap(),
+        2
+    );
 
     // Core restart Recovery: hold the Run-step persistence table so the real
     // Adapter report cannot be committed, then kill Core A. Core B must
@@ -13577,7 +14645,7 @@ async fn phase3_d2_full_core_device_agent_operations() {
         format!(
             "CREATE FUNCTION {outbox_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
              IF NEW.event_type = 'job.operations_indeterminate_resolved' AND NEW.aggregate_id = '{resolution_crash_job_id}' THEN \
-               PERFORM pg_sleep(120); \
+               PERFORM pg_sleep(5); \
              END IF; RETURN NEW; END $$"
         ),
     ))
@@ -13853,7 +14921,7 @@ async fn phase3_d2_full_core_device_agent_operations() {
         format!(
             "CREATE FUNCTION {audit_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
              IF NEW.event_type = 'operations.job_run_indeterminate_resolved' AND NEW.metadata->>'run_id' = '{audit_crash_run_id}' THEN \
-               PERFORM pg_sleep(120); \
+               PERFORM pg_sleep(5); \
              END IF; RETURN NEW; END $$"
         ),
     ))
@@ -14065,6 +15133,52 @@ async fn phase3_d2_full_core_device_agent_operations() {
     )
     .await;
 
+    // ConfirmNotApplied returns the Job to retry_waiting. Stop the Core that
+    // has the test-only mutating Job handler and restart it with the normal
+    // handler registry before running Direct Operations scenarios. Otherwise
+    // an automatic Job retry can mutate another dummy interface while a
+    // Direct Operations Preview is checking the namespace snapshot.
+    core_a.process.kill_and_wait();
+    core_a = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &all_resource_ids,
+        &config_directory,
+        port_a,
+        &root,
+        false,
+    );
+    core_a.wait_ready().await;
+
+    // Direct Operations must reconcile each of the same three human
+    // decisions against real Agent ledgers. ConfirmSucceeded is covered
+    // above; these two cases exercise ConfirmFailed and ConfirmNotApplied
+    // with a later Resource-owner DELETE failure and an identical retry.
+    run_direct_agent_resolution_rollback_retry(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &resource_specs[10..12],
+        &mut agents,
+        "Direct Operations real-Agent ConfirmFailed Resolution",
+        1426,
+        "confirmed_failed",
+    )
+    .await;
+    run_direct_agent_resolution_rollback_retry(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &resource_specs[10..12],
+        &mut agents,
+        "Direct Operations real-Agent ConfirmNotApplied Resolution",
+        1446,
+        "confirmed_not_applied",
+    )
+    .await;
+
     // Explicit Device Agent enrollment replacement is permitted only after
     // the previous enrollment has no unresolved command. Preserve its old
     // ledger, rotate identity / epoch / key, provision a new ledger, update
@@ -14219,6 +15333,205 @@ async fn phase3_d2_full_core_device_agent_operations() {
             .try_get_by::<String, _>("status")
             .expect("read replacement command outcome"),
         "succeeded"
+    );
+
+    // Add the two isolated interfaces only after the existing sixteen-Agent
+    // recovery scenarios. Preview snapshots cover the whole namespace, so
+    // introducing a bridge earlier would invalidate those existing Plans.
+    let link_interface_created = Command::new("/usr/sbin/ip")
+        .args(["link", "add", "marron16", "type", "dummy"])
+        .status()
+        .expect("create isolated Link State dummy interface");
+    assert!(link_interface_created.success());
+    let link_interface_up = Command::new("/usr/sbin/ip")
+        .args(["link", "set", "dev", "marron16", "up"])
+        .status()
+        .expect("bring isolated Link State dummy interface up");
+    assert!(link_interface_up.success());
+    let bridge_created = Command::new("/usr/sbin/ip")
+        .args([
+            "link",
+            "add",
+            "marronbr0",
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "0",
+        ])
+        .status()
+        .expect("create isolated Bridge for VLAN filtering Rollback");
+    assert!(bridge_created.success());
+    let bridge_up = Command::new("/usr/sbin/ip")
+        .args(["link", "set", "dev", "marronbr0", "up"])
+        .status()
+        .expect("bring isolated Bridge up");
+    assert!(bridge_up.success());
+    agents.push(
+        DeviceAgentOperationsAgent::create(
+            &root,
+            &config_directory,
+            owner.tenant_id,
+            resource_specs[16].0,
+            "marron16",
+            false,
+            false,
+        )
+        .await,
+    );
+    agents.push(
+        DeviceAgentOperationsAgent::create(
+            &root,
+            &config_directory,
+            owner.tenant_id,
+            resource_specs[17].0,
+            "marronbr0",
+            false,
+            false,
+        )
+        .await,
+    );
+
+    // Real-Agent Link State Rollback: restore the UP state captured by the
+    // Agent-backed Backup after Apply and Verify have driven the interface
+    // DOWN. The final read is performed against the isolated dummy device.
+    let link_state_specs = resource_specs[16..17].to_vec();
+    let (link_state_plan_id, link_state_digest) = create_device_agent_action_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &link_state_specs,
+        "Real Device Agent Link State Rollback",
+        json!({"action":"set_link_state","state":"down"}),
+    )
+    .await;
+    let (link_apply_status, link_apply) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{link_state_plan_id}/apply"),
+        &owner.token,
+        &json!({"plan_digest":link_state_digest}),
+    );
+    assert_eq!(
+        link_apply_status, 200,
+        "real-Agent Link State Apply: {link_apply}"
+    );
+    assert_eq!(link_apply["run"]["status"], "succeeded");
+    let (link_verify_status, link_verify) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{link_state_plan_id}/verify"),
+        &owner.token,
+        &json!({"plan_digest":link_state_digest}),
+    );
+    assert_eq!(
+        link_verify_status, 200,
+        "real-Agent Link State Verify: {link_verify}"
+    );
+    assert_eq!(link_verify["run"]["status"], "succeeded");
+    let link_down = Command::new("/usr/sbin/ip")
+        .args(["-j", "-d", "link", "show", "dev", "marron16"])
+        .output()
+        .expect("inspect isolated Link State dummy interface after Apply");
+    assert!(link_down.status.success());
+    let link_down: Value = serde_json::from_slice(&link_down.stdout)
+        .expect("decode Link State dummy interface after Apply");
+    assert!(
+        !link_down[0]["flags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP"))),
+        "Link State Apply and Verify must leave the dummy interface DOWN"
+    );
+    let (link_rollback_status, link_rollback) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{link_state_plan_id}/rollback"),
+        &owner.token,
+        &json!({"plan_digest":link_state_digest}),
+    );
+    assert_eq!(
+        link_rollback_status, 200,
+        "real-Agent Link State Rollback: {link_rollback}"
+    );
+    assert_eq!(link_rollback["run"]["status"], "succeeded");
+    let link_restored = Command::new("/usr/sbin/ip")
+        .args(["-j", "-d", "link", "show", "dev", "marron16"])
+        .output()
+        .expect("inspect isolated Link State dummy interface after Rollback");
+    assert!(link_restored.status.success());
+    let link_restored: Value = serde_json::from_slice(&link_restored.stdout)
+        .expect("decode Link State dummy interface after Rollback");
+    assert!(
+        link_restored[0]["flags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP"))),
+        "Agent Rollback must restore the original UP link state"
+    );
+
+    // Real-Agent Bridge VLAN filtering Rollback: exercise the Agent's bridge
+    // type check and restore the original filtering value from its Backup.
+    let bridge_specs = resource_specs[17..18].to_vec();
+    let (bridge_plan_id, bridge_digest) = create_device_agent_action_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &bridge_specs,
+        "Real Device Agent Bridge VLAN filtering Rollback",
+        json!({"action":"set_bridge_vlan_filtering","enabled":true}),
+    )
+    .await;
+    let (bridge_apply_status, bridge_apply) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{bridge_plan_id}/apply"),
+        &owner.token,
+        &json!({"plan_digest":bridge_digest}),
+    );
+    assert_eq!(
+        bridge_apply_status, 200,
+        "real-Agent Bridge VLAN filtering Apply: {bridge_apply}"
+    );
+    assert_eq!(bridge_apply["run"]["status"], "succeeded");
+    let (bridge_verify_status, bridge_verify) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{bridge_plan_id}/verify"),
+        &owner.token,
+        &json!({"plan_digest":bridge_digest}),
+    );
+    assert_eq!(
+        bridge_verify_status, 200,
+        "real-Agent Bridge VLAN filtering Verify: {bridge_verify}"
+    );
+    assert_eq!(bridge_verify["run"]["status"], "succeeded");
+    let bridge_enabled = Command::new("/usr/sbin/ip")
+        .args(["-j", "-d", "link", "show", "dev", "marronbr0"])
+        .output()
+        .expect("inspect isolated Bridge VLAN filtering after Apply");
+    assert!(bridge_enabled.status.success());
+    let bridge_enabled: Value = serde_json::from_slice(&bridge_enabled.stdout)
+        .expect("decode Bridge VLAN filtering after Apply");
+    assert_eq!(
+        bridge_enabled[0]["linkinfo"]["info_data"]["vlan_filtering"], 1,
+        "Bridge VLAN filtering Apply must enable filtering"
+    );
+    let (bridge_rollback_status, bridge_rollback) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{bridge_plan_id}/rollback"),
+        &owner.token,
+        &json!({"plan_digest":bridge_digest}),
+    );
+    assert_eq!(
+        bridge_rollback_status, 200,
+        "real-Agent Bridge VLAN filtering Rollback: {bridge_rollback}"
+    );
+    assert_eq!(bridge_rollback["run"]["status"], "succeeded");
+    let bridge_restored = Command::new("/usr/sbin/ip")
+        .args(["-j", "-d", "link", "show", "dev", "marronbr0"])
+        .output()
+        .expect("inspect isolated Bridge VLAN filtering after Rollback");
+    assert!(bridge_restored.status.success());
+    let bridge_restored: Value = serde_json::from_slice(&bridge_restored.stdout)
+        .expect("decode Bridge VLAN filtering after Rollback");
+    assert_eq!(
+        bridge_restored[0]["linkinfo"]["info_data"]["vlan_filtering"], 0,
+        "Agent Rollback must restore the original disabled Bridge VLAN filtering value"
     );
 
     for agent in &mut agents {

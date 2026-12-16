@@ -2404,13 +2404,110 @@ async fn check_preconditions(
             )
             .await
             .map_err(OperationsError::Adapter)?;
-        if json_digest(expected_state)? != json_digest(&current)? {
+        let expected_digest = precondition_state_digest(expected_state)?;
+        let current_digest = precondition_state_digest(&current)?;
+        if expected_digest != current_digest {
+            let expected_fields = expected_state
+                .as_object()
+                .map(|value| value.keys().cloned().collect::<BTreeSet<_>>())
+                .unwrap_or_default();
+            let current_fields = current
+                .as_object()
+                .map(|value| value.keys().cloned().collect::<BTreeSet<_>>())
+                .unwrap_or_default();
+            let changed_fields = expected_fields
+                .union(&current_fields)
+                .filter(|field| expected_state.get(*field) != current.get(*field))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut changed_paths = Vec::new();
+            collect_changed_json_paths(expected_state, &current, "", &mut changed_paths);
+            tracing::warn!(
+                resource_id = %resource_id,
+                expected_digest = %expected_digest,
+                current_digest = %current_digest,
+                ?changed_fields,
+                ?changed_paths,
+                "Adapter state changed after the saved Preview"
+            );
             return Err(OperationsError::Conflict(
                 "device state changed after preview; create a new preview before applying",
             ));
         }
     }
     Ok(())
+}
+
+fn precondition_state_digest(state: &JsonValue) -> Result<String, OperationsError> {
+    let mut stable_state = state.clone();
+    // Linux bridge link details include runtime countdowns (for example
+    // gc_timer and hello_timer). They naturally change between Preview and
+    // Apply even when no configuration changed, so exclude those fields from
+    // the optimistic precondition while retaining the stable bridge config.
+    for collection in ["interfaces", "bridges"] {
+        let Some(items) = stable_state
+            .get_mut(collection)
+            .and_then(JsonValue::as_array_mut)
+        else {
+            continue;
+        };
+        for item in items {
+            let is_bridge = item.get("kind").and_then(JsonValue::as_str) == Some("bridge");
+            if !is_bridge {
+                continue;
+            }
+            if let Some(info) = item.get_mut("info").and_then(JsonValue::as_object_mut) {
+                for field in [
+                    "gc_timer",
+                    "hello_timer",
+                    "tcn_timer",
+                    "topology_change_timer",
+                ] {
+                    info.remove(field);
+                }
+            }
+        }
+    }
+    json_digest(&stable_state)
+}
+
+fn collect_changed_json_paths(
+    expected: &JsonValue,
+    current: &JsonValue,
+    path: &str,
+    changed: &mut Vec<String>,
+) {
+    match (expected, current) {
+        (JsonValue::Object(expected), JsonValue::Object(current)) => {
+            let keys = expected
+                .keys()
+                .chain(current.keys())
+                .collect::<BTreeSet<_>>();
+            for key in keys {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match (expected.get(key), current.get(key)) {
+                    (Some(expected), Some(current)) => {
+                        collect_changed_json_paths(expected, current, &child_path, changed);
+                    }
+                    _ => changed.push(child_path),
+                }
+            }
+        }
+        (JsonValue::Array(expected), JsonValue::Array(current)) => {
+            if expected.len() != current.len() {
+                changed.push(format!("{path}.length"));
+            }
+            for (index, (expected, current)) in expected.iter().zip(current).enumerate() {
+                collect_changed_json_paths(expected, current, &format!("{path}[{index}]"), changed);
+            }
+        }
+        _ if expected != current => changed.push(path.to_owned()),
+        _ => {}
+    }
 }
 
 fn require_capability(report: &CapabilityReport, capability: &str) -> Result<(), OperationsError> {
@@ -2965,9 +3062,22 @@ fn device_agent_intent_for_phase(
             };
             ("state", json!(state))
         }
+        "set_bridge_vlan_filtering" => {
+            let enabled = previous
+                .pointer("/linkinfo/info_data/vlan_filtering")
+                .and_then(|value| {
+                    value
+                        .as_bool()
+                        .or_else(|| value.as_u64().map(|enabled| enabled != 0))
+                })
+                .ok_or(OperationsError::Conflict(
+                    "Linux Device Agent Rollback snapshot has no previous Bridge VLAN filtering state",
+                ))?;
+            ("enabled", json!(enabled))
+        }
         _ => {
             return Err(OperationsError::Conflict(
-                "Linux Device Agent Rollback currently supports only MTU and link-state restoration",
+                "Linux Device Agent Rollback currently supports MTU, link-state, and Bridge VLAN filtering restoration",
             ));
         }
     };
@@ -5079,8 +5189,8 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::{
-        CreatePlan, CreateProtection, summarize_step_results, validate_create_plan,
-        validate_protection,
+        CreatePlan, CreateProtection, precondition_state_digest, summarize_step_results,
+        validate_create_plan, validate_protection,
     };
     use crate::operations::adapter::AdapterStepResult;
     use chrono::{Duration, Utc};
@@ -5128,6 +5238,45 @@ mod tests {
                 expires_at: None,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn bridge_runtime_countdowns_do_not_invalidate_preview_preconditions() {
+        let preview = json!({
+            "interfaces":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":300.0,"hello_timer":0.0
+            }}],
+            "bridges":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":300.0,"hello_timer":0.0
+            }}]
+        });
+        let later = json!({
+            "interfaces":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}],
+            "bridges":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}]
+        });
+        assert_eq!(
+            precondition_state_digest(&preview).unwrap(),
+            precondition_state_digest(&later).unwrap(),
+            "kernel bridge countdowns must not invalidate a configuration Preview"
+        );
+
+        let changed_configuration = json!({
+            "interfaces":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":1,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}],
+            "bridges":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":1,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}]
+        });
+        assert_ne!(
+            precondition_state_digest(&preview).unwrap(),
+            precondition_state_digest(&changed_configuration).unwrap(),
+            "a real Bridge VLAN filtering change must still invalidate the Preview"
         );
     }
 
