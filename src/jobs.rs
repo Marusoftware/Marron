@@ -1559,7 +1559,13 @@ impl JobExecutionError {
 #[derive(Debug, Clone)]
 pub enum JobHandlerError {
     Failed(JobExecutionError),
-    Cancelled { reason: String },
+    /// A handler completed an approved compensating Rollback. The Worker
+    /// still verifies the linked Apply / Verify / Rollback records in the
+    /// database before committing this as a known failed Job.
+    FailedAfterCompensation(JobExecutionError),
+    Cancelled {
+        reason: String,
+    },
 }
 
 impl From<JobExecutionError> for JobHandlerError {
@@ -2277,6 +2283,25 @@ impl JobWorker {
                     })
                 }
             }
+            Err(JobHandlerError::FailedAfterCompensation(error)) => {
+                if let Some(status) = fail_claim_after_compensation(
+                    &self.db,
+                    claim,
+                    error,
+                    retry_delay(claim.lease.attempt_number, &self.config),
+                )
+                .await?
+                {
+                    Ok(WorkerTick::Processed {
+                        job_id: claim.lease.job_id,
+                        status,
+                    })
+                } else {
+                    Ok(WorkerTick::LeaseLost {
+                        job_id: claim.lease.job_id,
+                    })
+                }
+            }
         }
     }
 
@@ -2372,7 +2397,14 @@ async fn claim_next_job(
                     AND effect_run.phase IN ('apply','rollback') AND effect_run.external_started_at IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM operation_run_resolutions resolution \
                       WHERE resolution.tenant_id=effect_run.tenant_id AND resolution.run_id=effect_run.id \
-                        AND resolution.decision='confirmed_not_applied'))) AS has_unresolved_operation \
+                        AND resolution.decision='confirmed_not_applied') \
+                    AND NOT EXISTS (SELECT 1 FROM operation_runs completed \
+                      WHERE completed.tenant_id=effect_run.tenant_id AND completed.job_id=effect_run.job_id \
+                        AND completed.job_attempt_number=effect_run.job_attempt_number \
+                        AND completed.job_generation=effect_run.job_generation \
+                        AND completed.execution_origin='job' AND completed.plan_id=effect_run.plan_id \
+                        AND ((completed.phase='verify' AND completed.status='succeeded') \
+                          OR (completed.phase='rollback' AND completed.status='succeeded'))))) AS has_unresolved_operation \
          FROM jobs job \
          LEFT JOIN (VALUES {values_clause}) AS registered(kind, expected_retry_safety) \
            ON registered.kind = job.kind \
@@ -2983,6 +3015,7 @@ struct ClaimGuard {
     external_operation_started: bool,
     operation_external_started: bool,
     has_unresolved_operation: bool,
+    confirmed_compensation: bool,
     retry_safety: String,
 }
 
@@ -3009,7 +3042,48 @@ async fn lock_current_claim(
                     AND effect_run.phase IN ('apply','rollback') AND effect_run.external_started_at IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM operation_run_resolutions resolution \
                       WHERE resolution.tenant_id=effect_run.tenant_id AND resolution.run_id=effect_run.id \
-                        AND resolution.decision='confirmed_not_applied'))) AS has_unresolved_operation, \
+                        AND resolution.decision='confirmed_not_applied') \
+                    AND NOT EXISTS (SELECT 1 FROM operation_runs completed \
+                      WHERE completed.tenant_id=effect_run.tenant_id AND completed.job_id=effect_run.job_id \
+                        AND completed.job_attempt_number=effect_run.job_attempt_number \
+                        AND completed.job_generation=effect_run.job_generation \
+                        AND completed.execution_origin='job' AND completed.plan_id=effect_run.plan_id \
+                        AND ((completed.phase='verify' AND completed.status='succeeded') \
+                          OR (completed.phase='rollback' AND completed.status='succeeded'))))) AS has_unresolved_operation, \
+                EXISTS (SELECT 1 FROM operation_runs rollback_run \
+                  JOIN operation_plans operation_plan ON operation_plan.tenant_id=rollback_run.tenant_id \
+                    AND operation_plan.id=rollback_run.plan_id \
+                  WHERE rollback_run.tenant_id=job.tenant_id AND rollback_run.job_id=job.id \
+                    AND rollback_run.job_attempt_number=attempt.attempt_number \
+                    AND rollback_run.job_generation=attempt.generation \
+                    AND rollback_run.execution_origin='job' AND rollback_run.phase='rollback' \
+                    AND rollback_run.status='succeeded' AND rollback_run.external_started_at IS NOT NULL \
+                    AND operation_plan.status='rolled_back' \
+                    AND EXISTS (SELECT 1 FROM operation_runs apply_run \
+                      WHERE apply_run.tenant_id=rollback_run.tenant_id AND apply_run.job_id=rollback_run.job_id \
+                        AND apply_run.job_attempt_number=rollback_run.job_attempt_number \
+                        AND apply_run.job_generation=rollback_run.job_generation \
+                        AND apply_run.execution_origin='job' AND apply_run.plan_id=rollback_run.plan_id \
+                        AND apply_run.phase='apply' AND apply_run.status='succeeded') \
+                    AND EXISTS (SELECT 1 FROM operation_runs verify_run \
+                      WHERE verify_run.tenant_id=rollback_run.tenant_id AND verify_run.job_id=rollback_run.job_id \
+                        AND verify_run.job_attempt_number=rollback_run.job_attempt_number \
+                        AND verify_run.job_generation=rollback_run.job_generation \
+                        AND verify_run.execution_origin='job' AND verify_run.plan_id=rollback_run.plan_id \
+                        AND verify_run.phase='verify' AND verify_run.status IN ('failed','partial')) \
+                    AND NOT EXISTS (SELECT 1 FROM operation_runs pending_run \
+                      WHERE pending_run.tenant_id=rollback_run.tenant_id AND pending_run.job_id=rollback_run.job_id \
+                        AND pending_run.job_attempt_number=rollback_run.job_attempt_number \
+                        AND pending_run.job_generation=rollback_run.job_generation \
+                        AND pending_run.execution_origin='job' AND pending_run.plan_id=rollback_run.plan_id \
+                        AND pending_run.status IN ('running','indeterminate')) \
+                    AND NOT EXISTS (SELECT 1 FROM resource_execution_ownerships operation_owner \
+                      WHERE operation_owner.tenant_id=job.tenant_id AND operation_owner.job_id=job.id \
+                        AND operation_owner.owner_kind='operation') \
+                    AND EXISTS (SELECT 1 FROM resource_execution_ownerships job_owner \
+                      WHERE job_owner.tenant_id=job.tenant_id AND job_owner.job_id=job.id \
+                        AND job_owner.owner_kind='job' AND job_owner.job_attempt_number=attempt.attempt_number \
+                        AND job_owner.job_generation=attempt.generation AND job_owner.state='active')) AS confirmed_compensation, \
                 attempt.retry_safety \
          FROM jobs job \
          JOIN job_attempts attempt ON attempt.tenant_id = job.tenant_id \
@@ -3249,6 +3323,25 @@ async fn fail_claim(
     error: JobExecutionError,
     delay: Duration,
 ) -> Result<Option<&'static str>, JobsError> {
+    fail_claim_inner(db, claim, error, delay, false).await
+}
+
+async fn fail_claim_after_compensation(
+    db: &DatabaseConnection,
+    claim: &ClaimedJob,
+    error: JobExecutionError,
+    delay: Duration,
+) -> Result<Option<&'static str>, JobsError> {
+    fail_claim_inner(db, claim, error, delay, true).await
+}
+
+async fn fail_claim_inner(
+    db: &DatabaseConnection,
+    claim: &ClaimedJob,
+    error: JobExecutionError,
+    delay: Duration,
+    accept_confirmed_compensation: bool,
+) -> Result<Option<&'static str>, JobsError> {
     let error = sanitize_execution_error(error);
     let transaction = db.begin().await?;
     let Some(guard) = lock_current_claim(&transaction, &claim.lease).await? else {
@@ -3263,12 +3356,14 @@ async fn fail_claim(
     let has_retry_budget = claim.lease.attempt_number < claim.max_attempts;
     let may_retry = error.retryable && has_retry_budget;
     let external_started = guard.external_operation_started || guard.operation_external_started;
+    let compensation_confirmed = accept_confirmed_compensation && guard.confirmed_compensation;
     let indeterminate = external_started
+        && !compensation_confirmed
         && (retry_safety != JobRetrySafety::Idempotent
             || guard.cancel_requested
             || !may_retry
             || guard.has_unresolved_operation);
-    let cancelled = guard.cancel_requested && !external_started;
+    let cancelled = guard.cancel_requested && (!external_started || compensation_confirmed);
     let retry = !cancelled && !indeterminate && may_retry;
     let attempt_status = if indeterminate {
         "indeterminate"
@@ -3471,6 +3566,7 @@ async fn fail_claim(
             "generation": claim.lease.generation,
             "retry_safety": retry_safety.as_str(),
             "external_operation_started": external_started,
+            "confirmed_compensation": compensation_confirmed,
             "error_code": if indeterminate { "external_outcome_unknown" } else { error.code.as_str() },
             "retryable": error.retryable,
             "cancel_requested": guard.cancel_requested,

@@ -12165,6 +12165,7 @@ impl DeviceAgentOperationsCore {
             .env("MARRON_LISTEN_ADDR", format!("127.0.0.1:{port}"))
             .env("MARRON_TEST_DEVICE_AGENT_ADAPTER", "enabled")
             .env("MARRON_ENABLE_DEVICE_AGENT_MUTATIONS", "1")
+            .env("MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS", "1")
             .env("MARRON_DEVICE_AGENT_CONFIG_DIR", agent_config_directory)
             .env("MARRON_LINUX_NATIVE_TENANT_ID", tenant_id.to_string())
             .env(
@@ -13421,6 +13422,116 @@ async fn create_device_agent_job(
     Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap()
 }
 
+async fn create_device_agent_mtu_job(
+    core_url: &str,
+    owner: &Identity,
+    resource_id: Uuid,
+    plan_id: Uuid,
+    digest: &str,
+) -> (Uuid, Uuid, Uuid) {
+    let (status, work_plan) = core_process_http_post(
+        core_url,
+        "/api/v1/work-plans",
+        &owner.token,
+        &json!({"title":"Verified Linux interface MTU Job"}),
+    );
+    assert_eq!(status, 201, "create MTU WorkPlan: {work_plan}");
+    let work_plan_id = Uuid::parse_str(work_plan["id"].as_str().unwrap()).unwrap();
+    let (status, assignment) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        &owner.token,
+        &json!({"expected_version":1,"principal_id":owner.principal_id,"assignment_kind":"responsible"}),
+    );
+    assert_eq!(status, 201, "assign MTU WorkPlan: {assignment}");
+    let (status, target) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        &owner.token,
+        &json!({"expected_version":2,"resource_id":resource_id,"target_role":"target"}),
+    );
+    assert_eq!(status, 201, "add MTU WorkPlan target: {target}");
+    let (status, task) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/work-plans/{work_plan_id}/tasks"),
+        &owner.token,
+        &json!({
+            "expected_version":3,
+            "title":"Set and verify one Linux interface MTU",
+            "task_type":"automated",
+            "task_kind":"resource.interface.mtu.set",
+            "ordinal":1,
+            "required":true,
+            "task_payload":{"operation_plan_id":plan_id,"plan_digest":digest}
+        }),
+    );
+    assert_eq!(status, 201, "create MTU WorkPlan Task: {task}");
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let (status, planned) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        &owner.token,
+        &json!({"expected_version":4}),
+    );
+    assert_eq!(status, 200, "plan MTU WorkPlan: {planned}");
+    let (status, started) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        &owner.token,
+        &json!({"expected_version":planned["version"],"reason":"execute approved MTU mutation through the production handler"}),
+    );
+    assert_eq!(status, 200, "start MTU WorkPlan: {started}");
+    let (status, enqueued) = core_process_http_post(
+        core_url,
+        &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
+        &owner.token,
+        &json!({"expected_version":task["version"]}),
+    );
+    assert_eq!(status, 202, "enqueue MTU WorkPlan Job: {enqueued}");
+    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
+    (job_id, work_plan_id, task_id)
+}
+
+async fn wait_device_agent_mtu_job(
+    db: &sea_orm::DatabaseConnection,
+    tenant_id: Uuid,
+    job_id: Uuid,
+) -> (String, Option<serde_json::Value>, String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT job.status,job.result,task.status AS task_status \
+                 FROM jobs job JOIN work_plan_task_jobs link ON link.tenant_id=job.tenant_id AND link.job_id=job.id \
+                 JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id AND task.id=link.task_id \
+                 WHERE job.tenant_id=$1 AND job.id=$2",
+                vec![tenant_id.into(), job_id.into()],
+            ))
+            .await
+            .expect("inspect production MTU Job and WorkPlan projection")
+            .expect("production MTU Job binding exists");
+        let job_status: String = row.try_get_by("status").expect("decode MTU Job status");
+        let job_result: Option<serde_json::Value> =
+            row.try_get_by("result").expect("decode MTU Job result");
+        let task_status: String = row
+            .try_get_by("task_status")
+            .expect("decode MTU WorkPlan Task status");
+        if matches!(
+            job_status.as_str(),
+            "succeeded" | "failed" | "cancelled" | "indeterminate"
+        ) && task_status != "running"
+        {
+            return (job_status, job_result, task_status);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "production MTU Job and WorkPlan Task did not reach a terminal state"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires isolated network namespace, disposable PostgreSQL socket, and real Device Agent processes"]
 async fn phase3_d2_full_core_device_agent_operations() {
@@ -13548,6 +13659,116 @@ async fn phase3_d2_full_core_device_agent_operations() {
     );
     core_a.wait_ready().await;
     core_b.wait_ready().await;
+
+    // Production MTU Job path: WorkPlan -> Worker -> shared ownership ->
+    // atomic Operations handoff -> real Device Agent Apply -> Verify.
+    // Resource 1 has a healthy Agent and is independent of the crash fixtures
+    // used by the later Recovery scenarios.
+    let mtu_specs = resource_specs[1..2].to_vec();
+    let (mtu_plan_id, mtu_plan_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &mtu_specs,
+        "Real Device Agent production MTU Job",
+        1423,
+    )
+    .await;
+    let (mtu_job_id, mtu_work_plan_id, mtu_task_id) = create_device_agent_mtu_job(
+        &core_a.url,
+        &owner,
+        mtu_specs[0].0,
+        mtu_plan_id,
+        &mtu_plan_digest,
+    )
+    .await;
+    let (mtu_job_status, mtu_job_result, mtu_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, mtu_job_id).await;
+    assert_eq!(
+        mtu_job_status, "succeeded",
+        "production MTU Job must complete Apply and Verify"
+    );
+    assert_eq!(mtu_task_status, "succeeded");
+    let mtu_job_result = mtu_job_result.expect("successful MTU Job persists its result");
+    assert_eq!(mtu_job_result["operation"], "resource.interface.mtu.set");
+    assert_eq!(mtu_job_result["outcome"], "verified");
+    assert_eq!(mtu_job_result["desired_state_verified"], true);
+    assert_eq!(mtu_job_result["resource_id"], mtu_specs[0].0.to_string());
+    assert_eq!(mtu_job_result["interface"], mtu_specs[0].1);
+    assert_eq!(mtu_job_result["mtu"], 1423);
+
+    let observed_mtu = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", &mtu_specs[0].1])
+        .output()
+        .expect("inspect real interface after production MTU Job");
+    assert!(observed_mtu.status.success(), "read MTU target interface");
+    let observed_mtu: Value = serde_json::from_slice(&observed_mtu.stdout)
+        .expect("decode real interface MTU after production Job");
+    assert_eq!(observed_mtu[0]["mtu"], 1423);
+
+    let mtu_execution = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.retry_safety,job.attempts, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='apply' AND run.status='succeeded')::bigint AS apply_runs, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='verify' AND run.status='succeeded')::bigint AS verify_runs, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS total_runs, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id)::bigint AS remaining_owners, \
+                    (SELECT count(*) FROM audit_events audit WHERE audit.tenant_id=job.tenant_id AND audit.event_type='operations.job_phase_completed' AND audit.metadata->>'job_id'=job.id::text)::bigint AS phase_audits, \
+                    (SELECT count(*) FROM event_outbox event WHERE event.tenant_id=job.tenant_id AND event.aggregate_id=job.id AND event.event_type IN ('job.operations_phase_completed','job.succeeded'))::bigint AS job_outbox \
+             FROM jobs job WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), mtu_job_id.into()],
+        ))
+        .await
+        .expect("inspect persisted production MTU Job lifecycle")
+        .expect("production MTU Job lifecycle row exists");
+    assert_eq!(
+        mtu_execution
+            .try_get_by::<String, _>("retry_safety")
+            .unwrap(),
+        "non_replayable"
+    );
+    assert_eq!(mtu_execution.try_get_by::<i64, _>("apply_runs").unwrap(), 1);
+    assert_eq!(
+        mtu_execution.try_get_by::<i64, _>("verify_runs").unwrap(),
+        1
+    );
+    assert_eq!(mtu_execution.try_get_by::<i64, _>("total_runs").unwrap(), 2);
+    assert_eq!(
+        mtu_execution
+            .try_get_by::<i64, _>("remaining_owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        mtu_execution.try_get_by::<i64, _>("phase_audits").unwrap(),
+        2
+    );
+    assert_eq!(mtu_execution.try_get_by::<i64, _>("job_outbox").unwrap(), 3);
+
+    let mtu_task_projection: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM work_plan_events WHERE tenant_id=$1 AND work_plan_id=$2 AND event_type='automated_task_job_state_projected' AND object_kind='task' AND object_id::text=$4 AND metadata->>'job_id'=$3 AND metadata->>'job_status'='succeeded'",
+            vec![
+                owner.tenant_id.into(),
+                mtu_work_plan_id.into(),
+                mtu_job_id.to_string().into(),
+                mtu_task_id.to_string().into(),
+            ],
+        ))
+        .await
+        .expect("inspect MTU WorkPlan Task projection event")
+        .expect("MTU WorkPlan projection count row")
+        .try_get_by("count")
+        .expect("decode MTU WorkPlan projection count");
+    assert_eq!(mtu_task_projection, 1);
+
+    eprintln!(
+        "Production MTU Job evidence: plan={mtu_plan_id}, job={mtu_job_id}, work_plan={mtu_work_plan_id}, task={mtu_task_id}, apply_run={}, verify_run={}, interface={}, mtu=1423, task_status={mtu_task_status}",
+        mtu_job_result["apply_run_id"], mtu_job_result["verify_run_id"], mtu_specs[0].1,
+    );
 
     // Live partial Apply: one Agent dies after the iproute2 write, its restart
     // reports Unknown, and the peer Resource completes successfully.
