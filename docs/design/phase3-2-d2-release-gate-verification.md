@@ -1,11 +1,11 @@
 # Phase 3.2-D.2 — Release Gate Verification
 
-**Date:** 2026-12-17
+**Date:** 2026-12-18 (latest focused addition; prior campaign 2026-12-17)
 **Code baseline:** `main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276` (PR #13 merge).
 
 **Verification branch:** `codex/phase3-2-d2-release-gate`.
 
-**Decision:** D.2-D development may proceed. The production release gate remains **Blocked** and production mutating Job execution must remain disabled. The 2026-12-17 campaign adds Service-level overlapping Resource-set contention, Scheduled Maintenance transaction-abort recovery, Direct Operations real-Agent `ConfirmFailed` / `ConfirmNotApplied` Resolution rollback and idempotent retry, and real-Agent Link State / Bridge VLAN filtering Rollback. The full 34-case disposable-PostgreSQL integration suite, two-Core process / Recovery campaign, and isolated real-Agent campaign passed. Direct Operations heartbeat / peer-Recovery and Job Worker heartbeat / peer-Recovery races are both covered. Remaining gates include exhaustive multi-Core overlapping Resource sets, Maintenance resume / scheduled-start / Protection races, the wider Authorization / Plan mutation matrix, Direct Operations Resolution with a physical Core-stop at commit boundaries, unresolved-command Agent replacement or lost-ledger recovery, and partial Apply / Rollback failure recovery. No production mutating Job Handler was registered; `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remains default-off outside the isolated test harness.
+**Decision:** D.2-D development may proceed. The production release gate remains **Blocked** and production mutating Job execution must remain disabled. The 2026-12-17 campaign adds Service-level overlapping Resource-set contention, Scheduled Maintenance transaction-abort recovery, Direct Operations real-Agent Resolution rollback / retry, and real-Agent Link State / Bridge VLAN filtering Rollback. On 2026-12-18, an additional disposable-PostgreSQL case verifies Maintenance start / completion transaction rollback, resume-versus-Apply serialization, and completion resend behavior. The previously completed 34-case PostgreSQL suite, two-Core process / Recovery campaign, and isolated real-Agent campaign remain the broad baseline; the new 35th configured integration case has so far been run separately and passed. Direct Operations heartbeat / peer-Recovery and Job Worker heartbeat / peer-Recovery races are covered. Remaining gates include exhaustive multi-Core overlapping Resource sets, scheduled-start / Assignee Core-stop and Protection / Apply failure boundaries, the wider Authorization / Plan mutation matrix, Direct Operations Resolution with a physical Core-stop at commit boundaries, unresolved-command Agent replacement or lost-ledger recovery, and partial Apply / Rollback failure recovery. No production mutating Job Handler was registered; `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remains default-off outside the isolated test harness.
 
 ## 1. Purpose and boundary
 
@@ -372,7 +372,7 @@ The 2026-12-17 `scripts/test-device-agent-operations.sh` run completed with `1 p
 
 On 2026-12-15, `cargo check --locked --features test-core-harness,device-agent-netns-tests --all-targets` passed with the existing test-harness `workplans_httpapi::router` dead-code warning. `cargo clippy --all-targets --locked -- -D warnings`, `cargo fmt --all -- --check`, `bash -n scripts/test-device-agent-operations.sh`, and `git diff --check` passed. The focused Preview Authorization race rerun passed (1 test, 2.87 seconds); the focused Maintenance / Operations Resource-lock race passed (1 test, 3.94 seconds); and the Rollback capability unit test passed (1 test) on the earlier increment. `cargo test --locked --no-run` also passed after that increment. All three shell syntax checks passed in the earlier campaign: `scripts/test-integration.sh`, `scripts/test-device-agent-operations.sh`, and `scripts/test-core-processes.sh`. Docker-backed checks required native escalated execution because the restricted shell cannot access `/var/run/docker.sock`.
 
-Remaining: exhaustive multi-Core overlapping-but-not-identical Resource-set contention; Maintenance resume / scheduled-start / Assignee / Protection / completion races; broader Plan / Approval / Preview / Discovery Authorization / Principal / Policy mutation races; Direct Operations Core-stop / peer-Core retry at Resolution commit boundaries and the remaining Job-origin Core-stop matrix; unresolved-command Agent replacement and lost / corrupt ledger recovery; partial multi-action Apply / unknown Rollback outcome recovery; and sustained infrastructure-failure stress.
+Remaining: exhaustive multi-Core overlapping-but-not-identical Resource-set contention; scheduled-start versus peer-Core Recovery, Assignee confirmation versus Core stop, and Protection activation / release versus concurrent Apply / Core failure; broader Plan / Approval / Preview / Discovery Authorization / Principal / Policy mutation races; Direct Operations Core-stop / peer-Core retry at Resolution commit boundaries and the remaining Job-origin Core-stop matrix; unresolved-command Agent replacement and lost / corrupt ledger recovery; partial multi-action Apply / unknown Rollback outcome recovery; and sustained infrastructure-failure stress.
 
 ## 8. Additional release-gate closure campaign — 2026-12-17
 
@@ -405,15 +405,39 @@ Remaining: exhaustive multi-Core overlapping-but-not-identical Resource-set cont
 | `bash -n scripts/test-integration.sh scripts/test-core-processes.sh scripts/test-device-agent-operations.sh` | Passed. |
 | `git diff --check` | Passed. |
 | `bash scripts/test-integration.sh` | Passed all 34 configured PostgreSQL 18 integration cases against a disposable container. |
+| `MARRON_TEST_FILTER=phase3_d2_maintenance_start_resume_completion_and_apply_are_atomic bash scripts/test-integration.sh` | Passed on 2026-12-18: 1 passed, 0 failed, 0 ignored against the script-created disposable PostgreSQL 18 container. This newly added 35th configured case was run separately; the full 35-case script has not yet been rerun. |
 | `bash scripts/test-core-processes.sh` | Passed. Two Core processes were active at a time; Core A was killed / restarted across production and test-harness crash checkpoints while Core B performed Recovery. Job and direct Apply / Verify / Rollback checkpoints passed with no stale result writes. |
 | `bash scripts/test-device-agent-operations.sh` | Passed: 1 passed, 0 failed, 0 ignored; test body 68.99 seconds. Two Core processes and eighteen Agent processes ran against disposable PostgreSQL and isolated namespace interfaces. |
 
 The two failed intermediate real-Agent runs were test-fixture defects and are not counted as passing evidence. The first reused a Resource pair that remained owned by a Job after `ConfirmNotApplied`; the direct scenario now reuses a fully released pair. The second assumed MTU 1500 although an earlier real Apply had changed that isolated link; the test now captures each interface's pre-Apply MTU and checks that `ConfirmNotApplied` leaves it unchanged. The final complete real-Agent run passed after both corrections.
 
+## 9. Maintenance lifecycle atomicity follow-up — 2026-12-18
+
+The new `phase3_d2_maintenance_start_resume_completion_and_apply_are_atomic` integration case passed against a fresh disposable PostgreSQL 18 container. It ran one test (`1 passed; 0 failed; 0 ignored`); the script's EXIT cleanup removed the container. No Core or Device Agent process and no network namespace were started by this focused case.
+
+- Start confirmation rollback: a targeted `BEFORE UPDATE` trigger fails the Maintenance status transition after its owned Protection activation has executed inside the same transaction. The failed request leaves Maintenance `confirmation_pending` at version 2, Protection `pending_activation`, and no `started` Maintenance event or Outbox row. Removing the trigger and retrying the same assignee confirmation commits Maintenance `active` / version 3 with Protection `active`.
+- Resume versus Apply: Maintenance is interrupted while retaining Protection. A targeted PostgreSQL trigger pauses `resume` inside its transaction while the test submits direct Operations Apply against the Resource. Apply is rejected and the fake Adapter's Apply call count remains zero. Resume then commits Maintenance `active` / version 5 with its Protection still active.
+- Completion rollback: a targeted trigger fails the Maintenance `completed` update after the transaction has executed the Protection release. PostgreSQL rolls back the transaction: Maintenance remains `active` / version 5 and Protection remains `active`. An Apply attempt is still rejected before the Adapter call. Retrying completion commits Maintenance `completed` / version 6 and Protection `released`.
+- Completion resend and release: a duplicate completion request with the old expected version is rejected. Exactly one `completed` domain event and one `maintenance.completed` Outbox event exist. The previously previewed and approved Operation Plan then applies successfully; one Apply Run is persisted and the fake Adapter is called once.
+
+This verifies database transaction atomicity and one service-level resume / Apply interleaving. It does not simulate a full Core SIGKILL during Assignee confirmation, scheduled-start Recovery on a peer Core, multiple independent Core processes racing Protection release / Apply, or concurrent duplicate completion requests. Those remain release gates. The existing 2026-12-17 full integration / process / real-Agent campaign results above are historical baseline evidence; they were not rerun as a full matrix during this focused addition.
+
+Commands in this increment:
+
+| Command | Result |
+|---|---|
+| `cargo test --locked --bin marron-core phase3_d2_maintenance_start_resume_completion_and_apply_are_atomic --no-run` | Passed; the test target compiled. |
+| `MARRON_TEST_FILTER=phase3_d2_maintenance_start_resume_completion_and_apply_are_atomic bash scripts/test-integration.sh` | Passed after a normal-sandbox Docker socket denial; the same isolated disposable-container command passed with the native escalated execution request. The test itself passed 1 / 1. |
+| `cargo fmt --all -- --check` | Passed. |
+| `bash -n scripts/test-integration.sh` | Passed. |
+| `git diff --check` | Passed. |
+
+Classification: Maintenance start / resume / completion transaction paths are implemented and the described PostgreSQL service scenarios are test-confirmed. Scheduled-start peer-Core Recovery, Assignee Core-stop, cross-Core Protection / Apply races, and the other remaining gates above remain unverified. D.2-D development may proceed; the production release gate remains Blocked and production mutation remains default-off.
+
 ### Remaining release gates
 
 - Cross-Core simultaneous acquisition of several overlapping-but-not-identical multi-Resource Job / Operations sets, with deadlock / rollback assertions. Keep the production multi-Resource Job limitation.
-- Maintenance resume / Apply, scheduled-start / Recovery, Assignee confirmation / Core stop, Protection activation / release / Apply, and completion resend races.
+- Scheduled-start / peer-Core Recovery, Assignee confirmation / Core stop, and Protection activation / release under cross-Core Apply / failure races. Service-level resume / Apply serialization, start / completion SQL-failure rollback, and stale-version completion resend are now covered in Section 9; these do not replace the missing multi-Core / process-stop evidence.
 - Plan mutation / Preview refresh, Approval invalidation, Discovery Authorization retarget / enable / configuration permission, Principal disablement, and Policy changes across every Resource-lock / Apply boundary. Existing targeted cases cover only the combinations listed in Sections 3–5.
 - Direct Operations physical Core-stop / peer-Core retry for Resolution / Audit / Outbox boundaries, plus untested Job-origin decision / SQL-boundary combinations.
 - Device Agent replacement while a command remains unresolved, and recovery after losing or corrupting the Agent DB / key. These cases must remain refused until a safe, audited human recovery flow exists; no fresh enrollment may silently reset the Resource fence.

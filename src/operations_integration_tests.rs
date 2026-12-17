@@ -6125,6 +6125,510 @@ async fn phase3_d2_due_maintenance_scheduler_recovers_after_transaction_abort() 
 
 #[tokio::test]
 #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_d2_maintenance_start_resume_completion_and_apply_are_atomic() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(16)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Maintenance lifecycle race database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current Marron schema");
+
+    let owner = create_identity(&db, None, "maintenance-lifecycle-race-owner").await;
+    let approver = create_identity(
+        &db,
+        Some(owner.tenant_id),
+        "maintenance-lifecycle-race-approver",
+    )
+    .await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "maintenance:schedule",
+        "maintenance:start",
+        "maintenance:end",
+        "maintenance:interrupt",
+        "maintenance:resume",
+        "operations:protect",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action} to Maintenance owner: {error}"));
+    }
+
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','maintenance-lifecycle-race-resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create Maintenance lifecycle Resource");
+
+    let bridge = Arc::new(FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
+        verify_fails: false,
+        rollback_fails: false,
+    });
+    let plan = operations::create_plan(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        CreatePlan {
+            title: "Apply after Maintenance Protection release".into(),
+            operation: "configure-interface".into(),
+            adapter_id: "fake-operations".into(),
+            resource_ids: vec![resource_id],
+            authorization_ids: BTreeMap::new(),
+            desired_state: json!({"action":"set_mtu","mtu":9200}),
+        },
+    )
+    .await
+    .expect("create Operations Plan before Maintenance starts");
+    let preview = operations::preview_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        plan.plan.id,
+    )
+    .await
+    .expect("Preview Operations Plan before Maintenance starts");
+    let digest = preview
+        .plan
+        .plan_digest
+        .expect("Preview returns an immutable Plan digest");
+    operations::approve_plan(
+        &db,
+        owner.tenant_id,
+        approver.principal_id,
+        plan.plan.id,
+        ApprovePlan {
+            plan_digest: digest.clone(),
+            decision: "approved".into(),
+            comment: Some("approve Apply after Maintenance completion".into()),
+        },
+    )
+    .await
+    .expect("approve Operations Plan before Maintenance starts");
+
+    let (_work_plan_id, maintenance_id, context) = create_due_maintenance_for_resource(
+        &db,
+        &owner,
+        resource_id,
+        "Maintenance lifecycle transaction atomicity",
+    )
+    .await;
+    let suffix = maintenance_id.simple().to_string();
+    let start_function = format!("test_fail_maintenance_start_fn_{suffix}");
+    let start_trigger = format!("test_fail_maintenance_start_{suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {start_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.id = '{maintenance_id}' AND OLD.status = 'confirmation_pending' AND NEW.status = 'active' THEN \
+               RAISE EXCEPTION 'injected Maintenance confirmation failure'; \
+             END IF; RETURN NEW; END $$"
+        ),
+    ))
+    .await
+    .expect("create Maintenance start failure injection");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {start_trigger} BEFORE UPDATE ON maintenances FOR EACH ROW EXECUTE FUNCTION {start_function}()"
+        ),
+    ))
+    .await
+    .expect("install Maintenance start failure injection");
+
+    assert!(
+        maintenance::confirm_start(&db, &context, maintenance_id, 2)
+            .await
+            .is_err(),
+        "an error after Protection activation must abort Maintenance confirmation"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {start_trigger} ON maintenances"),
+    ))
+    .await
+    .expect("remove Maintenance start failure injection");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {start_function}()"),
+    ))
+    .await
+    .expect("remove Maintenance start failure function");
+
+    let after_start_abort = maintenance::get_maintenance(&db, owner.tenant_id, maintenance_id)
+        .await
+        .expect("read Maintenance after the failed confirmation transaction");
+    assert_eq!(after_start_abort.maintenance.status, "confirmation_pending");
+    assert_eq!(after_start_abort.maintenance.version, 2);
+    let protection_pending: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.status FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.protection_request_id=r.id WHERE r.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("inspect Protection after failed Maintenance confirmation")
+        .expect("read Maintenance Protection state")
+        .try_get_by("status")
+        .expect("decode Maintenance Protection state");
+    assert_eq!(protection_pending, "pending_activation");
+    let started_events_after_abort: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=$2 AND event_type='started'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count rolled-back Maintenance start events")
+        .expect("Maintenance start event count")
+        .try_get_by("count")
+        .expect("decode Maintenance start event count");
+    let started_outbox_after_abort: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='maintenance.started'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count rolled-back Maintenance start Outbox events")
+        .expect("Maintenance start Outbox count")
+        .try_get_by("count")
+        .expect("decode Maintenance start Outbox count");
+    assert_eq!(started_events_after_abort, 0);
+    assert_eq!(started_outbox_after_abort, 0);
+
+    let started = maintenance::confirm_start(&db, &context, maintenance_id, 2)
+        .await
+        .expect("retry assignee confirmation after the aborted transaction");
+    assert_eq!(started.maintenance.status, "active");
+    assert_eq!(started.maintenance.version, 3);
+    let protection_active: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.status FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.protection_request_id=r.id WHERE r.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("inspect Protection after successful Maintenance confirmation")
+        .expect("read active Maintenance Protection")
+        .try_get_by("status")
+        .expect("decode active Maintenance Protection");
+    assert_eq!(protection_active, "active");
+
+    let interrupted = maintenance::interrupt(
+        &db,
+        &context,
+        maintenance_id,
+        maintenance::ExpectedVersion {
+            expected_version: 3,
+            reason: Some("verify Protection remains active while interrupted".into()),
+        },
+    )
+    .await
+    .expect("interrupt active Maintenance while retaining Protection");
+    assert_eq!(interrupted.maintenance.status, "interrupted");
+    assert_eq!(interrupted.maintenance.version, 4);
+
+    let resume_function = format!("test_pause_maintenance_resume_fn_{suffix}");
+    let resume_trigger = format!("test_pause_maintenance_resume_{suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {resume_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.id = '{maintenance_id}' AND OLD.status = 'interrupted' AND NEW.status = 'active' THEN \
+               PERFORM pg_sleep(3); \
+             END IF; RETURN NEW; END $$"
+        ),
+    ))
+    .await
+    .expect("create Maintenance resume race checkpoint");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {resume_trigger} BEFORE UPDATE ON maintenances FOR EACH ROW EXECUTE FUNCTION {resume_function}()"
+        ),
+    ))
+    .await
+    .expect("install Maintenance resume race checkpoint");
+
+    let resume_db = db.clone();
+    let resume_context = context.clone();
+    let resume = tokio::spawn(async move {
+        maintenance::resume(&resume_db, &resume_context, maintenance_id, 4).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let sleeping: bool = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query ILIKE '%UPDATE maintenances SET status=%') AS sleeping",
+                ))
+                .await
+                .expect("inspect Maintenance resume lock checkpoint")
+                .expect("Maintenance resume checkpoint row")
+                .try_get_by("sleeping")
+                .expect("decode Maintenance resume checkpoint");
+            if sleeping {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Maintenance resume reaches the in-transaction pause");
+
+    let apply_during_resume = operations::apply_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        plan.plan.id,
+        ExecutePlan {
+            plan_digest: digest.clone(),
+        },
+    )
+    .await;
+    assert!(
+        apply_during_resume.is_err(),
+        "Operations Apply must remain blocked while Maintenance resumes"
+    );
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+    let resumed = tokio::time::timeout(Duration::from_secs(10), resume)
+        .await
+        .expect("Maintenance resume finishes")
+        .expect("join Maintenance resume")
+        .expect("resume Maintenance with retained Protection");
+    assert_eq!(resumed.maintenance.status, "active");
+    assert_eq!(resumed.maintenance.version, 5);
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {resume_trigger} ON maintenances"),
+    ))
+    .await
+    .expect("remove Maintenance resume race checkpoint");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {resume_function}()"),
+    ))
+    .await
+    .expect("remove Maintenance resume checkpoint function");
+
+    let complete_function = format!("test_fail_maintenance_complete_fn_{suffix}");
+    let complete_trigger = format!("test_fail_maintenance_complete_{suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {complete_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF OLD.id = '{maintenance_id}' AND OLD.status = 'active' AND NEW.status = 'completed' THEN \
+               RAISE EXCEPTION 'injected Maintenance completion failure'; \
+             END IF; RETURN NEW; END $$"
+        ),
+    ))
+    .await
+    .expect("create Maintenance completion failure injection");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {complete_trigger} BEFORE UPDATE ON maintenances FOR EACH ROW EXECUTE FUNCTION {complete_function}()"
+        ),
+    ))
+    .await
+    .expect("install Maintenance completion failure injection");
+
+    assert!(
+        maintenance::confirm_end(
+            &db,
+            &context,
+            maintenance_id,
+            maintenance::ConfirmEnd {
+                expected_version: 5,
+                result: "completion transaction rollback check".into(),
+            },
+        )
+        .await
+        .is_err(),
+        "an error after Protection release must roll back Maintenance completion"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {complete_trigger} ON maintenances"),
+    ))
+    .await
+    .expect("remove Maintenance completion failure injection");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {complete_function}()"),
+    ))
+    .await
+    .expect("remove Maintenance completion failure function");
+
+    let after_complete_abort = maintenance::get_maintenance(&db, owner.tenant_id, maintenance_id)
+        .await
+        .expect("read Maintenance after the failed completion transaction");
+    assert_eq!(after_complete_abort.maintenance.status, "active");
+    assert_eq!(after_complete_abort.maintenance.version, 5);
+    let protection_after_complete_abort: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.status FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.protection_request_id=r.id WHERE r.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("inspect Protection after failed Maintenance completion")
+        .expect("read Protection after failed completion")
+        .try_get_by("status")
+        .expect("decode Protection after failed completion");
+    assert_eq!(protection_after_complete_abort, "active");
+    let apply_before_completion = operations::apply_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        plan.plan.id,
+        ExecutePlan {
+            plan_digest: digest.clone(),
+        },
+    )
+    .await;
+    assert!(
+        apply_before_completion.is_err(),
+        "Apply must remain blocked after a rolled-back Maintenance completion"
+    );
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 0);
+
+    let completed = maintenance::confirm_end(
+        &db,
+        &context,
+        maintenance_id,
+        maintenance::ConfirmEnd {
+            expected_version: 5,
+            result: "Maintenance completed after successful reconciliation".into(),
+        },
+    )
+    .await
+    .expect("complete Maintenance after retrying the rolled-back transaction");
+    assert_eq!(completed.maintenance.status, "completed");
+    assert_eq!(completed.maintenance.version, 6);
+    let protection_released: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.status FROM protection_requests r JOIN protection_request_owners o ON o.tenant_id=r.tenant_id AND o.protection_request_id=r.id WHERE r.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("inspect Protection after successful Maintenance completion")
+        .expect("read released Maintenance Protection")
+        .try_get_by("status")
+        .expect("decode released Maintenance Protection");
+    assert_eq!(protection_released, "released");
+
+    assert!(
+        maintenance::confirm_end(
+            &db,
+            &context,
+            maintenance_id,
+            maintenance::ConfirmEnd {
+                expected_version: 5,
+                result: "duplicate completion resend".into(),
+            },
+        )
+        .await
+        .is_err(),
+        "a duplicate completion request with the old version must be rejected"
+    );
+    let completed_events: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=$2 AND event_type='completed'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count committed Maintenance completion events")
+        .expect("Maintenance completion event count")
+        .try_get_by("count")
+        .expect("decode Maintenance completion event count");
+    let completed_outbox: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='maintenance.completed'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count committed Maintenance completion Outbox events")
+        .expect("Maintenance completion Outbox count")
+        .try_get_by("count")
+        .expect("decode Maintenance completion Outbox count");
+    assert_eq!(completed_events, 1);
+    assert_eq!(completed_outbox, 1);
+
+    let applied = operations::apply_plan(
+        &db,
+        bridge.as_ref(),
+        owner.tenant_id,
+        owner.principal_id,
+        plan.plan.id,
+        ExecutePlan {
+            plan_digest: digest,
+        },
+    )
+    .await
+    .expect("Operations Apply becomes available only after Maintenance completion commits");
+    assert_eq!(applied.run.status, "succeeded");
+    assert_eq!(bridge.apply_calls.load(Ordering::SeqCst), 1);
+    let apply_run_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND phase='apply'",
+            vec![owner.tenant_id.into(), plan.plan.id.into()],
+        ))
+        .await
+        .expect("inspect the Apply Run created after Maintenance completion")
+        .expect("Apply Run count row")
+        .try_get_by("count")
+        .expect("decode Apply Run count");
+    assert_eq!(apply_run_count, 1);
+
+    db.close()
+        .await
+        .expect("close Maintenance lifecycle race database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn phase3_d2_job_authority_changes_after_handoff_block_external_boundary() {
     let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
         .expect("set MARRON_TEST_DATABASE_URL to a disposable integration PostgreSQL database");
