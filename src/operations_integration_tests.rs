@@ -11932,6 +11932,13 @@ struct DeviceAgentOperationsAgent {
     process: DeviceAgentOperationsChild,
 }
 
+#[derive(Default)]
+struct DeviceAgentOperationsAgentOptions {
+    crash_on_command: bool,
+    crash_before_command: bool,
+    ip_binary_override: Option<PathBuf>,
+}
+
 fn device_operations_log(path: &std::path::Path) -> (Stdio, Stdio) {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true).write(true).mode(0o600);
@@ -11951,6 +11958,41 @@ fn device_operations_write_private(path: &std::path::Path, bytes: &[u8]) {
     file.sync_all().expect("sync private Device Agent file");
 }
 
+fn device_agent_mtu_verify_drift_wrapper(
+    root: &std::path::Path,
+    resource_id: Uuid,
+    interface: &str,
+    planned_mtu: u64,
+    drift_mtu: u64,
+) -> (PathBuf, PathBuf) {
+    let directory = root.join(resource_id.to_string());
+    fs::create_dir_all(&directory).expect("create MTU drift Agent directory");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+        .expect("protect MTU drift Agent directory");
+
+    let wrapper = directory.join("ip-mtu-verify-drift-wrapper");
+    let marker = directory.join("mtu-verify-drift-injected");
+    let quoted_interface = interface.replace('\'', "'\\''");
+    let quoted_marker = marker.display().to_string().replace('\'', "'\\''");
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         /usr/sbin/ip \"$@\"\n\
+         if [[ \"$#\" -eq 6 && \"$1\" == link && \"$2\" == set && \\
+              \"$3\" == dev && \"$4\" == '{quoted_interface}' && \\
+              \"$5\" == mtu && \"$6\" == '{planned_mtu}' && \\
+              ! -e '{quoted_marker}' ]]; then\n\
+           /usr/sbin/ip link set dev '{quoted_interface}' mtu '{drift_mtu}'\n\
+           printf '%s\\n' injected > '{quoted_marker}'\n\
+           sync -f '{quoted_marker}'\n\
+         fi\n"
+    );
+    fs::write(&wrapper, script).expect("write isolated MTU Verify-drift wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
+        .expect("make MTU Verify-drift wrapper executable");
+    (wrapper, marker)
+}
+
 impl DeviceAgentOperationsAgent {
     async fn create(
         root: &std::path::Path,
@@ -11958,8 +12000,7 @@ impl DeviceAgentOperationsAgent {
         tenant_id: Uuid,
         resource_id: Uuid,
         interface: &str,
-        crash_on_command: bool,
-        crash_before_command: bool,
+        options: DeviceAgentOperationsAgentOptions,
     ) -> Self {
         let directory = root.join(resource_id.to_string());
         let state_directory = directory.join("state");
@@ -11984,12 +12025,13 @@ impl DeviceAgentOperationsAgent {
         let device_epoch = Uuid::new_v4();
         let database_path = state_directory.join("agent.sqlite");
         let socket_path = socket_directory.join("agent.sock");
-        let crash_marker =
-            crash_on_command.then(|| directory.join("agent-command-crash-checkpoint"));
+        let crash_marker = options
+            .crash_on_command
+            .then(|| directory.join("agent-command-crash-checkpoint"));
         let ip_binary = if let Some(marker) = crash_marker.as_ref() {
             let wrapper = directory.join("ip-agent-crash-wrapper");
             let marker = marker.display().to_string().replace('\'', "'\\''");
-            let script = if crash_before_command {
+            let script = if options.crash_before_command {
                 format!(
                     "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' not-applied > '{marker}'\nsync -f '{marker}'\nkill -KILL \"$PPID\"\nexit 137\n"
                 )
@@ -12003,7 +12045,9 @@ impl DeviceAgentOperationsAgent {
                 .expect("make isolated Agent crash wrapper executable");
             wrapper
         } else {
-            PathBuf::from("/usr/sbin/ip")
+            options
+                .ip_binary_override
+                .unwrap_or_else(|| PathBuf::from("/usr/sbin/ip"))
         };
         let config = DeviceAgentConfig {
             tenant_id,
@@ -13520,8 +13564,10 @@ async fn wait_device_agent_mtu_job(
         if matches!(
             job_status.as_str(),
             "succeeded" | "failed" | "cancelled" | "indeterminate"
-        ) && task_status != "running"
-        {
+        ) && matches!(
+            task_status.as_str(),
+            "succeeded" | "failed" | "cancelled" | "indeterminate"
+        ) {
             return (job_status, job_result, task_status);
         }
         assert!(
@@ -13621,8 +13667,11 @@ async fn phase3_d2_full_core_device_agent_operations() {
                 owner.tenant_id,
                 *resource_id,
                 interface,
-                matches!(index, 0 | 2 | 4 | 8 | 10 | 12 | 13 | 14 | 15),
-                matches!(index, 10 | 12 | 13 | 14 | 15),
+                DeviceAgentOperationsAgentOptions {
+                    crash_on_command: matches!(index, 0 | 2 | 4 | 8 | 10 | 12 | 13 | 14 | 15),
+                    crash_before_command: matches!(index, 10 | 12 | 13 | 14 | 15),
+                    ip_binary_override: None,
+                },
             )
             .await,
         );
@@ -16091,6 +16140,8 @@ async fn phase3_d2_full_core_device_agent_operations() {
         .status()
         .expect("bring isolated Bridge up");
     assert!(bridge_up.success());
+    let (mtu_drift_ip_binary, mtu_verify_drift_marker) =
+        device_agent_mtu_verify_drift_wrapper(&root, resource_specs[16].0, "marron16", 1427, 1400);
     agents.push(
         DeviceAgentOperationsAgent::create(
             &root,
@@ -16098,8 +16149,10 @@ async fn phase3_d2_full_core_device_agent_operations() {
             owner.tenant_id,
             resource_specs[16].0,
             "marron16",
-            false,
-            false,
+            DeviceAgentOperationsAgentOptions {
+                ip_binary_override: Some(mtu_drift_ip_binary),
+                ..Default::default()
+            },
         )
         .await,
     );
@@ -16110,10 +16163,247 @@ async fn phase3_d2_full_core_device_agent_operations() {
             owner.tenant_id,
             resource_specs[17].0,
             "marronbr0",
-            false,
-            false,
+            DeviceAgentOperationsAgentOptions::default(),
         )
         .await,
+    );
+
+    // Production Handler Verify failure: the isolated Agent wrapper applies
+    // the approved MTU, then simulates an external writer changing it before
+    // Verify. The Handler must use the saved Backup through the same fenced
+    // Agent Rollback path and release ownership only after SQL proves that
+    // Apply succeeded, Verify failed, and Rollback completed successfully.
+    let mtu_verify_failure_specs = resource_specs[16..17].to_vec();
+    let before_mtu_rollback = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", "marron16"])
+        .output()
+        .expect("inspect isolated MTU Verify-failure interface baseline");
+    assert!(before_mtu_rollback.status.success());
+    let before_mtu_rollback: Value = serde_json::from_slice(&before_mtu_rollback.stdout)
+        .expect("decode isolated MTU Verify-failure interface baseline");
+    assert_eq!(before_mtu_rollback[0]["mtu"], 1500);
+
+    let (mtu_verify_failure_plan_id, mtu_verify_failure_digest) =
+        create_device_agent_operation_plan(
+            &db,
+            &core_a.url,
+            &owner,
+            &approver,
+            &mtu_verify_failure_specs,
+            "Real Device Agent MTU Verify failure compensation",
+            1427,
+        )
+        .await;
+    let (mtu_verify_failure_job_id, mtu_verify_failure_work_plan_id, mtu_verify_failure_task_id) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            mtu_verify_failure_specs[0].0,
+            mtu_verify_failure_plan_id,
+            &mtu_verify_failure_digest,
+        )
+        .await;
+    let (mtu_verify_failure_job_status, mtu_verify_failure_result, mtu_verify_failure_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, mtu_verify_failure_job_id).await;
+    assert_eq!(mtu_verify_failure_job_status, "failed");
+    assert!(mtu_verify_failure_result.is_none());
+    assert_eq!(mtu_verify_failure_task_status, "failed");
+    assert!(
+        mtu_verify_drift_marker.exists(),
+        "the isolated Agent must inject state drift after the requested MTU Apply"
+    );
+
+    let compensation_job = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status,job.retry_safety,job.attempts,job.last_error_code, \
+                    attempt.status AS attempt_status,attempt.error_code AS attempt_error_code \
+             FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id \
+               AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), mtu_verify_failure_job_id.into()],
+        ))
+        .await
+        .expect("inspect compensated production MTU Job")
+        .expect("compensated production MTU Job exists");
+    assert_eq!(
+        compensation_job.try_get_by::<String, _>("status").unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        compensation_job
+            .try_get_by::<String, _>("retry_safety")
+            .unwrap(),
+        "non_replayable"
+    );
+    assert_eq!(
+        compensation_job.try_get_by::<i16, _>("attempts").unwrap(),
+        1
+    );
+    assert_eq!(
+        compensation_job
+            .try_get_by::<String, _>("last_error_code")
+            .unwrap(),
+        "mtu_verification_failed_rolled_back"
+    );
+    assert_eq!(
+        compensation_job
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        compensation_job
+            .try_get_by::<String, _>("attempt_error_code")
+            .unwrap(),
+        "mtu_verification_failed_rolled_back"
+    );
+
+    let compensation_plan_status: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), mtu_verify_failure_plan_id.into()],
+        ))
+        .await
+        .expect("inspect compensated Operation Plan")
+        .expect("compensated Operation Plan exists")
+        .try_get_by("status")
+        .expect("decode compensated Operation Plan status");
+    assert_eq!(compensation_plan_status, "rolled_back");
+
+    let compensation_phase_rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT phase,status FROM operation_runs WHERE tenant_id=$1 AND job_id=$2 ORDER BY started_at,id",
+            vec![owner.tenant_id.into(), mtu_verify_failure_job_id.into()],
+        ))
+        .await
+        .expect("inspect compensated Job Operation phases");
+    let compensation_phases = compensation_phase_rows
+        .iter()
+        .map(|row| {
+            (
+                row.try_get_by::<String, _>("phase")
+                    .expect("decode compensation phase"),
+                row.try_get_by::<String, _>("status")
+                    .expect("decode compensation phase status"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        compensation_phases,
+        vec![
+            ("apply".into(), "succeeded".into()),
+            ("verify".into(), "failed".into()),
+            ("rollback".into(), "succeeded".into()),
+        ]
+    );
+
+    let compensation_command_rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT command.phase,command.status FROM operation_device_commands command \
+             JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id \
+             WHERE command.tenant_id=$1 AND run.job_id=$2 ORDER BY command.phase",
+            vec![owner.tenant_id.into(), mtu_verify_failure_job_id.into()],
+        ))
+        .await
+        .expect("inspect fenced Agent Apply and Rollback command rows");
+    let compensation_commands = compensation_command_rows
+        .iter()
+        .map(|row| {
+            (
+                row.try_get_by::<String, _>("phase")
+                    .expect("decode Agent command phase"),
+                row.try_get_by::<String, _>("status")
+                    .expect("decode Agent command status"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        compensation_commands,
+        vec![
+            ("apply".into(), "succeeded".into()),
+            ("rollback".into(), "succeeded".into()),
+        ]
+    );
+
+    let compensation_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT \
+                (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=$2)::bigint AS remaining_owners, \
+                (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.job_phase_completed' AND metadata->>'job_id'=$2::text)::bigint AS phase_audits",
+            vec![owner.tenant_id.into(), mtu_verify_failure_job_id.into()],
+        ))
+        .await
+        .expect("inspect compensated Job ownership and phase Audit")
+        .expect("compensated Job ownership and Audit row exists");
+    let remaining_compensation_owners: i64 = compensation_state
+        .try_get_by("remaining_owners")
+        .expect("decode remaining compensated Job owners");
+    let compensation_phase_audits: i64 = compensation_state
+        .try_get_by("phase_audits")
+        .expect("decode compensated Job phase Audit count");
+    assert_eq!(remaining_compensation_owners, 0);
+    assert_eq!(compensation_phase_audits, 3);
+
+    let compensation_failure_event: Value = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT payload FROM event_outbox WHERE tenant_id=$1 AND aggregate_type='job' \
+             AND aggregate_id=$2 AND event_type='job.failed'",
+            vec![owner.tenant_id.into(), mtu_verify_failure_job_id.into()],
+        ))
+        .await
+        .expect("inspect compensated Job failure Outbox event")
+        .expect("compensated Job failure event exists")
+        .try_get_by("payload")
+        .expect("decode compensated Job failure event");
+    assert_eq!(compensation_failure_event["confirmed_compensation"], true);
+    assert_eq!(
+        compensation_failure_event["external_operation_started"],
+        true
+    );
+    assert_eq!(compensation_failure_event["retry_safety"], "non_replayable");
+
+    let compensation_task_projection: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM work_plan_events WHERE tenant_id=$1 \
+             AND work_plan_id=$2 AND event_type='automated_task_job_state_projected' \
+             AND object_kind='task' AND object_id=$3 AND metadata->>'job_id'=$4 \
+             AND metadata->>'job_status'='failed'",
+            vec![
+                owner.tenant_id.into(),
+                mtu_verify_failure_work_plan_id.into(),
+                mtu_verify_failure_task_id.into(),
+                mtu_verify_failure_job_id.to_string().into(),
+            ],
+        ))
+        .await
+        .expect("inspect failed MTU WorkPlan Task projection")
+        .expect("failed MTU WorkPlan Task projection count row")
+        .try_get_by("count")
+        .expect("decode failed MTU WorkPlan Task projection count");
+    assert_eq!(compensation_task_projection, 1);
+
+    let after_mtu_rollback = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", "marron16"])
+        .output()
+        .expect("inspect isolated interface after Handler Rollback");
+    assert!(after_mtu_rollback.status.success());
+    let after_mtu_rollback: Value = serde_json::from_slice(&after_mtu_rollback.stdout)
+        .expect("decode isolated interface after Handler Rollback");
+    assert_eq!(
+        after_mtu_rollback[0]["mtu"], before_mtu_rollback[0]["mtu"],
+        "successful Handler Rollback restores the saved pre-change MTU"
+    );
+
+    eprintln!(
+        "Production MTU Job compensation evidence: plan={mtu_verify_failure_plan_id}, job={mtu_verify_failure_job_id}, work_plan={mtu_verify_failure_work_plan_id}, task={mtu_verify_failure_task_id}, phases={compensation_phases:?}, commands={compensation_commands:?}, confirmed_compensation=true, remaining_owners={remaining_compensation_owners}, mtu_restored={}",
+        after_mtu_rollback[0]["mtu"],
     );
 
     // Real-Agent Link State Rollback: restore the UP state captured by the

@@ -1,9 +1,9 @@
 # Phase 3.2-D.2-D — First Mutating Job Handler
 
-**Date:** 2026-12-18
+**Date:** 2026-12-19
 **Branch:** codex/phase3-2-d2-release-gate
-**PR:** #14 (Draft; push and PR metadata update pending)
-**Status:** The first typed MTU Job Handler is implemented. Focused Rust tests and the normal Core test binary pass. The real-Agent test reached successful Apply and Verify and passed Job / Run / owner / Audit / Outbox / interface-state assertions. The complete Device Agent campaign remains unverified: two runs stopped at successive mistakes in the new Task projection assertion, and the corrected rerun was blocked by command safety review. Production release remains **Blocked**.
+**PR:** #14 (Open / Draft; implementation and verification follow-up in progress)
+**Status:** The typed MTU Job Handler and its guarded compensation path are implemented. The complete disposable PostgreSQL / isolated real-Agent campaign passed on 2026-12-19, including normal Apply / Verify and a production Handler Verify-mismatch case followed by successful real-Agent Rollback. The test verified restoration of the saved MTU, the Apply / Verify / Rollback Run sequence, durable Agent Apply / Rollback command results, terminal failed Job / Task projection, the compensation proof in the Job Outbox event, and release of the complete Resource owner set. Focused Rust tests, the normal Core test binary, Clippy, feature-enabled target checks, and the full PostgreSQL integration script also passed. Production release remains **Blocked** while the broader multi-Core and Handler failure / authorization matrices remain open.
 
 **Parent:** [Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md)
 **Handoff:** [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
@@ -63,7 +63,7 @@ Fencing applies to Marron commands sent through the enrolled Agent. Root / conso
 
 The Handler is NonReplayable. Once mutation may have started, Worker errors, lease loss, missing Agent results, Core crashes, or uncertain phase results use the existing Indeterminate path. The full Resource owner set stays fenced for human resolution; time expiry alone never releases it.
 
-After Apply succeeds, a known Verify mismatch invokes the saved Plan Backup through rollback_plan_for_job. Rollback errors or uncertain outcomes remain Indeterminate. A successful Rollback may become a known failed Job only when the completion transaction verifies that Apply succeeded and Verify failed for the same Job Attempt / generation / Plan, Rollback succeeded and Plan is rolled_back, no same-Plan Run is running / Indeterminate, no Operation owner remains, and the expected active Job owner set has returned. This guarded result uses JobHandlerError::FailedAfterCompensation. If the database proof is absent, normal NonReplayable handling remains Indeterminate. This guarded path compiles but lacks a dedicated real-Agent Verify-failure / Rollback-success integration test.
+After Apply succeeds, a known Verify mismatch invokes the saved Plan Backup through rollback_plan_for_job. Rollback errors or uncertain outcomes remain Indeterminate. A successful Rollback may become a known failed Job only when the completion transaction verifies that Apply succeeded and Verify failed for the same Job Attempt / generation / Plan, Rollback succeeded and Plan is rolled_back, no same-Plan Run is running / Indeterminate, no Operation owner remains, and the expected active Job owner set has returned. This guarded result uses JobHandlerError::FailedAfterCompensation. If the database proof is absent, normal NonReplayable handling remains Indeterminate. The dedicated real-Agent integration test now exercises this path from the production WorkPlan Handler and verifies the guarded database proof and final owner release.
 
 ## 6. Activation gates
 
@@ -85,24 +85,32 @@ Both flags must be enabled for this Handler to mutate. Registration alone does n
 | bash scripts/test-integration.sh | Passed: all 35 configured PostgreSQL 18 integration cases passed against the script-created disposable container, including WorkPlan Job execution, Job / Operations handoff and contention, Policy revalidation, Maintenance, and Recovery-related database paths. |
 | bash scripts/test-core-processes.sh | Passed end to end against disposable PostgreSQL and two live Core processes. Peer Recovery, Job claim / Resource contention, Job-origin handoff / Apply / Verify / Rollback crashes, and direct Apply / Verify / Rollback crashes passed. Post-effect recovery retained both Resource owners Indeterminate, recorded one Recovery Audit, and rejected stale writes (0 rows). The new Handler's exact production crash path is still outstanding: the Job-origin process-crash cases use the existing test-only synthetic handler and Adapter. |
 
-### Partial real-Agent execution; complete campaign not passed
+### Complete real-Agent execution — 2026-12-19
 
-bash scripts/test-device-agent-operations.sh uses disposable PostgreSQL 18 and a temporary user / network namespace with dummy interfaces and real Device Agents.
+`bash scripts/test-device-agent-operations.sh` passed with `1 passed; 0 failed; 0 ignored` (test body 71.15 seconds). The script created and removed a disposable PostgreSQL 18 container and ran the Linux Native Adapter and real Device Agents inside a temporary user / network namespace using dummy interfaces and a bridge. No deployment database or physical host interface was used.
 
-The first privileged run reached the production MTU Job and passed the preceding assertions: Job and Task succeeded; the Job result reported verified; the temporary interface MTU was 1423; exactly one Apply and one Verify Run succeeded; the Job had no remaining Resource owners; two phase Audit records and three Job Outbox events existed. It then failed because the test looked for the Task ID in metadata rather than work_plan_events.object_id.
+The campaign passed the production MTU WorkPlan Job Apply / Verify path, terminal Task projection, two phase Audit records, three Job Outbox events, and complete owner release. It also passed the pre-existing Job-origin and Direct Operations Recovery / Resolution cases, Agent restart / enrollment checks, and real-Agent Link State / Bridge VLAN filtering Rollback cases.
 
-The second run used object_id and observed three projection events because each Job state transition is projected. The assertion was tightened to require the terminal job_status='succeeded' event. The next execution request for the same isolation script was blocked by command safety review before it ran. The corrected assertion and the remainder of the existing real-Agent campaign therefore remain unverified. No production database was used.
+The new Handler compensation case deliberately changes the isolated interface MTU after the approved Apply and before Verify. The production Handler observes the known Verify mismatch and executes the saved Backup through the enrolled Agent. Evidence from the successful run:
 
-The test harness retained temporary artifacts under /tmp/mda-4a4e4eaa35014e918ec852ce791d3674 and /tmp/mda-eaf1e0c1918949e7a2b34ebe143c3479. They contain temporary Agent state and logs, not deployment state.
+| Assertion | Observed result |
+|---|---|
+| Job / Task terminal state | `failed` / `failed`; one non-replayable Attempt |
+| Operation phase Runs | Apply `succeeded`, Verify `failed`, Rollback `succeeded` |
+| Durable Agent command rows | Apply `succeeded`, Rollback `succeeded` |
+| Operation Plan | `rolled_back` |
+| Job failure Outbox | `confirmed_compensation=true`, `external_operation_started=true`, `retry_safety=non_replayable` |
+| Audit and ownership | Three phase Audit records; zero remaining Job / Operation Resource owners |
+| Interface state | Original MTU `1500` restored after the injected drift to `1400` |
+| WorkPlan projection | One terminal `failed` Task projection for the Job |
+
+The test fixture uses a private, one-shot `ip` wrapper for the enrolled test Agent. It performs the actual `ip link set` requested by the signed Agent operation, then injects a single state change before the read-only Verify. The rollback command is dispatched through the same real Agent and restores the saved pre-change state. The fixture is restricted to the temporary network namespace.
 
 ## 8. Remaining release gates
 
-- Complete the corrected test-device-agent-operations campaign, including the final Task projection assertion and all pre-existing real-Agent Recovery / Resolution / Rollback cases.
-- Add and pass a production Handler test for a known Verify mismatch followed by successful real-Agent Rollback, including the guarded failed Job result and final owner release.
-- Exercise Handler failures before reservation, after reservation / before handoff, after handoff, before Agent dispatch, after Agent acceptance / write, lost response, Apply result persistence, Verify, Rollback, and Job / Task completion.
-- Verify the Handler with changed Plan digest, missing Approval, changed requester Policy / Principal state, changed Discovery Authorization, missing Agent enrollment, identity / epoch mismatch, old generation, and Job / direct Operations contention. Shared Operations boundaries have existing coverage; Handler-specific admission and projection checks still need integration coverage.
-- Run focused PostgreSQL and two-Core Recovery / contention campaigns against this Handler, not only the synthetic Job handler and direct Operations flows.
-- Run feature-enabled checks, linting, and the standard disposable-PostgreSQL suite on the final diff.
+- Exercise production Handler interruption before reservation, after reservation / before handoff, after handoff, before Agent dispatch, after Agent acceptance / write, lost response, Apply result persistence, Verify, Rollback, and Job / Task completion. The broad process-crash campaign currently uses the test-only synthetic handler and does not replace this matrix.
+- Extend Handler-specific admission tests for changed Plan digest, missing Approval, changed requester Policy / Principal state, changed Discovery Authorization, missing Agent enrollment, identity / epoch mismatch, old generation, and Job / direct Operations contention. Shared Operations boundaries have existing coverage, while the full Handler-specific cross-product remains incomplete.
+- Run focused PostgreSQL and two-Core Recovery / contention campaigns against the production Handler, including the remaining pre-/post-effect crash and peer-Core cases.
 - Keep Agent-bypass writers, lost / corrupt Agent ledger recovery, external configuration managers, and broader Apply / Rollback actions as deployment risks.
 
 Until these gates are closed, this is a first supported development path, not authorization for production rollout.

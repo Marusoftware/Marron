@@ -1,11 +1,11 @@
 # Phase 3.2-D.2 — Release Gate Verification
 
-**Date:** 2026-12-18 (D.2-D first mutating Handler implementation status; prior gate campaign 2026-12-18)
+**Date:** 2026-12-19 (D.2-D real-Agent Handler compensation verification; earlier gate campaigns recorded below)
 **Code baseline:** `main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276` (PR #13 merge).
 
 **Verification branch:** `codex/phase3-2-d2-release-gate`.
 
-**Decision:** D.2-D development may proceed. The first typed MTU WorkPlan Job Handler is now implemented on the PR #14 Draft branch; its dedicated status and incomplete real-Agent run are recorded in [the D.2-D implementation record](./phase3-2-d2-d-first-mutating-job-handler.md). The Handler registration gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS`) and the existing Adapter runtime mutation gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATIONS`) both remain default-off. Production release remains **Blocked**, and neither gate is enabled for production. The 2026-12-17 campaign adds Service-level overlapping Resource-set contention, Scheduled Maintenance transaction-abort recovery, Direct Operations real-Agent Resolution rollback / retry, and real-Agent Link State / Bridge VLAN filtering Rollback. On 2026-12-18, an additional disposable-PostgreSQL case verifies Maintenance start / completion transaction rollback, resume-versus-Apply serialization, and completion resend behavior. The 35-case PostgreSQL integration script, including this new case, passed in full on 2026-12-18. The previously completed two-Core process / Recovery campaign and isolated real-Agent campaign remain the broad process-level baseline. Direct Operations heartbeat / peer-Recovery and Job Worker heartbeat / peer-Recovery races are covered. Remaining gates include exhaustive multi-Core overlapping Resource sets, scheduled-start / Assignee Core-stop and Protection / Apply failure boundaries, the wider Authorization / Plan mutation matrix, Direct Operations Resolution with a physical Core-stop at commit boundaries, unresolved-command Agent replacement or lost-ledger recovery, partial Apply / Rollback failure recovery, and the new Handler-specific real-Agent Verify-failure / Rollback / crash matrix.
+**Decision:** D.2-D implementation may proceed. The typed MTU WorkPlan Job Handler is implemented on the PR #14 Draft branch. On 2026-12-19 the complete disposable PostgreSQL / isolated real-Agent campaign passed, including a production Handler Verify mismatch followed by successful real-Agent Rollback and guarded failed-Job completion. Its evidence is recorded in [the D.2-D implementation record](./phase3-2-d2-d-first-mutating-job-handler.md). Both the Handler registration gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS`) and Adapter runtime mutation gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATIONS`) remain default-off, and neither is enabled for production. The 2026-12-17 campaign added Service-level overlapping Resource-set contention, Scheduled Maintenance transaction-abort recovery, Direct Operations real-Agent Resolution rollback / retry, and real-Agent Link State / Bridge VLAN filtering Rollback. The 2026-12-18 disposable-PostgreSQL campaign verified Maintenance start / completion transaction rollback, resume-versus-Apply serialization, and completion resend behavior. The full 35-case PostgreSQL integration script passed again on 2026-12-19. The previously completed two-Core process / Recovery campaign and the 2026-12-19 real-Agent campaign provide the process-level and real-device-in-namespace evidence recorded below. Direct Operations heartbeat / peer-Recovery and Job Worker heartbeat / peer-Recovery races are covered. Production release remains **Blocked** because exhaustive multi-Core overlapping Resource sets, scheduled-start / Assignee Core-stop and Protection / Apply failure boundaries, the wider Authorization / Plan mutation matrix, Direct Operations Resolution with physical Core-stop at commit boundaries, unresolved-command Agent replacement or lost-ledger recovery, partial Apply / Rollback failure recovery, and the production Handler crash / admission matrix remain open.
 
 ## 1. Purpose and boundary
 
@@ -443,3 +443,26 @@ Classification: Maintenance start / resume / completion transaction paths are im
 - Device Agent replacement while a command remains unresolved, and recovery after losing or corrupting the Agent DB / key. These cases must remain refused until a safe, audited human recovery flow exists; no fresh enrollment may silently reset the Resource fence.
 - Partial multi-action Apply failure and Recovery after an indeterminate Rollback result. Unsupported actions remain absent from `config.rollback`.
 - Sustained stress with SQL latency / database failover / clock changes, and external writers that bypass the Agent. Agent fencing applies only to Linux Native commands sent through the enrolled Agent.
+
+
+## 10. D.2-D production Handler Verify-failure compensation — 2026-12-19
+
+The production `resource.interface.mtu.set` WorkPlan Job Handler now has an end-to-end real-Agent test for its guarded compensation path. `bash scripts/test-device-agent-operations.sh` passed on the final test-helper shape with `1 passed; 0 failed; 0 ignored` (test body 71.15 seconds). The script used disposable PostgreSQL 18 and a temporary user / network namespace with dummy interfaces, a bridge, two Core processes, and enrolled Device Agent processes. Its cleanup removed the disposable database and temporary namespace state.
+
+The existing successful MTU Job path passed again. The new case then applied an approved MTU on the dedicated dummy interface and injected one controlled state drift before read-only Verify. The Handler detected the known mismatch and dispatched the saved Backup as a Rollback through the real enrolled Agent. The test asserted Apply `succeeded`, Verify `failed`, Rollback `succeeded`, Plan `rolled_back`, successful Agent Apply / Rollback command rows, `JobRetrySafety::NonReplayable`, one terminal failed Attempt, `confirmed_compensation=true` in the `job.failed` Outbox event, three phase Audit records, a failed WorkPlan Task projection, zero remaining Resource owners, and restoration of the original MTU 1500. This closes the Handler-specific real-Agent Verify-failure / successful-Rollback gate.
+
+Final checks on the same source revision:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test --locked --bin marron-core job_handlers::tests` | Passed: 5 passed, 0 failed |
+| `cargo test --locked --bin marron-core` | Passed: 68 passed, 0 failed, 48 ignored |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed |
+| `cargo check --locked --features test-core-harness,device-agent-netns-tests --all-targets` | Passed; the existing test-harness-only `workplans_httpapi::router` dead-code warning remains |
+| `bash -n scripts/test-integration.sh scripts/test-core-processes.sh scripts/test-device-agent-operations.sh` | Passed |
+| `bash scripts/test-integration.sh` | Passed all 35 configured disposable PostgreSQL integration cases |
+| `bash scripts/test-device-agent-operations.sh` | Passed: 1 passed, 0 failed, 0 ignored; 71.15-second test body |
+| `git diff --check` | Passed |
+
+The two-Core `scripts/test-core-processes.sh` campaign is earlier 2026-12-17 evidence and was not rerun as part of this increment. It still uses the test-only synthetic Job handler for Job-origin process-crash checkpoints. The new real-Agent test proves the known Verify-mismatch / successful-Rollback path, but does not close the production Handler's interruption matrix or the other multi-Core and authorization gates listed above. Production mutation remains default-off and production release remains **Blocked**.
