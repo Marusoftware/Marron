@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-19
 **Branch:** codex/phase3-2-d2-release-gate
-**PR:** #14 (Open / Draft; implementation and verification follow-up in progress)
+**PR:** #14 (Open / Draft; verification update pushed on 2026-12-19 at `68fc439`)
 **Status:** The typed MTU Job Handler and its guarded compensation path are implemented. The complete disposable PostgreSQL / isolated real-Agent campaign passed on 2026-12-19, including normal Apply / Verify and a production Handler Verify-mismatch case followed by successful real-Agent Rollback. The test verified restoration of the saved MTU, the Apply / Verify / Rollback Run sequence, durable Agent Apply / Rollback command results, terminal failed Job / Task projection, the compensation proof in the Job Outbox event, and release of the complete Resource owner set. Focused Rust tests, the normal Core test binary, Clippy, feature-enabled target checks, and the full PostgreSQL integration script also passed. Production release remains **Blocked** while the broader multi-Core and Handler failure / authorization matrices remain open.
 
 **Parent:** [Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md)
