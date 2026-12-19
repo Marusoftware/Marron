@@ -10,6 +10,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+use crate::adapters::DeviceCommandFence;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CapabilityReport {
     pub adapter_id: String,
@@ -99,6 +101,10 @@ pub struct AdapterExecutionRequest {
     pub backup_references: Vec<BackupReference>,
     /// Loaded in memory for rollback and never persisted in operation run JSON.
     pub backup_payloads: Option<Value>,
+    /// One immutable Resource fence per target, populated atomically with the
+    /// external-start marker for Apply / Rollback.
+    #[serde(default)]
+    pub device_commands: BTreeMap<Uuid, DeviceCommandFence>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -19,6 +19,7 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -77,6 +78,24 @@ pub struct AdapterRequest {
     pub protocols: Vec<String>,
     pub target: Value,
     pub credential: Option<crate::vault::SecretValue>,
+}
+
+/// Core-persisted identity and Resource ownership fence for one mutation.
+/// Device adapters receive this separately from the user-controlled target.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceCommandFence {
+    pub operation_run_id: Uuid,
+    pub operation_id: Uuid,
+    pub step_id: Uuid,
+    pub device_identity: Uuid,
+    pub device_epoch: Uuid,
+    pub ownership_generation: i64,
+    pub plan_digest: String,
+    pub intent_digest: String,
+    pub phase: String,
+    pub actor_principal_id: Uuid,
+    pub compensates_operation_id: Option<Uuid>,
+    pub retries_operation_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -142,6 +161,21 @@ pub trait DeviceAdapter: Send + Sync {
         Err(AdapterError::unsupported("apply"))
     }
 
+    /// Mutating Operations entry point. Implementations must explicitly
+    /// support the persisted Resource fence; the default fails closed.
+    async fn apply_with_fencing(
+        &self,
+        _request: &AdapterRequest,
+        _fencing: &DeviceCommandFence,
+        _authorization: ApplyAuthorization,
+    ) -> Result<AdapterResult, AdapterError> {
+        Err(AdapterError::new(
+            "fencing_unsupported",
+            "Adapter does not implement endpoint-side Resource fencing",
+            false,
+        ))
+    }
+
     async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
         self.get_state(request).await
     }
@@ -160,6 +194,20 @@ pub trait DeviceAdapter: Send + Sync {
         _authorization: ApplyAuthorization,
     ) -> Result<AdapterResult, AdapterError> {
         Err(AdapterError::unsupported("rollback"))
+    }
+
+    async fn rollback_with_fencing(
+        &self,
+        _request: &AdapterRequest,
+        _backup: &Value,
+        _fencing: &DeviceCommandFence,
+        _authorization: ApplyAuthorization,
+    ) -> Result<AdapterResult, AdapterError> {
+        Err(AdapterError::new(
+            "fencing_unsupported",
+            "Adapter does not implement endpoint-side Resource fencing for Rollback",
+            false,
+        ))
     }
 
     async fn subscribe(
@@ -240,7 +288,7 @@ pub async fn require_capability(
 pub struct LinuxNativeAdapter {
     ip_binary: PathBuf,
     bridge_binary: PathBuf,
-    binding: Option<LinuxNativeBinding>,
+    bindings: Vec<LinuxNativeBinding>,
     namespace_path: PathBuf,
     #[cfg(test)]
     test_network_admin: bool,
@@ -291,7 +339,7 @@ impl Default for LinuxNativeAdapter {
         Self {
             ip_binary: PathBuf::from("ip"),
             bridge_binary: PathBuf::from("bridge"),
-            binding: None,
+            bindings: Vec::new(),
             namespace_path: PathBuf::from("/proc/self/ns/net"),
             #[cfg(test)]
             test_network_admin: false,
@@ -306,7 +354,7 @@ impl LinuxNativeAdapter {
         Self {
             ip_binary: ip_binary.into(),
             bridge_binary: bridge_binary.into(),
-            binding: None,
+            bindings: Vec::new(),
             namespace_path: PathBuf::from("/proc/self/ns/net"),
             #[cfg(test)]
             test_network_admin: false,
@@ -315,36 +363,85 @@ impl LinuxNativeAdapter {
         }
     }
 
-    /// Bind this adapter to exactly one Resource and the network namespace
-    /// occupied by the Adapter process at configuration time. The adapter
-    /// cannot target another namespace or a remote Resource.
+    /// Bind this adapter to one Resource in the network namespace occupied by
+    /// the Adapter process at configuration time.
     pub fn bind_to_current_namespace(
         mut self,
         tenant_id: Uuid,
         resource_id: Uuid,
     ) -> Result<Self, AdapterError> {
         let namespace = NetworkNamespaceIdentity::read(&self.namespace_path)?;
-        self.binding = Some(LinuxNativeBinding {
+        self.bindings = vec![LinuxNativeBinding {
             tenant_id,
             resource_id,
             namespace,
-        });
+        }];
         Ok(self)
     }
 
-    fn from_env() -> Self {
+    /// Bind an explicit set of Resources in the current namespace. Every
+    /// Resource remains independently checked against its tenant and ID.
+    pub fn bind_resources_to_current_namespace(
+        mut self,
+        tenant_id: Uuid,
+        resource_ids: &[Uuid],
+    ) -> Result<Self, AdapterError> {
+        let mut unique = BTreeSet::new();
+        if resource_ids.is_empty()
+            || resource_ids
+                .iter()
+                .any(|resource_id| resource_id.is_nil() || !unique.insert(*resource_id))
+        {
+            return Err(AdapterError::new(
+                "invalid_resource_binding",
+                "Linux Native requires a non-empty set of unique Resource IDs",
+                false,
+            ));
+        }
+        let namespace = NetworkNamespaceIdentity::read(&self.namespace_path)?;
+        self.bindings = resource_ids
+            .iter()
+            .map(|resource_id| LinuxNativeBinding {
+                tenant_id,
+                resource_id: *resource_id,
+                namespace: namespace.clone(),
+            })
+            .collect();
+        Ok(self)
+    }
+
+    pub fn from_env() -> Self {
         let adapter = Self::default();
         let tenant_id = std::env::var("MARRON_LINUX_NATIVE_TENANT_ID")
             .ok()
             .and_then(|value| Uuid::parse_str(&value).ok());
-        let resource_id = std::env::var("MARRON_LINUX_NATIVE_RESOURCE_ID")
+        let resource_ids = std::env::var("MARRON_LINUX_NATIVE_RESOURCE_IDS")
             .ok()
-            .and_then(|value| Uuid::parse_str(&value).ok());
-        match (tenant_id, resource_id) {
-            (Some(tenant_id), Some(resource_id)) => {
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(Uuid::parse_str)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose();
+        let resource_ids = match resource_ids {
+            Ok(Some(resource_ids)) => Some(resource_ids),
+            Ok(None) => std::env::var("MARRON_LINUX_NATIVE_RESOURCE_ID")
+                .ok()
+                .and_then(|value| Uuid::parse_str(&value).ok())
+                .map(|resource_id| vec![resource_id]),
+            Err(error) => {
+                tracing::warn!(%error, "Linux Native Adapter remains unbound: invalid Resource ID list");
+                None
+            }
+        };
+        match (tenant_id, resource_ids) {
+            (Some(tenant_id), Some(resource_ids)) => {
                 match adapter
                     .clone()
-                    .bind_to_current_namespace(tenant_id, resource_id)
+                    .bind_resources_to_current_namespace(tenant_id, &resource_ids)
                 {
                     Ok(adapter) => adapter,
                     Err(error) => {
@@ -355,7 +452,7 @@ impl LinuxNativeAdapter {
             }
             _ => {
                 tracing::info!(
-                    "Linux Native Adapter is unbound; configure MARRON_LINUX_NATIVE_TENANT_ID and MARRON_LINUX_NATIVE_RESOURCE_ID to enable a single-Resource binding"
+                    "Linux Native Adapter is unbound; configure MARRON_LINUX_NATIVE_TENANT_ID and MARRON_LINUX_NATIVE_RESOURCE_IDS to enable Resource bindings"
                 );
                 adapter
             }
@@ -363,20 +460,26 @@ impl LinuxNativeAdapter {
     }
 
     fn validate_target(&self, request: &AdapterRequest) -> Result<(), AdapterError> {
-        let binding = self.binding.as_ref().ok_or_else(|| {
-            AdapterError::new(
+        if self.bindings.is_empty() {
+            return Err(AdapterError::new(
                 "resource_not_bound",
                 "Linux Native is not bound to a specific tenant, Resource, and network namespace",
                 false,
-            )
-        })?;
-        if request.tenant_id != binding.tenant_id || request.resource_id != binding.resource_id {
-            return Err(AdapterError::new(
-                "resource_binding_mismatch",
-                "request tenant or Resource does not match the Linux Native binding",
-                false,
             ));
         }
+        let binding = self
+            .bindings
+            .iter()
+            .find(|binding| {
+                binding.tenant_id == request.tenant_id && binding.resource_id == request.resource_id
+            })
+            .ok_or_else(|| {
+                AdapterError::new(
+                    "resource_binding_mismatch",
+                    "request tenant or Resource is not in the Linux Native binding allowlist",
+                    false,
+                )
+            })?;
         for (field, expected) in [
             ("tenant_id", binding.tenant_id),
             ("resource_id", binding.resource_id),
@@ -432,6 +535,10 @@ impl LinuxNativeAdapter {
         {
             capabilities.insert("discovery.vlans".into());
         }
+        // Direct runtime capability inspection never exposes mutation. The
+        // Resource-scoped method adds fenced Agent capabilities after explicit
+        // opt-in, enrollment, key, and socket checks.
+        #[cfg(test)]
         if self.has_network_admin() && self.manager_state().await == NetworkManagerState::Unmanaged
         {
             capabilities.insert("config.apply".into());
@@ -446,8 +553,8 @@ impl LinuxNativeAdapter {
         self.test_unmanaged = true;
     }
 
+    #[cfg(test)]
     fn has_network_admin(&self) -> bool {
-        #[cfg(test)]
         if self.test_network_admin {
             return true;
         }
@@ -513,6 +620,7 @@ impl LinuxNativeAdapter {
         Ok(Value::Object(state))
     }
 
+    #[cfg(test)]
     async fn manager_state(&self) -> NetworkManagerState {
         #[cfg(test)]
         if self.test_unmanaged {
@@ -740,6 +848,7 @@ impl LinuxNativeAdapter {
         }
     }
 
+    #[cfg(test)]
     async fn execute_ip(&self, arguments: &[String]) -> Result<AdapterResult, AdapterError> {
         let args = arguments.iter().map(String::as_str).collect::<Vec<_>>();
         let (binary, args) = match args.split_first() {
@@ -762,6 +871,7 @@ impl LinuxNativeAdapter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 enum NetworkManagerState {
     Managed,
     Unmanaged,
@@ -784,7 +894,22 @@ impl DeviceAdapter for LinuxNativeAdapter {
         if self.validate_target(request).is_err() {
             return CapabilitySet::default();
         }
-        self.runtime_capabilities().await
+        let mut capabilities = self.runtime_capabilities().await;
+        if let Ok(config) = crate::device_agent::DeviceAgentClientConfig::load(
+            request.tenant_id,
+            request.resource_id,
+        ) && crate::device_agent::device_agent_available(&config).await
+        {
+            capabilities.0.insert("config.apply".into());
+            if supports_device_agent_rollback_action(
+                request.target.get("action").and_then(Value::as_str),
+            ) {
+                capabilities.0.insert("config.rollback".into());
+            } else {
+                capabilities.0.remove("config.rollback");
+            }
+        }
+        capabilities
     }
 
     async fn discover(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
@@ -820,42 +945,72 @@ impl DeviceAdapter for LinuxNativeAdapter {
         request: &AdapterRequest,
         authorization: ApplyAuthorization,
     ) -> Result<AdapterResult, AdapterError> {
-        self.validate_target(request)?;
-        if !authorization.approved || !authorization.change_allowed {
+        #[cfg(not(test))]
+        {
+            let _ = (request, authorization);
             return Err(AdapterError::new(
-                "permission_denied",
-                "configuration changes require a user-approved plan and resource change permission",
+                "device_agent_required",
+                "Direct Linux Native mutation is disabled; use the Resource-fenced Device Agent execution path",
                 false,
             ));
         }
-        if !self.has_network_admin() {
+        #[cfg(test)]
+        {
+            self.validate_target(request)?;
+            if !authorization.approved || !authorization.change_allowed {
+                return Err(AdapterError::new(
+                    "permission_denied",
+                    "configuration changes require a user-approved plan and resource change permission",
+                    false,
+                ));
+            }
+            if !self.has_network_admin() {
+                return Err(AdapterError::new(
+                    "capability_unavailable",
+                    "CAP_NET_ADMIN is required to change Linux interface state",
+                    false,
+                ));
+            }
+            match self.manager_state().await {
+                NetworkManagerState::Managed => {
+                    return Err(AdapterError::new(
+                        "network_manager_conflict",
+                        "NetworkManager or systemd-networkd manages this host; configuration changes are disabled",
+                        false,
+                    ));
+                }
+                NetworkManagerState::Unknown => {
+                    return Err(AdapterError::new(
+                        "network_manager_unknown",
+                        "could not confirm the host network manager state; refusing configuration changes",
+                        false,
+                    ));
+                }
+                NetworkManagerState::Unmanaged => {}
+            }
+            let arguments = self.validated_operation(request).await?;
+            let mut result = self.execute_ip(&arguments).await?;
+            result.metadata["changed"] = Value::Bool(true);
+            Ok(result)
+        }
+    }
+
+    async fn apply_with_fencing(
+        &self,
+        request: &AdapterRequest,
+        fencing: &DeviceCommandFence,
+        authorization: ApplyAuthorization,
+    ) -> Result<AdapterResult, AdapterError> {
+        if fencing.phase != "apply" {
             return Err(AdapterError::new(
-                "capability_unavailable",
-                "CAP_NET_ADMIN is required to change Linux interface state",
+                "invalid_device_fence",
+                "Apply requires an Apply command fence",
                 false,
             ));
         }
-        match self.manager_state().await {
-            NetworkManagerState::Managed => {
-                return Err(AdapterError::new(
-                    "network_manager_conflict",
-                    "NetworkManager or systemd-networkd manages this host; configuration changes are disabled",
-                    false,
-                ));
-            }
-            NetworkManagerState::Unknown => {
-                return Err(AdapterError::new(
-                    "network_manager_unknown",
-                    "could not confirm the host network manager state; refusing configuration changes",
-                    false,
-                ));
-            }
-            NetworkManagerState::Unmanaged => {}
-        }
-        let arguments = self.validated_operation(request).await?;
-        let mut result = self.execute_ip(&arguments).await?;
-        result.metadata["changed"] = Value::Bool(true);
-        Ok(result)
+        let intent = Self::apply_agent_intent(&request.target)?;
+        self.execute_device_agent_command(request, fencing, authorization, intent)
+            .await
     }
 
     async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
@@ -900,148 +1055,184 @@ impl DeviceAdapter for LinuxNativeAdapter {
         backup: &Value,
         authorization: ApplyAuthorization,
     ) -> Result<AdapterResult, AdapterError> {
-        self.validate_target(request)?;
-        if !authorization.approved || !authorization.change_allowed {
-            return Err(AdapterError::new(
-                "permission_denied",
-                "rollback requires explicit approval and resource change permission",
-                false,
-            ));
-        }
-        if !self.has_network_admin() {
-            return Err(AdapterError::new(
-                "capability_unavailable",
-                "CAP_NET_ADMIN is required to roll back Linux interface state",
-                false,
-            ));
-        }
-        if self.manager_state().await != NetworkManagerState::Unmanaged {
-            return Err(AdapterError::new(
-                "network_manager_conflict",
-                "network manager state is not confirmed unmanaged; refusing rollback",
-                false,
-            ));
-        }
-        let interface = request
-            .target
-            .get("interface")
-            .and_then(Value::as_str)
-            .filter(|value| valid_interface_name(value))
-            .ok_or_else(|| {
-                AdapterError::new("invalid_input", "valid interface is required", false)
-            })?;
-        let request_resource_id = request.resource_id.to_string();
-        if backup.get("adapter").and_then(Value::as_str) != Some(self.id())
-            || backup.get("resource_id").and_then(Value::as_str)
-                != Some(request_resource_id.as_str())
+        #[cfg(not(test))]
         {
+            let _ = (request, backup, authorization);
             return Err(AdapterError::new(
-                "invalid_backup",
-                "backup belongs to a different adapter or Resource",
+                "device_agent_required",
+                "Direct Linux Native rollback is disabled; use the Resource-fenced Device Agent execution path",
                 false,
             ));
         }
-        let prior_interfaces = backup
-            .pointer("/state/interfaces")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                AdapterError::new(
-                    "invalid_backup",
-                    "backup does not contain interface state",
+        #[cfg(test)]
+        {
+            self.validate_target(request)?;
+            if !authorization.approved || !authorization.change_allowed {
+                return Err(AdapterError::new(
+                    "permission_denied",
+                    "rollback requires explicit approval and resource change permission",
                     false,
-                )
-            })?;
-        let prior_interface = prior_interfaces
-            .iter()
-            .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
-            .ok_or_else(|| {
-                AdapterError::new("invalid_backup", "interface is absent from backup", false)
-            })?;
-        let action = request
-            .target
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AdapterError::new("invalid_input", "action is required", false))?;
-        match action {
-            "set_mtu" | "set_link_state" => {
-                let mtu = prior_interface
-                    .get("mtu")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| {
-                        AdapterError::new(
-                            "invalid_backup",
-                            "backup has no MTU for the interface",
-                            false,
-                        )
-                    })?;
-                let flags = prior_interface
-                    .get("flags")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let was_up = flags.iter().any(|flag| flag.as_str() == Some("UP"));
-                let args = vec![
-                    "ip".to_owned(),
-                    "link".to_owned(),
-                    "set".to_owned(),
-                    "dev".to_owned(),
-                    interface.to_owned(),
-                    "mtu".to_owned(),
-                    mtu.to_string(),
-                    if was_up { "up".into() } else { "down".into() },
-                ];
-                self.execute_ip(&args).await
+                ));
             }
-            "set_address" => {
-                let desired = validated_ip_cidr(request.target.get("address"))?;
-                let prior_addresses = backup
-                    .pointer("/state/addresses")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        AdapterError::new(
-                            "invalid_backup",
-                            "backup does not contain address state",
-                            false,
-                        )
-                    })?;
-                let prior_for_interface = prior_addresses
-                    .iter()
-                    .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface));
-                let prior_values = prior_for_interface
-                    .and_then(|item| item.get("addr_info"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let existed_before = prior_values.iter().any(|item| {
-                    item.get("local")
-                        .and_then(Value::as_str)
-                        .zip(item.get("prefixlen").and_then(Value::as_u64))
-                        .is_some_and(|(local, prefix)| format!("{local}/{prefix}") == desired)
-                });
-                if !existed_before {
-                    let current = self
-                        .ip_json(&["-j", "address", "show", "dev", interface])
-                        .await?;
-                    let exists_now = current
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|item| item.get("addr_info").and_then(Value::as_array))
-                        .flatten()
-                        .any(|item| {
-                            item.get("local")
-                                .and_then(Value::as_str)
-                                .zip(item.get("prefixlen").and_then(Value::as_u64))
-                                .is_some_and(|(local, prefix)| {
-                                    format!("{local}/{prefix}") == desired
-                                })
-                        });
-                    if exists_now {
+            if !self.has_network_admin() {
+                return Err(AdapterError::new(
+                    "capability_unavailable",
+                    "CAP_NET_ADMIN is required to roll back Linux interface state",
+                    false,
+                ));
+            }
+            if self.manager_state().await != NetworkManagerState::Unmanaged {
+                return Err(AdapterError::new(
+                    "network_manager_conflict",
+                    "network manager state is not confirmed unmanaged; refusing rollback",
+                    false,
+                ));
+            }
+            let interface = request
+                .target
+                .get("interface")
+                .and_then(Value::as_str)
+                .filter(|value| valid_interface_name(value))
+                .ok_or_else(|| {
+                    AdapterError::new("invalid_input", "valid interface is required", false)
+                })?;
+            let request_resource_id = request.resource_id.to_string();
+            if backup.get("adapter").and_then(Value::as_str) != Some(self.id())
+                || backup.get("resource_id").and_then(Value::as_str)
+                    != Some(request_resource_id.as_str())
+            {
+                return Err(AdapterError::new(
+                    "invalid_backup",
+                    "backup belongs to a different adapter or Resource",
+                    false,
+                ));
+            }
+            let prior_interfaces = backup
+                .pointer("/state/interfaces")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    AdapterError::new(
+                        "invalid_backup",
+                        "backup does not contain interface state",
+                        false,
+                    )
+                })?;
+            let prior_interface = prior_interfaces
+                .iter()
+                .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+                .ok_or_else(|| {
+                    AdapterError::new("invalid_backup", "interface is absent from backup", false)
+                })?;
+            let action = request
+                .target
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AdapterError::new("invalid_input", "action is required", false))?;
+            match action {
+                "set_mtu" | "set_link_state" => {
+                    let mtu = prior_interface
+                        .get("mtu")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                "invalid_backup",
+                                "backup has no MTU for the interface",
+                                false,
+                            )
+                        })?;
+                    let flags = prior_interface
+                        .get("flags")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let was_up = flags.iter().any(|flag| flag.as_str() == Some("UP"));
+                    let args = vec![
+                        "ip".to_owned(),
+                        "link".to_owned(),
+                        "set".to_owned(),
+                        "dev".to_owned(),
+                        interface.to_owned(),
+                        "mtu".to_owned(),
+                        mtu.to_string(),
+                        if was_up { "up".into() } else { "down".into() },
+                    ];
+                    self.execute_ip(&args).await
+                }
+                "set_address" => {
+                    let desired = validated_ip_cidr(request.target.get("address"))?;
+                    let prior_addresses = backup
+                        .pointer("/state/addresses")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                "invalid_backup",
+                                "backup does not contain address state",
+                                false,
+                            )
+                        })?;
+                    let prior_for_interface = prior_addresses
+                        .iter()
+                        .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface));
+                    let prior_values = prior_for_interface
+                        .and_then(|item| item.get("addr_info"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let existed_before = prior_values.iter().any(|item| {
+                        item.get("local")
+                            .and_then(Value::as_str)
+                            .zip(item.get("prefixlen").and_then(Value::as_u64))
+                            .is_some_and(|(local, prefix)| format!("{local}/{prefix}") == desired)
+                    });
+                    if !existed_before {
+                        let current = self
+                            .ip_json(&["-j", "address", "show", "dev", interface])
+                            .await?;
+                        let exists_now = current
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|item| item.get("addr_info").and_then(Value::as_array))
+                            .flatten()
+                            .any(|item| {
+                                item.get("local")
+                                    .and_then(Value::as_str)
+                                    .zip(item.get("prefixlen").and_then(Value::as_u64))
+                                    .is_some_and(|(local, prefix)| {
+                                        format!("{local}/{prefix}") == desired
+                                    })
+                            });
+                        if exists_now {
+                            let args = vec![
+                                "ip".to_owned(),
+                                "address".into(),
+                                "del".into(),
+                                desired.clone(),
+                                "dev".into(),
+                                interface.into(),
+                            ];
+                            let result = self.execute_ip(&args).await?;
+                            if result.data.get("success").and_then(Value::as_bool) != Some(true) {
+                                return Ok(result);
+                            }
+                        }
+                    }
+                    for address in prior_values {
+                        let Some(local) = address.get("local").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(prefix) = address.get("prefixlen").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        let cidr = format!("{local}/{prefix}");
+                        if cidr == desired || !cidr.contains('/') {
+                            continue;
+                        }
                         let args = vec![
                             "ip".to_owned(),
                             "address".into(),
-                            "del".into(),
-                            desired.clone(),
+                            "replace".into(),
+                            cidr,
                             "dev".into(),
                             interface.into(),
                         ];
@@ -1050,123 +1241,391 @@ impl DeviceAdapter for LinuxNativeAdapter {
                             return Ok(result);
                         }
                     }
+                    Ok(AdapterResult::new(
+                        json!({"success":true,"restored":"addresses","interface":interface}),
+                    ))
                 }
-                for address in prior_values {
-                    let Some(local) = address.get("local").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(prefix) = address.get("prefixlen").and_then(Value::as_u64) else {
-                        continue;
-                    };
-                    let cidr = format!("{local}/{prefix}");
-                    if cidr == desired || !cidr.contains('/') {
-                        continue;
+                "add_bridge_vlan" | "remove_bridge_vlan" => {
+                    let vlan_id = request
+                        .target
+                        .get("vlan_id")
+                        .and_then(Value::as_u64)
+                        .filter(|vlan| (1..=4094).contains(vlan))
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                "invalid_input",
+                                "vlan_id must be between 1 and 4094",
+                                false,
+                            )
+                        })?;
+                    let prior_memberships = backup
+                        .pointer("/state/bridge_vlans")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                "invalid_backup",
+                                "backup does not contain bridge VLAN state",
+                                false,
+                            )
+                        })?;
+                    let prior_present = prior_memberships
+                        .iter()
+                        .filter(|item| {
+                            item.get("ifname").and_then(Value::as_str) == Some(interface)
+                        })
+                        .flat_map(|item| {
+                            item.get("vlans")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                        })
+                        .any(|item| {
+                            item.get("vlan")
+                                .or_else(|| item.get("vlan_id"))
+                                .and_then(Value::as_u64)
+                                == Some(vlan_id)
+                        });
+                    let observed = run_command(
+                        &self.bridge_binary,
+                        &["-j", "vlan", "show", "dev", interface],
+                        COMMAND_TIMEOUT,
+                    )
+                    .await?;
+                    let current: Value =
+                        serde_json::from_slice(&observed.stdout).map_err(|_| {
+                            AdapterError::new(
+                                "invalid_adapter_output",
+                                "bridge returned invalid VLAN JSON",
+                                false,
+                            )
+                        })?;
+                    let current_present = current
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|item| {
+                            item.get("vlans")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                        })
+                        .any(|item| {
+                            item.get("vlan")
+                                .or_else(|| item.get("vlan_id"))
+                                .and_then(Value::as_u64)
+                                == Some(vlan_id)
+                        });
+                    if current_present == prior_present {
+                        return Ok(AdapterResult::new(
+                            json!({"success":true,"restored":"bridge_vlan","interface":interface,"vlan_id":vlan_id}),
+                        ));
                     }
+                    let verb = if prior_present { "add" } else { "del" };
                     let args = vec![
-                        "ip".to_owned(),
-                        "address".into(),
-                        "replace".into(),
-                        cidr,
+                        "bridge".to_owned(),
+                        "vlan".into(),
+                        verb.into(),
                         "dev".into(),
                         interface.into(),
+                        "vid".into(),
+                        vlan_id.to_string(),
                     ];
-                    let result = self.execute_ip(&args).await?;
-                    if result.data.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Ok(result);
-                    }
+                    self.execute_ip(&args).await
                 }
-                Ok(AdapterResult::new(
-                    json!({"success":true,"restored":"addresses","interface":interface}),
-                ))
+                "set_bridge_vlan_filtering" => {
+                    let prior = prior_interface
+                        .pointer("/linkinfo/info_data/vlan_filtering")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                "invalid_backup",
+                                "backup does not contain Bridge VLAN filtering state",
+                                false,
+                            )
+                        })?;
+                    let args = vec![
+                        "ip".to_owned(),
+                        "link".into(),
+                        "set".into(),
+                        "dev".into(),
+                        interface.into(),
+                        "type".into(),
+                        "bridge".into(),
+                        "vlan_filtering".into(),
+                        if prior { "1".into() } else { "0".into() },
+                    ];
+                    self.execute_ip(&args).await
+                }
+                _ => Err(AdapterError::new(
+                    "unsupported_rollback",
+                    "rollback is not supported for this configuration action",
+                    false,
+                )),
             }
-            "add_bridge_vlan" | "remove_bridge_vlan" => {
-                let vlan_id = request
-                    .target
-                    .get("vlan_id")
-                    .and_then(Value::as_u64)
-                    .filter(|vlan| (1..=4094).contains(vlan))
-                    .ok_or_else(|| {
-                        AdapterError::new(
-                            "invalid_input",
-                            "vlan_id must be between 1 and 4094",
-                            false,
-                        )
-                    })?;
-                let prior_memberships = backup
-                    .pointer("/state/bridge_vlans")
+        }
+    }
+
+    async fn rollback_with_fencing(
+        &self,
+        request: &AdapterRequest,
+        backup: &Value,
+        fencing: &DeviceCommandFence,
+        authorization: ApplyAuthorization,
+    ) -> Result<AdapterResult, AdapterError> {
+        if fencing.phase != "rollback" || fencing.compensates_operation_id.is_none() {
+            return Err(AdapterError::new(
+                "invalid_device_fence",
+                "Rollback requires a compensating Rollback command fence",
+                false,
+            ));
+        }
+        let intent = Self::rollback_agent_intent(&request.target, backup)?;
+        self.execute_device_agent_command(request, fencing, authorization, intent)
+            .await
+    }
+}
+
+impl LinuxNativeAdapter {
+    async fn execute_device_agent_command(
+        &self,
+        request: &AdapterRequest,
+        fencing: &DeviceCommandFence,
+        authorization: ApplyAuthorization,
+        intent: Value,
+    ) -> Result<AdapterResult, AdapterError> {
+        self.validate_target(request)?;
+        if std::env::var("MARRON_ENABLE_DEVICE_AGENT_MUTATIONS").as_deref() != Ok("1") {
+            return Err(AdapterError::new(
+                "device_agent_mutations_disabled",
+                "Linux Native Device Agent mutations require explicit MARRON_ENABLE_DEVICE_AGENT_MUTATIONS=1 opt-in until D.2-D verification passes",
+                false,
+            ));
+        }
+        if !authorization.approved || !authorization.change_allowed {
+            return Err(AdapterError::new(
+                "permission_denied",
+                "configuration changes require an approved plan and Resource change permission",
+                false,
+            ));
+        }
+        if fencing.operation_run_id.is_nil()
+            || fencing.operation_id.is_nil()
+            || fencing.step_id.is_nil()
+            || fencing.actor_principal_id.is_nil()
+            || fencing.ownership_generation <= 0
+            || !matches!(fencing.phase.as_str(), "apply" | "rollback")
+            || (fencing.phase == "apply" && fencing.compensates_operation_id.is_some())
+            || (fencing.phase == "rollback" && fencing.retries_operation_id.is_some())
+            || fencing.retries_operation_id == Some(fencing.operation_id)
+            || fencing.plan_digest.len() != 64
+            || fencing.intent_digest.len() != 64
+        {
+            return Err(AdapterError::new(
+                "invalid_device_fence",
+                "Core supplied an invalid Device Agent operation identity or Resource generation",
+                false,
+            ));
+        }
+        let config = crate::device_agent::DeviceAgentClientConfig::load(
+            request.tenant_id,
+            request.resource_id,
+        )
+        .map_err(|error| AdapterError::new("device_agent_config", error, false))?;
+        if config.device_identity != fencing.device_identity
+            || config.device_epoch != fencing.device_epoch
+        {
+            return Err(AdapterError::new(
+                "device_agent_enrollment_mismatch",
+                "Device Agent enrollment identity changed after Core persisted the operation fence",
+                false,
+            ));
+        }
+        let encoded_intent = serde_json::to_vec(&intent).map_err(|_| {
+            AdapterError::new(
+                "invalid_device_intent",
+                "could not encode Device Agent intent",
+                false,
+            )
+        })?;
+        let intent_digest = format!("{:x}", sha2::Sha256::digest(&encoded_intent));
+        if intent_digest != fencing.intent_digest {
+            return Err(AdapterError::new(
+                "device_intent_digest_mismatch",
+                "Adapter command intent differs from the immutable Core command record",
+                false,
+            ));
+        }
+
+        let issued_at = chrono::Utc::now();
+        let envelope = crate::device_agent::DeviceCommandEnvelope {
+            schema_version: 1,
+            tenant_id: config.tenant_id,
+            resource_id: config.resource_id,
+            device_identity: config.device_identity,
+            device_epoch: config.device_epoch,
+            operation_run_id: fencing.operation_run_id,
+            operation_id: fencing.operation_id,
+            phase: fencing.phase.clone(),
+            step_id: fencing.step_id,
+            ownership_generation: fencing.ownership_generation,
+            plan_digest: fencing.plan_digest.clone(),
+            intent_digest: fencing.intent_digest.clone(),
+            actor_principal_id: fencing.actor_principal_id,
+            issued_at,
+            expires_at: issued_at + chrono::Duration::minutes(5),
+            compensates_operation_id: fencing.compensates_operation_id,
+            retries_operation_id: fencing.retries_operation_id,
+            request_signature: String::new(),
+        };
+        let status = crate::device_agent::submit_device_command(
+            &config,
+            crate::device_agent::DeviceCommandRequest { envelope, intent },
+        )
+        .await
+        .map_err(|error| {
+            if let Some(message) = error.strip_prefix("device_operation_not_accepted:") {
+                AdapterError::new("device_command_not_accepted", message.trim(), false)
+            } else {
+                AdapterError::new("device_operation_indeterminate", error, true)
+            }
+        })?;
+
+        match status.status.as_str() {
+            "succeeded" => Ok(AdapterResult {
+                data: json!({
+                    "success": true,
+                    "resource_id": request.resource_id,
+                    "device_operation_id": status.operation_id,
+                    "ownership_generation": status.ownership_generation,
+                    "result_digest": status.result_digest,
+                }),
+                metadata: json!({
+                    "adapter": self.id(),
+                    "device_agent_status": status.status,
+                    "device_epoch": status.device_epoch,
+                }),
+            }),
+            "failed" => Err(AdapterError::new(
+                "device_command_failed",
+                status
+                    .result_summary
+                    .unwrap_or_else(|| "Device Agent rejected the command before dispatch".into()),
+                false,
+            )),
+            other => Err(AdapterError::new(
+                "device_operation_indeterminate",
+                format!(
+                    "Device Agent operation {} is {other}; Resource ownership must remain Indeterminate",
+                    status.operation_id
+                ),
+                true,
+            )),
+        }
+    }
+
+    fn apply_agent_intent(target: &Value) -> Result<Value, AdapterError> {
+        let action = target
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::new("invalid_device_intent", "action is required", false)
+            })?;
+        let interface = target
+            .get("interface")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::new("invalid_device_intent", "interface is required", false)
+            })?;
+        let field = match action {
+            "set_mtu" => "mtu",
+            "set_link_state" => "state",
+            "set_address" => "address",
+            "add_bridge_vlan" | "remove_bridge_vlan" => "vlan_id",
+            "set_bridge_vlan_filtering" => "enabled",
+            _ => {
+                return Err(AdapterError::new(
+                    "unsupported_device_action",
+                    "Linux Device Agent does not support this mutation action",
+                    false,
+                ));
+            }
+        };
+        let value = target.get(field).cloned().ok_or_else(|| {
+            AdapterError::new(
+                "invalid_device_intent",
+                "the mutation value is missing",
+                false,
+            )
+        })?;
+        let mut intent = serde_json::Map::new();
+        intent.insert("action".into(), Value::String(action.to_owned()));
+        intent.insert("interface".into(), Value::String(interface.to_owned()));
+        intent.insert(field.into(), value);
+        Ok(Value::Object(intent))
+    }
+
+    fn rollback_agent_intent(target: &Value, backup: &Value) -> Result<Value, AdapterError> {
+        let action = target
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::new("invalid_device_intent", "action is required", false)
+            })?;
+        let interface = target
+            .get("interface")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::new("invalid_device_intent", "interface is required", false)
+            })?;
+        let interfaces = backup
+            .pointer("/state/interfaces")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                AdapterError::new("invalid_backup", "backup has no interface snapshot", false)
+            })?;
+        let previous = interfaces
+            .iter()
+            .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+            .ok_or_else(|| {
+                AdapterError::new(
+                    "invalid_backup",
+                    "target interface is missing from backup",
+                    false,
+                )
+            })?;
+        let (field, value) = match action {
+            "set_mtu" => (
+                "mtu",
+                previous.get("mtu").cloned().ok_or_else(|| {
+                    AdapterError::new("invalid_backup", "previous MTU is missing", false)
+                })?,
+            ),
+            "set_link_state" => {
+                let flags = previous
+                    .get("flags")
                     .and_then(Value::as_array)
                     .ok_or_else(|| {
                         AdapterError::new(
                             "invalid_backup",
-                            "backup does not contain bridge VLAN state",
+                            "previous link flags are missing",
                             false,
                         )
                     })?;
-                let prior_present = prior_memberships
-                    .iter()
-                    .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
-                    .flat_map(|item| {
-                        item.get("vlans")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                    })
-                    .any(|item| {
-                        item.get("vlan")
-                            .or_else(|| item.get("vlan_id"))
-                            .and_then(Value::as_u64)
-                            == Some(vlan_id)
-                    });
-                let observed = run_command(
-                    &self.bridge_binary,
-                    &["-j", "vlan", "show", "dev", interface],
-                    COMMAND_TIMEOUT,
-                )
-                .await?;
-                let current: Value = serde_json::from_slice(&observed.stdout).map_err(|_| {
-                    AdapterError::new(
-                        "invalid_adapter_output",
-                        "bridge returned invalid VLAN JSON",
-                        false,
-                    )
-                })?;
-                let current_present = current
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|item| {
-                        item.get("vlans")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                    })
-                    .any(|item| {
-                        item.get("vlan")
-                            .or_else(|| item.get("vlan_id"))
-                            .and_then(Value::as_u64)
-                            == Some(vlan_id)
-                    });
-                if current_present == prior_present {
-                    return Ok(AdapterResult::new(
-                        json!({"success":true,"restored":"bridge_vlan","interface":interface,"vlan_id":vlan_id}),
-                    ));
-                }
-                let verb = if prior_present { "add" } else { "del" };
-                let args = vec![
-                    "bridge".to_owned(),
-                    "vlan".into(),
-                    verb.into(),
-                    "dev".into(),
-                    interface.into(),
-                    "vid".into(),
-                    vlan_id.to_string(),
-                ];
-                self.execute_ip(&args).await
+                let state = if flags.iter().any(|flag| flag.as_str() == Some("UP")) {
+                    "up"
+                } else {
+                    "down"
+                };
+                ("state", json!(state))
             }
             "set_bridge_vlan_filtering" => {
-                let prior = prior_interface
+                let enabled = previous
                     .pointer("/linkinfo/info_data/vlan_filtering")
-                    .and_then(Value::as_bool)
+                    .and_then(|value| {
+                        value
+                            .as_bool()
+                            .or_else(|| value.as_u64().map(|enabled| enabled != 0))
+                    })
                     .ok_or_else(|| {
                         AdapterError::new(
                             "invalid_backup",
@@ -1174,25 +1633,21 @@ impl DeviceAdapter for LinuxNativeAdapter {
                             false,
                         )
                     })?;
-                let args = vec![
-                    "ip".to_owned(),
-                    "link".into(),
-                    "set".into(),
-                    "dev".into(),
-                    interface.into(),
-                    "type".into(),
-                    "bridge".into(),
-                    "vlan_filtering".into(),
-                    if prior { "1".into() } else { "0".into() },
-                ];
-                self.execute_ip(&args).await
+                ("enabled", json!(enabled))
             }
-            _ => Err(AdapterError::new(
-                "unsupported_rollback",
-                "rollback is not supported for this configuration action",
-                false,
-            )),
-        }
+            _ => {
+                return Err(AdapterError::new(
+                    "unsupported_device_rollback",
+                    "Device Agent Rollback supports MTU, link-state, and Bridge VLAN filtering restoration only",
+                    false,
+                ));
+            }
+        };
+        let mut intent = serde_json::Map::new();
+        intent.insert("action".into(), Value::String(action.to_owned()));
+        intent.insert("interface".into(), Value::String(interface.to_owned()));
+        intent.insert(field.into(), value);
+        Ok(Value::Object(intent))
     }
 }
 
@@ -1482,6 +1937,13 @@ fn normalize_linux_state(raw: Value) -> Value {
     })
 }
 
+fn supports_device_agent_rollback_action(action: Option<&str>) -> bool {
+    matches!(
+        action,
+        Some("set_mtu" | "set_link_state" | "set_bridge_vlan_filtering")
+    )
+}
+
 fn valid_interface_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 15
@@ -1490,6 +1952,7 @@ fn valid_interface_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
+#[cfg(test)]
 fn network_admin_capability() -> bool {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -1504,6 +1967,7 @@ fn network_admin_capability() -> bool {
 
 struct CommandOutput {
     stdout: Vec<u8>,
+    #[cfg(test)]
     status_code: i32,
 }
 
@@ -1554,6 +2018,7 @@ async fn run_command(
     }
     Ok(CommandOutput {
         stdout: output.stdout,
+        #[cfg(test)]
         status_code: output.status.code().unwrap_or(0),
     })
 }
@@ -2527,8 +2992,8 @@ fn redact_output(output: &str, secrets: &[String]) -> String {
 mod tests {
     use super::{
         AdapterRequest, AnsibleRunner, ApplyAuthorization, CapabilitySet, DeviceAdapter,
-        LinuxNativeAdapter, normalize_linux_state, valid_interface_name,
-        verify_linux_desired_state,
+        LinuxNativeAdapter, normalize_linux_state, supports_device_agent_rollback_action,
+        valid_interface_name, verify_linux_desired_state,
     };
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
@@ -2580,6 +3045,71 @@ mod tests {
             "192.0.2.2"
         );
         assert_eq!(normalized["routes"][0]["gateway"], "192.0.2.1");
+    }
+
+    #[test]
+    fn device_agent_rollback_capability_matches_the_implemented_restore_scope() {
+        assert!(supports_device_agent_rollback_action(Some("set_mtu")));
+        assert!(supports_device_agent_rollback_action(Some(
+            "set_link_state"
+        )));
+        assert!(supports_device_agent_rollback_action(Some(
+            "set_bridge_vlan_filtering"
+        )));
+        for action in [
+            "set_address",
+            "add_bridge_vlan",
+            "remove_bridge_vlan",
+            "unsupported",
+        ] {
+            assert!(
+                !supports_device_agent_rollback_action(Some(action)),
+                "{action} must not advertise config.rollback while its restore path is unsupported"
+            );
+        }
+        assert!(!supports_device_agent_rollback_action(None));
+
+        let backup = json!({
+            "adapter":"linux-native",
+            "resource_id":"00000000-0000-0000-0000-000000000001",
+            "state":{"interfaces":[
+                {"ifname":"eth0","mtu":1500,"flags":["UP"]},
+                {"ifname":"br0","linkinfo":{"info_kind":"bridge","info_data":{"vlan_filtering":0}}}
+            ]}
+        });
+        let mtu = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"set_mtu","interface":"eth0"}),
+            &backup,
+        )
+        .expect("MTU restoration intent is supported");
+        assert_eq!(
+            mtu,
+            json!({"action":"set_mtu","interface":"eth0","mtu":1500})
+        );
+        let link_state = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"set_link_state","interface":"eth0"}),
+            &backup,
+        )
+        .expect("link-state restoration intent is supported");
+        assert_eq!(
+            link_state,
+            json!({"action":"set_link_state","interface":"eth0","state":"up"})
+        );
+        let vlan_filtering = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"set_bridge_vlan_filtering","interface":"br0","enabled":true}),
+            &backup,
+        )
+        .expect("Bridge VLAN filtering restoration intent is supported");
+        assert_eq!(
+            vlan_filtering,
+            json!({"action":"set_bridge_vlan_filtering","interface":"br0","enabled":false})
+        );
+        let unsupported = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"set_address","interface":"eth0","address":"192.0.2.8/24"}),
+            &backup,
+        )
+        .expect_err("Address restoration is outside the current fenced Rollback scope");
+        assert_eq!(unsupported.code, "unsupported_device_rollback");
     }
 
     #[test]

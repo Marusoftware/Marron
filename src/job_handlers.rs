@@ -1,9 +1,10 @@
 //! Production Job handlers registered by Marron Core.
 //!
-//! The first handler deliberately performs one read-only operation against
-//! one WorkPlan Resource. State-changing work remains on the Operations
-//! Plan / Preview / Approval / Apply path until that path can share its
-//! Resource lock lifecycle with Job leases without weakening either guard.
+//! Production handlers are narrowly scoped WorkPlan operations. Mutating
+//! handlers enter the shared Operations workflow so Job leases, Resource
+//! ownership, approvals, Device Agent fencing, and Recovery retain one path.
+
+mod mutations;
 
 use std::collections::BTreeMap;
 
@@ -22,6 +23,7 @@ use crate::{
 };
 
 pub const RESOURCE_STATE_COLLECT_KIND: &str = "resource.state.collect";
+pub const RESOURCE_INTERFACE_MTU_SET_KIND: &str = "resource.interface.mtu.set";
 const MAX_TARGET_BYTES: usize = 16 * 1024;
 const MAX_JOB_RESULT_BYTES: usize = 64 * 1024;
 
@@ -422,13 +424,29 @@ pub fn register_production_handlers(
     registry.register(
         RESOURCE_STATE_COLLECT_KIND,
         JobRetrySafety::Idempotent,
-        ResourceStateCollectHandler::new(db, adapter_bridge),
-    )
+        ResourceStateCollectHandler::new(db.clone(), adapter_bridge.clone()),
+    )?;
+
+    // Registration is opt-in independently from the Adapter's runtime
+    // mutation gate. Enqueue and Worker share this registry, so a disabled
+    // mutating handler cannot be queued or claimed by this Core process.
+    if mutations::registration_enabled_from_env() {
+        registry.register(
+            RESOURCE_INTERFACE_MTU_SET_KIND,
+            JobRetrySafety::NonReplayable,
+            mutations::LinuxInterfaceMtuSetHandler::new(db, adapter_bridge),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RESOURCE_STATE_COLLECT_KIND, validate_state_collect_input};
+    use super::{
+        RESOURCE_INTERFACE_MTU_SET_KIND, RESOURCE_STATE_COLLECT_KIND,
+        mutations::{registration_enabled, validate_mtu_task_input},
+        validate_state_collect_input,
+    };
     use serde_json::json;
 
     #[test]
@@ -442,6 +460,55 @@ mod tests {
         assert!(input.authorization_id.is_none());
         assert_eq!(input.target["interface"], "br0");
         assert_eq!(RESOURCE_STATE_COLLECT_KIND, "resource.state.collect");
+        assert_eq!(
+            RESOURCE_INTERFACE_MTU_SET_KIND,
+            "resource.interface.mtu.set"
+        );
+    }
+
+    #[test]
+    fn mutation_registration_is_exact_opt_in_and_default_off() {
+        assert!(!registration_enabled(None));
+        assert!(!registration_enabled(Some("false")));
+        assert!(!registration_enabled(Some("true")));
+        assert!(!registration_enabled(Some("yes")));
+        assert!(registration_enabled(Some("1")));
+    }
+
+    #[test]
+    fn mtu_task_payload_accepts_only_a_plan_id_and_digest() {
+        let valid = validate_mtu_task_input(json!({
+            "operation_plan_id": "8f5e3a7c-4e61-4d93-98a3-17c9da7b2e40",
+            "plan_digest": "a".repeat(64)
+        }))
+        .expect("typed MTU task payload is valid");
+        assert_eq!(valid.plan_digest, "a".repeat(64));
+        assert!(
+            validate_mtu_task_input(json!({
+                "operation_plan_id": "8f5e3a7c-4e61-4d93-98a3-17c9da7b2e40",
+                "plan_digest": "a".repeat(64),
+                "command": "ip link set dev eth0 mtu 9000"
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_mtu_task_input(json!({
+                "operation_plan_id": "8f5e3a7c-4e61-4d93-98a3-17c9da7b2e40",
+                "plan_digest": "short"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mtu_plan_values_are_bounded_and_interface_names_are_typed() {
+        use super::mutations::validate_mtu_values;
+
+        assert_eq!(validate_mtu_values("eth0", 9000), Ok(()));
+        assert!(validate_mtu_values("eth0;reboot", 9000).is_err());
+        assert!(validate_mtu_values("", 9000).is_err());
+        assert!(validate_mtu_values("eth0", 575).is_err());
+        assert!(validate_mtu_values("eth0", 65536).is_err());
     }
 
     #[test]

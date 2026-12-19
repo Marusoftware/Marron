@@ -997,6 +997,32 @@ async fn resolve_linked_job_operation_in(
         }
     };
     let operation_resolution_id = Uuid::new_v4();
+    crate::operations::reconcile_device_agent_commands(
+        transaction,
+        tenant_id,
+        run.id,
+        &resource_ids,
+        actor_principal_id,
+        operation_resolution_id,
+        op_decision,
+        rationale,
+        evidence,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::operations::OperationsError::Database(error) => JobsError::Database(error),
+        crate::operations::OperationsError::PermissionDenied => JobsError::PermissionDenied,
+        crate::operations::OperationsError::Protected(resource_id, reason) => {
+            JobsError::ResourceProtected(resource_id, reason)
+        }
+        crate::operations::OperationsError::NotFound => JobsError::NotFound,
+        crate::operations::OperationsError::Invalid(message)
+        | crate::operations::OperationsError::Conflict(message) => JobsError::Invalid(message),
+        crate::operations::OperationsError::MissingCapability(_)
+        | crate::operations::OperationsError::Adapter(_) => JobsError::Invalid(
+            "Device Agent reconciliation could not safely complete for the linked Operation Run",
+        ),
+    })?;
     execute(
         transaction,
         "INSERT INTO operation_run_resolutions (id,tenant_id,run_id,actor_principal_id,decision,rationale,evidence) \
@@ -1265,13 +1291,24 @@ async fn resolve_indeterminate_job_inner(
     };
 
     let transaction = db.begin().await?;
-    // Acquire the WorkPlan-side locks before the Job/Attempt locks, matching
-    // the D.2-A lock order used by Job execution and Operations handoff.
     let prelock_binding: Option<WorkPlanJobBinding> = fetch_one(
         &transaction,
         "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
         vec![tenant_id.into(), job_id.into()],
     ).await?;
+    // Job Recovery locks the Job before fencing its linked Operation and
+    // Resource owners. Resolution must take the same first lock; otherwise
+    // a Task lock held here can deadlock Recovery's Job -> owner transition.
+    let Some(state): Option<IndeterminateJobState> = fetch_one(
+        &transaction,
+        "SELECT status, retry_safety FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        vec![tenant_id.into(), job_id.into()],
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(JobsError::NotFound);
+    };
     if let Some(binding) = prelock_binding {
         if fetch_one::<RowId>(
             &transaction,
@@ -1305,16 +1342,6 @@ async fn resolve_indeterminate_job_inner(
             return Err(JobsError::Invalid("linked WorkPlan Task no longer exists; resolution is blocked"));
         }
     }
-    let Some(state): Option<IndeterminateJobState> = fetch_one(
-        &transaction,
-        "SELECT status, retry_safety FROM jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
-        vec![tenant_id.into(), job_id.into()],
-    )
-    .await?
-    else {
-        transaction.rollback().await?;
-        return Err(JobsError::NotFound);
-    };
     if let Some(context) = &actor {
         authorize_job_action(&transaction, context, job_id, "jobs:resolve").await?;
     }
@@ -1532,7 +1559,13 @@ impl JobExecutionError {
 #[derive(Debug, Clone)]
 pub enum JobHandlerError {
     Failed(JobExecutionError),
-    Cancelled { reason: String },
+    /// A handler completed an approved compensating Rollback. The Worker
+    /// still verifies the linked Apply / Verify / Rollback records in the
+    /// database before committing this as a known failed Job.
+    FailedAfterCompensation(JobExecutionError),
+    Cancelled {
+        reason: String,
+    },
 }
 
 impl From<JobExecutionError> for JobHandlerError {
@@ -1765,6 +1798,16 @@ async fn acquire_work_plan_resources(
     .ok_or(JobsError::Invalid(
         "Resource-scoped execution requires a WorkPlan Task Job link",
     ))?;
+    // Match peer Recovery's Job-first lock order. A Worker must not hold
+    // WorkPlan rows while waiting for Recovery to finish fencing this Job.
+    let claim = lock_current_claim(&transaction, lease)
+        .await?
+        .ok_or(JobsError::LeaseLost)?;
+    if claim.cancel_requested {
+        return Err(JobsError::Invalid(
+            "Job cancellation was requested before its external operation started",
+        ));
+    }
     let plan: Option<RowId> = fetch_one(
         &transaction,
         "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
@@ -1801,14 +1844,6 @@ async fn acquire_work_plan_resources(
         ));
     }
 
-    let claim = lock_current_claim(&transaction, lease)
-        .await?
-        .ok_or(JobsError::LeaseLost)?;
-    if claim.cancel_requested {
-        return Err(JobsError::Invalid(
-            "Job cancellation was requested before its external operation started",
-        ));
-    }
     let principal: JobPrincipal = fetch_one(
         &transaction,
         "SELECT kind,is_system_admin FROM principals WHERE tenant_id=$1 AND id=$2",
@@ -2143,7 +2178,7 @@ impl JobWorker {
                 _ = sleep(self.config.heartbeat_interval) => {
                     let renewal = timeout(
                         self.config.heartbeat_interval,
-                        renew_job_lease(&self.db, &claim.lease, self.config.lease_duration),
+                        renew_job_lease_once(&self.db, &claim.lease, self.config.lease_duration),
                     ).await;
                     match renewal {
                         Ok(Ok(Some(cancel_requested))) => {
@@ -2231,6 +2266,25 @@ impl JobWorker {
             }
             Err(JobHandlerError::Failed(error)) => {
                 if let Some(status) = fail_claim(
+                    &self.db,
+                    claim,
+                    error,
+                    retry_delay(claim.lease.attempt_number, &self.config),
+                )
+                .await?
+                {
+                    Ok(WorkerTick::Processed {
+                        job_id: claim.lease.job_id,
+                        status,
+                    })
+                } else {
+                    Ok(WorkerTick::LeaseLost {
+                        job_id: claim.lease.job_id,
+                    })
+                }
+            }
+            Err(JobHandlerError::FailedAfterCompensation(error)) => {
+                if let Some(status) = fail_claim_after_compensation(
                     &self.db,
                     claim,
                     error,
@@ -2343,7 +2397,14 @@ async fn claim_next_job(
                     AND effect_run.phase IN ('apply','rollback') AND effect_run.external_started_at IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM operation_run_resolutions resolution \
                       WHERE resolution.tenant_id=effect_run.tenant_id AND resolution.run_id=effect_run.id \
-                        AND resolution.decision='confirmed_not_applied'))) AS has_unresolved_operation \
+                        AND resolution.decision='confirmed_not_applied') \
+                    AND NOT EXISTS (SELECT 1 FROM operation_runs completed \
+                      WHERE completed.tenant_id=effect_run.tenant_id AND completed.job_id=effect_run.job_id \
+                        AND completed.job_attempt_number=effect_run.job_attempt_number \
+                        AND completed.job_generation=effect_run.job_generation \
+                        AND completed.execution_origin='job' AND completed.plan_id=effect_run.plan_id \
+                        AND ((completed.phase='verify' AND completed.status='succeeded') \
+                          OR (completed.phase='rollback' AND completed.status='succeeded'))))) AS has_unresolved_operation \
          FROM jobs job \
          LEFT JOIN (VALUES {values_clause}) AS registered(kind, expected_retry_safety) \
            ON registered.kind = job.kind \
@@ -2697,7 +2758,7 @@ struct ClaimedRow {
     lease_until: DateTime<Utc>,
 }
 
-async fn renew_job_lease(
+pub(crate) async fn renew_job_lease_once(
     db: &DatabaseConnection,
     lease: &JobLease,
     duration: Duration,
@@ -2954,6 +3015,7 @@ struct ClaimGuard {
     external_operation_started: bool,
     operation_external_started: bool,
     has_unresolved_operation: bool,
+    confirmed_compensation: bool,
     retry_safety: String,
 }
 
@@ -2980,7 +3042,48 @@ async fn lock_current_claim(
                     AND effect_run.phase IN ('apply','rollback') AND effect_run.external_started_at IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM operation_run_resolutions resolution \
                       WHERE resolution.tenant_id=effect_run.tenant_id AND resolution.run_id=effect_run.id \
-                        AND resolution.decision='confirmed_not_applied'))) AS has_unresolved_operation, \
+                        AND resolution.decision='confirmed_not_applied') \
+                    AND NOT EXISTS (SELECT 1 FROM operation_runs completed \
+                      WHERE completed.tenant_id=effect_run.tenant_id AND completed.job_id=effect_run.job_id \
+                        AND completed.job_attempt_number=effect_run.job_attempt_number \
+                        AND completed.job_generation=effect_run.job_generation \
+                        AND completed.execution_origin='job' AND completed.plan_id=effect_run.plan_id \
+                        AND ((completed.phase='verify' AND completed.status='succeeded') \
+                          OR (completed.phase='rollback' AND completed.status='succeeded'))))) AS has_unresolved_operation, \
+                EXISTS (SELECT 1 FROM operation_runs rollback_run \
+                  JOIN operation_plans operation_plan ON operation_plan.tenant_id=rollback_run.tenant_id \
+                    AND operation_plan.id=rollback_run.plan_id \
+                  WHERE rollback_run.tenant_id=job.tenant_id AND rollback_run.job_id=job.id \
+                    AND rollback_run.job_attempt_number=attempt.attempt_number \
+                    AND rollback_run.job_generation=attempt.generation \
+                    AND rollback_run.execution_origin='job' AND rollback_run.phase='rollback' \
+                    AND rollback_run.status='succeeded' AND rollback_run.external_started_at IS NOT NULL \
+                    AND operation_plan.status='rolled_back' \
+                    AND EXISTS (SELECT 1 FROM operation_runs apply_run \
+                      WHERE apply_run.tenant_id=rollback_run.tenant_id AND apply_run.job_id=rollback_run.job_id \
+                        AND apply_run.job_attempt_number=rollback_run.job_attempt_number \
+                        AND apply_run.job_generation=rollback_run.job_generation \
+                        AND apply_run.execution_origin='job' AND apply_run.plan_id=rollback_run.plan_id \
+                        AND apply_run.phase='apply' AND apply_run.status='succeeded') \
+                    AND EXISTS (SELECT 1 FROM operation_runs verify_run \
+                      WHERE verify_run.tenant_id=rollback_run.tenant_id AND verify_run.job_id=rollback_run.job_id \
+                        AND verify_run.job_attempt_number=rollback_run.job_attempt_number \
+                        AND verify_run.job_generation=rollback_run.job_generation \
+                        AND verify_run.execution_origin='job' AND verify_run.plan_id=rollback_run.plan_id \
+                        AND verify_run.phase='verify' AND verify_run.status IN ('failed','partial')) \
+                    AND NOT EXISTS (SELECT 1 FROM operation_runs pending_run \
+                      WHERE pending_run.tenant_id=rollback_run.tenant_id AND pending_run.job_id=rollback_run.job_id \
+                        AND pending_run.job_attempt_number=rollback_run.job_attempt_number \
+                        AND pending_run.job_generation=rollback_run.job_generation \
+                        AND pending_run.execution_origin='job' AND pending_run.plan_id=rollback_run.plan_id \
+                        AND pending_run.status IN ('running','indeterminate')) \
+                    AND NOT EXISTS (SELECT 1 FROM resource_execution_ownerships operation_owner \
+                      WHERE operation_owner.tenant_id=job.tenant_id AND operation_owner.job_id=job.id \
+                        AND operation_owner.owner_kind='operation') \
+                    AND EXISTS (SELECT 1 FROM resource_execution_ownerships job_owner \
+                      WHERE job_owner.tenant_id=job.tenant_id AND job_owner.job_id=job.id \
+                        AND job_owner.owner_kind='job' AND job_owner.job_attempt_number=attempt.attempt_number \
+                        AND job_owner.job_generation=attempt.generation AND job_owner.state='active')) AS confirmed_compensation, \
                 attempt.retry_safety \
          FROM jobs job \
          JOIN job_attempts attempt ON attempt.tenant_id = job.tenant_id \
@@ -3091,6 +3194,15 @@ async fn reconcile_active_job_operation_in(
                 "Indeterminate Operation Run did not retain every Resource owner row",
             ));
         }
+        execute(
+            transaction,
+            "UPDATE operation_device_commands SET status='indeterminate', \
+                    result_summary=COALESCE(result_summary,'Job Recovery fenced the Run after external dispatch'), \
+                    updated_at=clock_timestamp() \
+             WHERE tenant_id=$1 AND run_id=$2 AND status NOT IN ('succeeded','failed')",
+            vec![lease.tenant_id.into(), run.id.into()],
+        )
+        .await?;
         execute(
             transaction,
             "UPDATE operation_plans SET last_error=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
@@ -3211,6 +3323,25 @@ async fn fail_claim(
     error: JobExecutionError,
     delay: Duration,
 ) -> Result<Option<&'static str>, JobsError> {
+    fail_claim_inner(db, claim, error, delay, false).await
+}
+
+async fn fail_claim_after_compensation(
+    db: &DatabaseConnection,
+    claim: &ClaimedJob,
+    error: JobExecutionError,
+    delay: Duration,
+) -> Result<Option<&'static str>, JobsError> {
+    fail_claim_inner(db, claim, error, delay, true).await
+}
+
+async fn fail_claim_inner(
+    db: &DatabaseConnection,
+    claim: &ClaimedJob,
+    error: JobExecutionError,
+    delay: Duration,
+    accept_confirmed_compensation: bool,
+) -> Result<Option<&'static str>, JobsError> {
     let error = sanitize_execution_error(error);
     let transaction = db.begin().await?;
     let Some(guard) = lock_current_claim(&transaction, &claim.lease).await? else {
@@ -3225,12 +3356,14 @@ async fn fail_claim(
     let has_retry_budget = claim.lease.attempt_number < claim.max_attempts;
     let may_retry = error.retryable && has_retry_budget;
     let external_started = guard.external_operation_started || guard.operation_external_started;
+    let compensation_confirmed = accept_confirmed_compensation && guard.confirmed_compensation;
     let indeterminate = external_started
+        && !compensation_confirmed
         && (retry_safety != JobRetrySafety::Idempotent
             || guard.cancel_requested
             || !may_retry
             || guard.has_unresolved_operation);
-    let cancelled = guard.cancel_requested && !external_started;
+    let cancelled = guard.cancel_requested && (!external_started || compensation_confirmed);
     let retry = !cancelled && !indeterminate && may_retry;
     let attempt_status = if indeterminate {
         "indeterminate"
@@ -3433,6 +3566,7 @@ async fn fail_claim(
             "generation": claim.lease.generation,
             "retry_safety": retry_safety.as_str(),
             "external_operation_started": external_started,
+            "confirmed_compensation": compensation_confirmed,
             "error_code": if indeterminate { "external_outcome_unknown" } else { error.code.as_str() },
             "retryable": error.retryable,
             "cancel_requested": guard.cancel_requested,
@@ -3808,9 +3942,17 @@ fn validate_event_envelope(
 
 pub(crate) fn contains_sensitive_key(value: &JsonValue) -> bool {
     match value {
-        JsonValue::Object(object) => object
-            .iter()
-            .any(|(key, value)| is_sensitive_key(key) || contains_sensitive_key(value)),
+        JsonValue::Object(object) => object.iter().any(|(key, value)| {
+            // `authorization_id` is a safe reference only when its value is
+            // actually a UUID. Keep rejecting bearer tokens or other secret
+            // strings even when they are placed under this field name.
+            let is_discovery_authorization_reference = key.eq_ignore_ascii_case("authorization_id")
+                && value
+                    .as_str()
+                    .is_some_and(|candidate| Uuid::parse_str(candidate).is_ok());
+            (!is_discovery_authorization_reference && is_sensitive_key(key))
+                || contains_sensitive_key(value)
+        }),
         JsonValue::Array(items) => items.iter().any(contains_sensitive_key),
         _ => false,
     }
@@ -3981,6 +4123,27 @@ mod tests {
         assert!(matches!(
             validate_enqueue(EnqueueJob {
                 payload: json!({ "nested": { "api_token": "not-persisted" } }),
+                ..sample_job()
+            }),
+            Err(JobsError::Invalid(_))
+        ));
+        assert!(
+            validate_enqueue(EnqueueJob {
+                payload: json!({ "authorization_id": Uuid::new_v4() }),
+                ..sample_job()
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_enqueue(EnqueueJob {
+                payload: json!({ "authorization": "Bearer secret" }),
+                ..sample_job()
+            }),
+            Err(JobsError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate_enqueue(EnqueueJob {
+                payload: json!({ "authorization_id": "Bearer secret" }),
                 ..sample_job()
             }),
             Err(JobsError::Invalid(_))

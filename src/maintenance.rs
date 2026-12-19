@@ -258,6 +258,14 @@ struct DueWorkPlan {
 }
 
 #[derive(FromQueryResult)]
+struct MaintenanceProtectionState {
+    resource_id: Uuid,
+    status: String,
+    effective: bool,
+    apply_effect: Option<String>,
+}
+
+#[derive(FromQueryResult)]
 struct ConflictCandidate {
     maintenance_id: Option<Uuid>,
     resource_id: Option<Uuid>,
@@ -785,7 +793,7 @@ async fn activate_maintenance_request(
     protection::ensure_action_allowed(db, context.tenant_id, &[resource_id], "operations:protect")
         .await
         .map_err(map_protection_error)?;
-    ensure_maintenance_blocks_apply(db, context.tenant_id, resource_id).await?;
+    ensure_maintenance_blocks_apply(db, context.tenant_id, maintenance_id, resource_id).await?;
     Ok(request_id)
 }
 
@@ -807,8 +815,30 @@ async fn request_resource_id(
 async fn ensure_maintenance_blocks_apply(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
+    maintenance_id: Uuid,
     resource_id: Uuid,
 ) -> Result<(), MaintenanceError> {
+    let own_request: Option<MaintenanceProtectionState> = fetch_one(
+        db,
+        "SELECT r.resource_id,r.status,(r.effective_from<=clock_timestamp() AND (r.expires_at IS NULL OR r.expires_at>clock_timestamp())) AS effective,r.policy_snapshot->>'operations:apply' AS apply_effect FROM protection_request_owners o JOIN protection_requests r ON r.tenant_id=o.tenant_id AND r.id=o.protection_request_id AND r.protection_owner_id=o.id WHERE o.tenant_id=$1 AND o.owner_kind='maintenance' AND o.maintenance_owner_root_id=$2",
+        vec![tenant_id.into(), maintenance_id.into()],
+    )
+    .await?;
+    let Some(own_request) = own_request else {
+        return Err(MaintenanceError::Conflict(
+            "Maintenance Protection Request is missing",
+        ));
+    };
+    if own_request.resource_id != resource_id
+        || own_request.status != "active"
+        || !own_request.effective
+        || own_request.apply_effect.as_deref() != Some("deny")
+    {
+        return Err(MaintenanceError::Conflict(
+            "Maintenance-owned Protection Request is not active and effective for this Resource",
+        ));
+    }
+
     let decision =
         protection::evaluate_action(db, tenant_id, resource_id, "operations:apply").await?;
     if decision.effect != "deny" {
@@ -1126,7 +1156,8 @@ pub async fn resume(
     )
     .await
     .map_err(map_protection_error)?;
-    ensure_maintenance_blocks_apply(&tx, context.tenant_id, current.resource_id).await?;
+    ensure_maintenance_blocks_apply(&tx, context.tenant_id, maintenance_id, current.resource_id)
+        .await?;
     execute(&tx,"UPDATE maintenances SET status='active',version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status='interrupted' AND version=$3",vec![context.tenant_id.into(),maintenance_id.into(),expected_version.into()]).await?;
     append_event(
         &tx,

@@ -4,6 +4,9 @@
 //! Run with `scripts/test-integration.sh` against a disposable PostgreSQL DB.
 
 use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1197,4 +1200,218 @@ async fn phase3_jobs_worker_outbox_postgres_integration() {
             .expect("cross-tenant Job lookup")
             .is_none()
     );
+}
+
+#[derive(Clone)]
+struct MultiProcessClaimGate {
+    gate_dir: PathBuf,
+    worker_id: String,
+}
+
+#[async_trait]
+impl JobHandler for MultiProcessClaimGate {
+    async fn execute(
+        &self,
+        _context: JobContext,
+        _payload: Value,
+    ) -> Result<Value, JobHandlerError> {
+        let claim_path = self.gate_dir.join(format!("claimed-{}", self.worker_id));
+        fs::write(&claim_path, std::process::id().to_string()).map_err(|error| {
+            JobHandlerError::Failed(JobExecutionError::new(
+                "integration_gate_io",
+                format!("write process claim marker: {error}"),
+                false,
+            ))
+        })?;
+
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while !self.gate_dir.join("release").exists() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            JobHandlerError::Failed(JobExecutionError::new(
+                "integration_gate_timeout",
+                "the parent process did not release the shared Job claim gate",
+                false,
+            ))
+        })?;
+
+        Ok(json!({"worker_id": self.worker_id, "pid": std::process::id()}))
+    }
+}
+
+#[tokio::test]
+#[ignore = "subprocess helper for phase3_d2_shared_postgres_job_claim_across_processes"]
+async fn phase3_d2_job_claim_process_child() {
+    let Ok(gate_dir) = std::env::var("MARRON_D2_CLAIM_GATE_DIR") else {
+        return;
+    };
+    let gate_dir = PathBuf::from(gate_dir);
+    let worker_id = std::env::var("MARRON_D2_CLAIM_WORKER_ID")
+        .expect("parent provides the isolated process worker ID");
+    let db = test_database().await;
+    fs::write(
+        gate_dir.join(format!("ready-{worker_id}")),
+        std::process::id().to_string(),
+    )
+    .expect("write process readiness marker");
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !gate_dir.join("go").exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("parent releases both independent worker processes together");
+
+    let mut registry = JobRegistry::new();
+    registry
+        .register(
+            "test.d2.multiprocess-claim",
+            JobRetrySafety::Idempotent,
+            MultiProcessClaimGate {
+                gate_dir: gate_dir.clone(),
+                worker_id: worker_id.clone(),
+            },
+        )
+        .expect("register the same test Handler in each process");
+    let worker = JobWorker::new(db, registry, short_worker_config())
+        .expect("create an independent PostgreSQL-backed Job Worker");
+    let outcome = match worker.run_once().await.expect("claim one shared Job") {
+        WorkerTick::Idle => "idle".to_owned(),
+        WorkerTick::Processed { status, .. } => format!("processed:{status}"),
+        other => format!("unexpected:{other:?}"),
+    };
+    fs::write(gate_dir.join(format!("result-{worker_id}")), outcome)
+        .expect("write process WorkerTick result");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL and spawns independent Worker processes"]
+async fn phase3_d2_shared_postgres_job_claim_across_processes() {
+    let db = test_database().await;
+    let tenant_id = create_tenant(&db).await;
+    let enqueued = enqueue_job(
+        &db,
+        tenant_id,
+        EnqueueJob {
+            max_attempts: 1,
+            ..job(
+                "test.d2.multiprocess-claim",
+                &format!("multiprocess-{}", Uuid::new_v4()),
+            )
+        },
+    )
+    .await
+    .expect("enqueue one Job for two independent Worker processes");
+
+    let gate_dir = std::env::temp_dir().join(format!("marron-job-claim-{}", Uuid::new_v4()));
+    fs::create_dir_all(&gate_dir).expect("create isolated process coordination directory");
+    let executable = std::env::current_exe().expect("locate the Rust test harness executable");
+    let mut children = Vec::new();
+    for worker_id in ["a", "b"] {
+        let child = Command::new(&executable)
+            .args([
+                "--exact",
+                "jobs_integration_tests::phase3_d2_job_claim_process_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MARRON_D2_CLAIM_GATE_DIR", &gate_dir)
+            .env("MARRON_D2_CLAIM_WORKER_ID", worker_id)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn an independent Worker process");
+        children.push(child);
+    }
+
+    let readiness_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !(gate_dir.join("ready-a").exists() && gate_dir.join("ready-b").exists()) {
+        assert!(
+            tokio::time::Instant::now() < readiness_deadline,
+            "both independent Worker processes must connect to the shared PostgreSQL database"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    fs::write(gate_dir.join("go"), "start").expect("release both Worker processes together");
+
+    let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let claim_count = ["a", "b"]
+            .into_iter()
+            .filter(|worker_id| gate_dir.join(format!("claimed-{worker_id}")).exists())
+            .count();
+        let idle_count = ["a", "b"]
+            .into_iter()
+            .filter(|worker_id| {
+                fs::read_to_string(gate_dir.join(format!("result-{worker_id}")))
+                    .is_ok_and(|result| result == "idle")
+            })
+            .count();
+        if claim_count == 1 && idle_count == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < claim_deadline,
+            "exactly one process must claim the Job while the other observes it as unavailable"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let claim_pids = ["a", "b"]
+        .into_iter()
+        .filter_map(|worker_id| {
+            fs::read_to_string(gate_dir.join(format!("claimed-{worker_id}"))).ok()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        claim_pids.len(),
+        1,
+        "one OS process owns the active Attempt"
+    );
+    fs::write(gate_dir.join("release"), "finish").expect("release the single winning Handler");
+
+    for child in &mut children {
+        let status = child.wait().expect("wait for independent Worker process");
+        assert!(status.success(), "Worker subprocess exited with {status}");
+    }
+    let results = ["a", "b"].map(|worker_id| {
+        fs::read_to_string(gate_dir.join(format!("result-{worker_id}")))
+            .expect("read each process WorkerTick")
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result.as_str() == "processed:succeeded")
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result.as_str() == "idle")
+            .count(),
+        1
+    );
+
+    let record = get_job(&db, tenant_id, enqueued.job.id)
+        .await
+        .expect("read Job after independent Workers exit")
+        .expect("Job remains present");
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(
+        record.attempts, 1,
+        "the shared Job was executed exactly once"
+    );
+    assert_eq!(
+        list_job_attempts(&db, tenant_id, enqueued.job.id, 10)
+            .await
+            .expect("read cross-process Attempt history")
+            .len(),
+        1
+    );
+    fs::remove_dir_all(&gate_dir).expect("remove isolated process coordination directory");
 }
