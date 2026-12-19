@@ -124,9 +124,9 @@ The same campaign removes the selected Resource's protected Core Agent enrollmen
 
 ## 8. Remaining release gates
 
-- Exercise production Handler interruption before reservation, after reservation / before handoff, after handoff, before Agent dispatch, after Agent acceptance / write, lost response, Apply result persistence, Verify, Rollback, and Job / Task completion. The broad process-crash campaign currently uses the test-only synthetic handler and does not replace this matrix.
+- Exercise production Handler interruption before reservation, after reservation / before handoff, after handoff, before Agent dispatch, Verify, Rollback, and Job / Task completion. The Apply Step result-persistence boundary after a successful real Agent write is now covered in Section 11. The broad process-crash campaign still uses the test-only synthetic handler for several other checkpoints and does not replace the remaining matrix.
 - Complete the Handler-specific stale Generation / enrollment mismatch matrix at the mutation dispatch boundary. Agent endpoint tests cover signed Identity / Epoch mismatch and stale Generation rejection. The production Handler campaign now verifies Core Recovery refusal when the enrolled Identity / Epoch changes and verifies Job-versus-Direct-Operations contention while the Handler owns the Resource.
-- Exercise the remaining Maintenance scheduled-start / assignee / Protection process-stop combinations and Direct Operations physical Core-stop during Resolution / Audit / Outbox commit boundaries.
+- Exercise the remaining Maintenance confirmation / Protection commit boundaries and Direct Operations Core-stop during the other Resolution decision and database commit boundaries. A scheduled Maintenance Core stop with peer-Core recovery and assignee Protection activation rollback / retry is now covered in Section 12. The Direct Operations Audit-insert boundary and peer-Core retry are covered in Section 11.
 - Define a separately reviewed operator recovery procedure for lost / corrupt Agent ledgers, older SQLite backup restoration, and physical replacement while commands are unresolved. Current tests prove that missing / corrupt ledgers and replacement Identity / Epoch are refused and retain Indeterminate ownership. They do not implement automated ledger reconstruction or safe physical replacement recovery.
 - Verify partial multi-Resource / multi-action Apply and Indeterminate Rollback recovery before any broader mutating Handler or action is supported. The current production MTU Handler remains limited to one Resource.
 - Complete sustained database failover / latency, host clock-change, and external-writer threat-model testing.
@@ -197,3 +197,43 @@ These tests verify refusal and fence retention. They do not provide an automated
 | `git diff --check` | Passed |
 
 The Agent endpoint's signed Identity / Epoch mismatch and stale Generation checks remain separately recorded in Section 9. This increment does not claim that every production Handler pre-dispatch / post-dispatch interruption boundary has been exercised. Both mutation gates remain default-off, the Handler remains `NonReplayable`, and human Approval / exact Plan Digest binding remain required. D.2-D development may continue, while production release remains **Blocked**.
+
+## 11. Apply result-persistence and Direct Operations Resolution Core-stop boundaries — 2026-12-19
+
+The disposable PostgreSQL / two-Core / real-Agent campaign now covers two additional Core process-stop boundaries. Both cases reuse interfaces already provisioned by the existing contention scenario, preserving the network namespace snapshot used by later Preview tests.
+
+### Production Handler Apply Step result persistence
+
+The test holds the PostgreSQL `operation_run_steps` table while the production MTU Handler is executing an approved WorkPlan Job. It waits until the real Agent has completed the MTU write and the Handler is blocked while persisting the Apply Step result. The test independently checks that the Agent ledger says `succeeded` and that the isolated interface has MTU 1475, then stops Core A before its database result can commit.
+
+After releasing the database lock and expiring only the interrupted Job lease, Core B performs Recovery. PostgreSQL confirms the Job, latest Attempt, Apply Run, and command become Indeterminate, the Resource owner retains an infinite lease, and one Recovery Audit is recorded. The command remains Indeterminate in Core even though the Agent ledger reports success. An authenticated human `confirm_succeeded` Resolution supplies the observed interface and Agent evidence. The Job, Run, and WorkPlan Task then become succeeded, the owner is released, and exactly one Job Resolution, Run Resolution, Audit, and Outbox event are committed.
+
+This covers the production Handler boundary after a successful Agent mutation and before Apply Step result persistence. Other reservation, handoff, dispatch, Verify, Rollback, and final Job / Task interruption points remain subject to the release matrix in Section 8.
+
+### Direct Operations Resolution Audit insert
+
+The test applies an approved two-Resource Direct Operations Plan through two real enrolled Agents. One Agent completes its device write and stops before returning the result. After restart, its ledger reports `unknown` without replay, while the second command and both observed interface MTU values provide evidence for human reconciliation.
+
+Core A begins a `confirmed_succeeded` Resolution. A test-only PostgreSQL trigger pauses its exact `operations.run_indeterminate_resolved` Audit insert. The test stops Core A inside that transaction. PostgreSQL confirms the Core-side Resolution, Audit, and owner release all roll back, leaving the Run Indeterminate and both Resource owners fenced. The Agent-side human decision remains durable. Core B retries the same human decision and commits one Run Resolution and one Audit, marks the Run succeeded, and releases both owners.
+
+This adds the Direct Operations Audit-insert Core-stop and peer-retry boundary. Other Resolution decisions and commit points, together with the scheduled Maintenance process-stop matrix, remain open.
+
+### Verification
+
+`bash scripts/test-device-agent-operations.sh` passed with `1 passed; 0 failed; 0 ignored` (111.95-second test body). The same run repeated the existing production Handler response-loss and Indeterminate Rollback paths, Job / Direct Operations contention, Agent recovery refusal, requester admission checks, and successful Verify-mismatch compensation.
+
+The test-only network snapshot wait now checks both the JSON `tentative` property and address flags for IPv6 Duplicate Address Detection, then requires five consecutive stable IPv4 / IPv6 route observations. This prevents the newly added timing from making later Preview digest checks race with kernel address and route convergence. The test uses a temporary user / network namespace, disposable PostgreSQL, and dummy interfaces.
+
+Both `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS` and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remain default-off outside the isolated test process. Human Approval and exact Plan Digest binding remain required. Unknown external outcomes remain Indeterminate without automatic replay or owner release. No arbitrary command or generic mutation API was added. Production release remains **Blocked**.
+
+## 12. Scheduled Maintenance Core stop and assignee Protection retry — 2026-12-19
+
+The extended `bash scripts/test-core-processes.sh` campaign now drives the real Core Maintenance scheduler against a disposable PostgreSQL 18 database with two live Core processes.
+
+The test creates a future scheduled Maintenance and installs a one-shot PostgreSQL trigger for its `scheduled` to `confirmation_pending` update. Core B is paused while Core A alone runs the due worker. The test uses the authenticated reschedule API to move the planned start into the past, preserving the immutable Maintenance schedule-history invariant. Once Core A is inside the transition transaction, the test sends SIGKILL. Core B resumes and commits exactly one `confirmation_pending` transition, one `confirmation_requested` Maintenance event, and one corresponding Outbox entry. The Maintenance version advances once for the reschedule and once for the scheduler transition.
+
+The responsible assignee then confirms the start through Core B. A test-only PostgreSQL trigger raises an error when the Maintenance-owned Protection Request is changed from `pending_activation` to `active`. The API returns HTTP 500. PostgreSQL confirms the transaction rolled back with Maintenance still `confirmation_pending`, its version unchanged, Protection still pending, and no `started` Maintenance Event or Outbox event.
+
+After removing the injected failure, the same assignee retries with the same expected version. Core B commits Maintenance as `active`, activates Protection, records the responsible Principal, and writes exactly one `started` event to Maintenance Events, WorkPlan Events, Audit, and Outbox. Core B remains Ready throughout. The test does not bypass assignee confirmation or activate Protection independently of the Maintenance transaction.
+
+The new case closes the scheduled due-worker Core-stop / peer-recovery boundary and the assignee Protection activation failure / atomic retry boundary. Other Maintenance start / resume / end process-stop and commit boundaries remain subject to the release matrix. Both mutation gates remain default-off, and production release remains **Blocked**.

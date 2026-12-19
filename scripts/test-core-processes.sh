@@ -19,8 +19,8 @@ core_a_pid=""
 core_b_pid=""
 
 cleanup() {
-  # Core B can be SIGSTOPped by the active-Job crash test. Resume tracked
-  # children first so SIGTERM and wait cannot hang on a stopped process.
+  # Core B can be SIGSTOPped by the active-Job and Maintenance crash tests.
+  # Resume tracked children first so SIGTERM and wait cannot hang on a stopped process.
   [[ -n "$core_a_pid" ]] && kill -CONT "$core_a_pid" 2>/dev/null || true
   [[ -n "$core_b_pid" ]] && kill -CONT "$core_b_pid" 2>/dev/null || true
   [[ -n "$core_a_pid" ]] && kill "$core_a_pid" 2>/dev/null || true
@@ -138,6 +138,24 @@ core_a_pid=$!
 wait_ready "http://127.0.0.1:${port_a}" "$tmp/core-a-restarted.log" "$core_a_pid"
 curl --fail --silent "http://127.0.0.1:${port_b}/readyz" >/dev/null
 echo "Restarted Core A is ready; Core B remained ready."
+
+echo "Testing scheduled Maintenance Core-stop, peer transition, and assignee Protection retry..."
+MARRON_CORE_A_PID="$core_a_pid" \
+MARRON_CORE_B_PID="$core_b_pid" \
+MARRON_CORE_A_URL="http://127.0.0.1:${port_a}" \
+MARRON_CORE_B_URL="http://127.0.0.1:${port_b}" \
+  cargo test --locked operations_integration_tests::phase3_d2_full_core_maintenance_scheduler_crash_and_assignee_protection_retry -- \
+    --ignored --exact --nocapture
+wait "$core_a_pid" 2>/dev/null || true
+core_a_pid=""
+
+echo "Restarting Core A after the Maintenance scheduler crash test..."
+MARRON_DATABASE_URL="$database_url_a" MARRON_LISTEN_ADDR="127.0.0.1:${port_a}" target/debug/marron-core \
+  >"$tmp/core-a-after-maintenance-crash.log" 2>&1 &
+core_a_pid=$!
+wait_ready "http://127.0.0.1:${port_a}" "$tmp/core-a-after-maintenance-crash.log" "$core_a_pid"
+curl --fail --silent "http://127.0.0.1:${port_b}/readyz" >/dev/null
+echo "Core A restarted after Maintenance scheduler recovery; Core B remained ready."
 
 echo "Testing Core stop after a real Job claim, before its external-effect boundary..."
 MARRON_CORE_A_PID="$core_a_pid" MARRON_CORE_B_PID="$core_b_pid" \
@@ -372,7 +390,7 @@ restart_test_harness_core_a "test-harness-core-a-after-direct-verify-crash"
 run_direct_phase_crash rollback
 restart_test_harness_core_a "test-harness-core-a-final"
 
-echo "Core process test passed, including the pre-Adapter Job handoff crash and Job-origin / direct Apply / Verify / Rollback crash recovery with peer-Core Recovery."
+echo "Core process test passed, including scheduled Maintenance Core-stop / assignee Protection retry, the pre-Adapter Job handoff crash, and Job-origin / direct Apply / Verify / Rollback crash recovery with peer-Core Recovery."
 echo "--- Core A startup ---"
 tail -n 8 "$tmp/core-a.log"
 echo "--- Core B startup ---"

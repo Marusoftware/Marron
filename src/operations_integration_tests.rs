@@ -1221,6 +1221,7 @@ async fn create_scheduled_maintenance_for_resource(
     identity: &Identity,
     resource_id: Uuid,
     label: &str,
+    start_due: bool,
 ) -> (Uuid, Uuid, auth::AuthContext) {
     let context = auth::AuthContext {
         principal_id: identity.principal_id,
@@ -1277,7 +1278,11 @@ async fn create_scheduled_maintenance_for_resource(
         CreateMaintenance {
             client_request_id: None,
             resource_id,
-            planned_start_at: Utc::now() - ChronoDuration::minutes(5),
+            planned_start_at: if start_due {
+                Utc::now() - ChronoDuration::minutes(5)
+            } else {
+                Utc::now() + ChronoDuration::hours(1)
+            },
             planned_end_at: Utc::now() + ChronoDuration::hours(2),
             responsible_principal_id: identity.principal_id,
             participant_principal_ids: Vec::new(),
@@ -5916,6 +5921,7 @@ async fn phase3_d2_due_maintenance_scheduler_recovers_after_transaction_abort() 
         &owner,
         resource_id,
         "Scheduled Maintenance due-worker recovery",
+        true,
     )
     .await;
 
@@ -6121,6 +6127,432 @@ async fn phase3_d2_due_maintenance_scheduler_recovers_after_transaction_abort() 
     db.close()
         .await
         .expect("close scheduled Maintenance recovery database");
+}
+
+#[tokio::test]
+#[ignore = "requires two live Core processes and a disposable PostgreSQL database"]
+async fn phase3_d2_full_core_maintenance_scheduler_crash_and_assignee_protection_retry() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable Core process-test database");
+    let core_a_url = std::env::var("MARRON_CORE_A_URL")
+        .expect("the process-test script provides Core A's HTTP URL");
+    let core_b_url = std::env::var("MARRON_CORE_B_URL")
+        .expect("the process-test script provides Core B's HTTP URL");
+    let core_a_pid = std::env::var("MARRON_CORE_A_PID")
+        .expect("the process-test script provides Core A's PID")
+        .parse::<u32>()
+        .expect("Core A PID is numeric");
+    let core_b_pid = std::env::var("MARRON_CORE_B_PID")
+        .expect("the process-test script provides Core B's PID")
+        .parse::<u32>()
+        .expect("Core B PID is numeric");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(12)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Maintenance process-stop test database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply current schema before Maintenance process-stop test");
+
+    let owner = create_identity(&db, None, "maintenance-process-stop-owner").await;
+    for action in [
+        "maintenance:schedule",
+        "maintenance:reschedule",
+        "maintenance:start",
+        "operations:protect",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("grant {action} for Maintenance process-stop test: {error}")
+        });
+    }
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','maintenance-process-stop-resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create isolated Maintenance process-stop Resource");
+    let (work_plan_id, maintenance_id, _context) = create_scheduled_maintenance_for_resource(
+        &db,
+        &owner,
+        resource_id,
+        "Maintenance scheduler Core-stop and assignee Protection retry",
+        false,
+    )
+    .await;
+    let protection_request_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT protection_request_id AS id FROM protection_request_owners WHERE tenant_id=$1 AND owner_kind='maintenance' AND maintenance_owner_root_id=$2",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("read Maintenance-owned Protection Request")
+        .expect("Maintenance Protection owner exists")
+        .try_get_by("id")
+        .expect("decode Maintenance Protection Request ID");
+
+    // Pause only Core A inside the Scheduled -> Confirmation Pending SQL
+    // transaction. Core B's scheduler remains able to retry after A exits.
+    let suffix = maintenance_id.simple().to_string();
+    let due_function = format!("test_pause_core_maintenance_due_fn_{suffix}");
+    let due_trigger = format!("test_pause_core_maintenance_due_{suffix}");
+    let pause_core_b = Command::new("kill")
+        .args(["-STOP", &core_b_pid.to_string()])
+        .status()
+        .expect("pause Core B scheduler while Core A enters the due transition");
+    assert!(pause_core_b.success(), "SIGSTOP of Core B must succeed");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {due_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF current_setting('application_name', true) = 'marron-core-a' \
+               AND OLD.id = '{maintenance_id}' AND OLD.status = 'scheduled' AND NEW.status = 'confirmation_pending' THEN \
+               PERFORM pg_sleep(30); \
+             END IF; RETURN NEW; END $$"
+        ),
+    ))
+    .await
+    .expect("create Core A scheduled Maintenance transaction pause");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {due_trigger} BEFORE UPDATE ON maintenances FOR EACH ROW EXECUTE FUNCTION {due_function}()"
+        ),
+    ))
+    .await
+    .expect("install Core A scheduled Maintenance transaction pause");
+    let (reschedule_status, reschedule_body) = core_process_http_post(
+        &core_a_url,
+        &format!("/api/v1/maintenances/{maintenance_id}/reschedule"),
+        &owner.token,
+        &json!({
+            "expected_version":1,
+            "planned_start_at":Utc::now()-ChronoDuration::minutes(5),
+            "planned_end_at":Utc::now()+ChronoDuration::hours(2),
+            "reason":"Start the isolated process-stop scenario after its SQL pause is installed"
+        }),
+    );
+    assert_eq!(
+        reschedule_status, 200,
+        "make the isolated Maintenance due through the schedule-history API: {reschedule_body}"
+    );
+    assert_eq!(reschedule_body["status"], "scheduled");
+    assert_eq!(reschedule_body["version"], 2);
+
+    let due_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    loop {
+        let waiting = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='marron-core-a' AND wait_event='PgSleep' AND query ILIKE '%UPDATE maintenances SET status=%') AS waiting",
+            ))
+            .await
+            .expect("inspect Core A Maintenance due-worker process-stop boundary")
+            .expect("Core A Maintenance due-worker observation row")
+            .try_get_by::<bool, _>("waiting")
+            .expect("decode Core A Maintenance due-worker state");
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < due_wait_deadline,
+            "Core A did not reach Scheduled -> Confirmation Pending transaction boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let kill_status = Command::new("kill")
+        .args(["-KILL", &core_a_pid.to_string()])
+        .status()
+        .expect("send SIGKILL to Core A during the Maintenance scheduler transaction");
+    assert!(kill_status.success(), "SIGKILL of Core A must succeed");
+    let resume_core_b = Command::new("kill")
+        .args(["-CONT", &core_b_pid.to_string()])
+        .status()
+        .expect("resume Core B so it can recover the due Maintenance transition");
+    assert!(resume_core_b.success(), "SIGCONT of Core B must succeed");
+    let core_a_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = Command::new("curl")
+            .args(["--fail", "--silent"])
+            .arg(format!("{core_a_url}/readyz"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < core_a_ready_deadline,
+            "Core A remained Ready after SIGKILL during Maintenance scheduler transaction"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let state = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT m.status,m.version, \
+                        (SELECT count(*) FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=m.id AND event_type='confirmation_requested')::bigint AS events, \
+                        (SELECT count(*) FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=m.id AND event_type='maintenance.confirmation_requested')::bigint AS outbox \
+                 FROM maintenances m WHERE m.tenant_id=$1 AND m.id=$2",
+                vec![owner.tenant_id.into(), maintenance_id.into()],
+            ))
+            .await
+            .expect("inspect peer-Core Maintenance scheduler Recovery")
+            .expect("Maintenance scheduler Recovery row");
+        let status: String = state
+            .try_get_by("status")
+            .expect("decode Maintenance status after scheduler Recovery");
+        let events: i64 = state
+            .try_get_by("events")
+            .expect("decode Maintenance confirmation event count");
+        let outbox: i64 = state
+            .try_get_by("outbox")
+            .expect("decode Maintenance confirmation Outbox count");
+        if status == "confirmation_pending" && events == 1 && outbox == 1 {
+            assert_eq!(state.try_get_by::<i64, _>("version").unwrap(), 3);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "Core B did not commit the single scheduled Maintenance transition after Core A stop, status={status}, events={events}, outbox={outbox}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {due_trigger} ON maintenances"),
+    ))
+    .await
+    .expect("remove Core A scheduled Maintenance pause trigger");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {due_function}()"),
+    ))
+    .await
+    .expect("remove Core A scheduled Maintenance pause function");
+
+    let pending_protection: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM protection_requests WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), protection_request_id.into()],
+        ))
+        .await
+        .expect("inspect Protection before responsible-assignee confirmation")
+        .expect("Maintenance Protection Request remains present")
+        .try_get_by("status")
+        .expect("decode pending Protection status");
+    assert_eq!(pending_protection, "pending_activation");
+
+    // Fail after Protection activation has been attempted but before the
+    // assignee-confirmation transaction can commit. The Maintenance row,
+    // Protection state, audit, and Outbox must all remain unchanged.
+    let protection_function = format!("test_fail_assignee_protection_fn_{suffix}");
+    let protection_trigger = format!("test_fail_assignee_protection_{suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {protection_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.tenant_id = '{tenant}' AND NEW.id = '{protection_request_id}' \
+               AND OLD.status = 'pending_activation' AND NEW.status = 'active' THEN \
+               RAISE EXCEPTION 'injected Maintenance assignee Protection activation failure'; \
+             END IF; RETURN NEW; END $$",
+            tenant = owner.tenant_id,
+        ),
+    ))
+    .await
+    .expect("create Maintenance assignee Protection failure injection");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {protection_trigger} BEFORE UPDATE ON protection_requests FOR EACH ROW EXECUTE FUNCTION {protection_function}()"
+        ),
+    ))
+    .await
+    .expect("install Maintenance assignee Protection failure injection");
+    let confirm_path = format!("/api/v1/maintenances/{maintenance_id}/confirm-start");
+    let (failed_confirmation_status, failed_confirmation_body) = core_process_http_post(
+        &core_b_url,
+        &confirm_path,
+        &owner.token,
+        &json!({"expected_version":3}),
+    );
+    assert_eq!(
+        failed_confirmation_status, 500,
+        "injected Protection failure must abort assignee confirmation: {failed_confirmation_body}"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {protection_trigger} ON protection_requests"),
+    ))
+    .await
+    .expect("remove Maintenance assignee Protection failure trigger");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {protection_function}()"),
+    ))
+    .await
+    .expect("remove Maintenance assignee Protection failure function");
+
+    let rolled_back = maintenance::get_maintenance(&db, owner.tenant_id, maintenance_id)
+        .await
+        .expect("inspect Maintenance after failed assignee Protection activation");
+    assert_eq!(rolled_back.maintenance.status, "confirmation_pending");
+    assert_eq!(rolled_back.maintenance.version, 3);
+    assert!(rolled_back.maintenance.actual_started_at.is_none());
+    let protection_after_failure: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM protection_requests WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), protection_request_id.into()],
+        ))
+        .await
+        .expect("inspect Protection after failed assignee confirmation")
+        .expect("Maintenance Protection after failure remains present")
+        .try_get_by("status")
+        .expect("decode Protection rollback state");
+    assert_eq!(protection_after_failure, "pending_activation");
+    assert_eq!(
+        db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=$2 AND event_type='started'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count uncommitted Maintenance start events")
+        .expect("Maintenance start event count after rollback")
+        .try_get_by::<i64, _>("count")
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='maintenance.started'",
+            vec![owner.tenant_id.into(), maintenance_id.into()],
+        ))
+        .await
+        .expect("count uncommitted Maintenance start Outbox entries")
+        .expect("Maintenance start Outbox count after rollback")
+        .try_get_by::<i64, _>("count")
+        .unwrap(),
+        0
+    );
+
+    let (confirmed_status, confirmed_body) = core_process_http_post(
+        &core_b_url,
+        &confirm_path,
+        &owner.token,
+        &json!({"expected_version":3}),
+    );
+    assert_eq!(
+        confirmed_status, 200,
+        "responsible assignee retry after Protection failure: {confirmed_body}"
+    );
+    assert_eq!(confirmed_body["status"], "active");
+    assert_eq!(confirmed_body["version"], 4);
+    assert_eq!(
+        confirmed_body["start_confirmed_by_principal_id"],
+        owner.principal_id.to_string()
+    );
+    let completed_state = maintenance::get_maintenance(&db, owner.tenant_id, maintenance_id)
+        .await
+        .expect("inspect Maintenance after successful responsible-assignee retry");
+    assert_eq!(completed_state.maintenance.status, "active");
+    let active_protection: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM protection_requests WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), protection_request_id.into()],
+        ))
+        .await
+        .expect("inspect active Protection after responsible-assignee retry")
+        .expect("Maintenance Protection after successful retry")
+        .try_get_by("status")
+        .expect("decode active Protection state");
+    assert_eq!(active_protection, "active");
+    for (table, event_type) in [
+        ("maintenance_events", "started"),
+        ("work_plan_events", "maintenance.started"),
+        ("audit_events", "maintenance.started"),
+        ("event_outbox", "maintenance.started"),
+    ] {
+        let query = match table {
+            "maintenance_events" => format!(
+                "SELECT count(*)::bigint AS count FROM maintenance_events WHERE tenant_id=$1 AND maintenance_id=$2 AND event_type='{event_type}'"
+            ),
+            "work_plan_events" => format!(
+                "SELECT count(*)::bigint AS count FROM work_plan_events WHERE tenant_id=$1 AND work_plan_id=$2 AND event_type='{event_type}' AND object_id=$3"
+            ),
+            "audit_events" => format!(
+                "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND resource_id=$2 AND event_type='{event_type}' AND metadata->>'maintenance_id'='{maintenance_id}'"
+            ),
+            "event_outbox" => format!(
+                "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='{event_type}'"
+            ),
+            _ => unreachable!(),
+        };
+        let values = match table {
+            "work_plan_events" => vec![
+                owner.tenant_id.into(),
+                work_plan_id.into(),
+                maintenance_id.into(),
+            ],
+            "audit_events" => vec![owner.tenant_id.into(), resource_id.into()],
+            _ => vec![owner.tenant_id.into(), maintenance_id.into()],
+        };
+        let count = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                query,
+                values,
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("count {table} Maintenance start event: {error}"))
+            .expect("Maintenance start event count row")
+            .try_get_by::<i64, _>("count")
+            .unwrap_or_else(|error| {
+                panic!("decode {table} Maintenance start event count: {error}")
+            });
+        assert_eq!(count, 1, "{table} records one committed Maintenance start");
+    }
+    let core_b_ready = Command::new("curl")
+        .args(["--fail", "--silent"])
+        .arg(format!("{core_b_url}/readyz"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("check peer Core after Maintenance Recovery");
+    assert!(core_b_ready.success(), "Core B must remain Ready");
+    eprintln!(
+        "Maintenance Core-stop / Protection retry evidence: work_plan={work_plan_id}, maintenance={maintenance_id}, scheduler_core_a=stopped, peer_core_b=confirmation_pending, assignee_protection_failure=rolled_back, retry=active, protection=active, start_events=1"
+    );
+    db.close()
+        .await
+        .expect("close Maintenance process-stop test database");
 }
 
 #[tokio::test]
@@ -12509,6 +12941,70 @@ async fn wait_device_agent_marker(path: &std::path::Path) {
     }
 }
 
+async fn wait_linux_network_snapshot_stable(interfaces: &[&str]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut previous_routes: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut stable_route_observations = 0;
+    loop {
+        let mut addresses_ready = true;
+        for interface in interfaces {
+            let output = Command::new("/usr/sbin/ip")
+                .args(["-j", "address", "show", "dev", interface])
+                .output()
+                .expect("inspect isolated interface address state");
+            assert!(output.status.success());
+            let state: Value = serde_json::from_slice(&output.stdout)
+                .expect("decode isolated interface address state");
+            let has_tentative_address = state.as_array().is_some_and(|links| {
+                links.iter().any(|link| {
+                    link.get("addr_info")
+                        .and_then(Value::as_array)
+                        .is_some_and(|addresses| {
+                            addresses.iter().any(|address| {
+                                address
+                                    .get("tentative")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                    || address.get("flags").and_then(Value::as_array).is_some_and(
+                                        |flags| flags.iter().any(|flag| flag == "tentative"),
+                                    )
+                            })
+                        })
+                })
+            });
+            if has_tentative_address {
+                addresses_ready = false;
+                break;
+            }
+        }
+        let ipv4_routes = Command::new("/usr/sbin/ip")
+            .args(["-j", "route", "show", "table", "all"])
+            .output()
+            .expect("inspect isolated IPv4 route snapshot");
+        assert!(ipv4_routes.status.success());
+        let ipv6_routes = Command::new("/usr/sbin/ip")
+            .args(["-j", "-6", "route", "show", "table", "all"])
+            .output()
+            .expect("inspect isolated IPv6 route snapshot");
+        assert!(ipv6_routes.status.success());
+        let current_routes = (ipv4_routes.stdout, ipv6_routes.stdout);
+        if addresses_ready && previous_routes.as_ref() == Some(&current_routes) {
+            stable_route_observations += 1;
+            if stable_route_observations >= 5 {
+                return;
+            }
+        } else {
+            stable_route_observations = 0;
+        }
+        previous_routes = Some(current_routes);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "isolated interface address / route snapshot did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 async fn wait_operation_run_status(
     db: &sea_orm::DatabaseConnection,
     tenant_id: Uuid,
@@ -13880,7 +14376,6 @@ async fn phase3_d2_full_core_device_agent_operations() {
             .await,
         );
     }
-
     let listener_a = TcpListener::bind(("127.0.0.1", 0)).expect("allocate Core A test port");
     let listener_b = TcpListener::bind(("127.0.0.1", 0)).expect("allocate Core B test port");
     let port_a = listener_a
@@ -14132,6 +14627,642 @@ async fn phase3_d2_full_core_device_agent_operations() {
     }
     eprintln!(
         "Multi-Core multi-Resource overlap evidence: Core A plan={multi_core_plan_a} owns [19,20], Core B plan={multi_core_plan_b} requests [20,21], conflict=HTTP 409, Core B runs=0 commands=0 owners=0, Resource 21 owners=0, Core A final=succeeded"
+    );
+    let (persistence_resource_id, persistence_interface) = &resource_specs[21];
+
+    // Stop the production MTU Handler after the enrolled Agent has completed
+    // its real device write, but while Core is waiting to persist the Apply
+    // Step result. Peer Recovery must treat the missing Core commit as
+    // Indeterminate even though the Agent ledger proves the command succeeded.
+    let (persistence_plan_id, persistence_plan_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &resource_specs[21..22],
+        "Production MTU Handler Core-stop at Apply result persistence",
+        1475,
+    )
+    .await;
+    let persistence_lock_tx = db
+        .begin()
+        .await
+        .expect("begin production Handler Apply result persistence gate");
+    persistence_lock_tx
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "LOCK TABLE operation_run_steps IN ACCESS EXCLUSIVE MODE",
+        ))
+        .await
+        .expect("hold production Handler Apply result persistence");
+    let (persistence_job_id, _persistence_work_plan_id, persistence_task_id) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            *persistence_resource_id,
+            persistence_plan_id,
+            &persistence_plan_digest,
+        )
+        .await;
+    let persistence_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let waiting = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query ILIKE '%operation_run_steps%') AS waiting",
+            ))
+            .await
+            .expect("inspect production Handler Apply result persistence gate")
+            .expect("production Handler persistence activity row");
+        if waiting
+            .try_get_by::<bool, _>("waiting")
+            .expect("decode production Handler persistence wait")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < persistence_wait_deadline,
+            "production MTU Handler did not reach the Apply result persistence boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let persistence_run = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.id AS run_id,command.operation_id,job.lease_owner::text AS lease_owner,job.generation \
+             FROM jobs job JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='apply' \
+             JOIN operation_device_commands command ON command.tenant_id=run.tenant_id AND command.run_id=run.id AND command.resource_id=$3 \
+             WHERE job.tenant_id=$1 AND job.id=$2 ORDER BY run.started_at DESC LIMIT 1",
+            vec![
+                owner.tenant_id.into(),
+                persistence_job_id.into(),
+                (*persistence_resource_id).into(),
+            ],
+        ))
+        .await
+        .expect("inspect production Handler before Apply result persistence stop")
+        .expect("production Handler Apply Run and Agent command exist");
+    let persistence_run_id: Uuid = persistence_run
+        .try_get_by("run_id")
+        .expect("decode persistence-boundary Operation Run ID");
+    let persistence_operation_id: Uuid = persistence_run
+        .try_get_by("operation_id")
+        .expect("decode persistence-boundary Agent operation ID");
+    let persistence_lease_owner: String = persistence_run
+        .try_get_by("lease_owner")
+        .expect("decode persistence-boundary Job lease owner");
+    let persistence_job_generation: i64 = persistence_run
+        .try_get_by("generation")
+        .expect("decode persistence-boundary Job generation");
+    let persistence_agent = agents
+        .iter()
+        .find(|agent| agent.client.resource_id == *persistence_resource_id)
+        .expect("find production Handler persistence-boundary Agent");
+    let persistence_agent_result = device_agent::lookup_device_operation_status(
+        &persistence_agent.client,
+        persistence_operation_id,
+    )
+    .await
+    .expect("query real Agent before Core persistence-boundary stop")
+    .expect("Agent retains production Handler command");
+    assert_eq!(
+        persistence_agent_result.status, "succeeded",
+        "the Agent must have durably completed the device write before Core is stopped"
+    );
+    let persistence_interface_state = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", persistence_interface])
+        .output()
+        .expect("inspect interface after successful Agent Apply");
+    assert!(persistence_interface_state.status.success());
+    let persistence_interface_state: Value =
+        serde_json::from_slice(&persistence_interface_state.stdout)
+            .expect("decode persistence-boundary interface state");
+    assert_eq!(persistence_interface_state[0]["mtu"], 1475);
+
+    let persistence_core_status = core_a.process.kill_and_wait();
+    assert!(
+        !persistence_core_status.success(),
+        "Core A must stop while the production Handler is waiting to persist its Apply Step"
+    );
+    persistence_lock_tx
+        .rollback()
+        .await
+        .expect("release production Handler result-persistence gate after Core stop");
+    let expired_persistence_job = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' \
+             WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner::text=$3 AND generation=$4",
+            vec![
+                owner.tenant_id.into(),
+                persistence_job_id.into(),
+                persistence_lease_owner.into(),
+                persistence_job_generation.into(),
+            ],
+        ))
+        .await
+        .expect("expire only the Job interrupted at Apply result persistence");
+    assert_eq!(expired_persistence_job.rows_affected(), 1);
+    let persistence_recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let recovered = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT job.status AS job_status,attempt.status AS attempt_status,run.status AS run_status, \
+                        (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id AND owner.state='indeterminate' AND owner.lease_expires_at='infinity'::timestamptz)::bigint AS owners, \
+                        (SELECT count(*) FROM audit_events audit WHERE audit.tenant_id=$1 AND audit.event_type='operations.job_run_indeterminate' AND audit.metadata->>'job_id'=job.id::text AND audit.metadata->>'run_id'=$3::text)::bigint AS recovery_audits \
+                 FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+                 JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.id=$3 \
+                 WHERE job.tenant_id=$1 AND job.id=$2",
+                vec![
+                    owner.tenant_id.into(),
+                    persistence_job_id.into(),
+                    persistence_run_id.into(),
+                ],
+            ))
+            .await
+            .expect("inspect peer Recovery after production Handler persistence stop")
+            .expect("production Handler persistence Recovery row exists");
+        if recovered.try_get_by::<String, _>("job_status").unwrap() == "indeterminate"
+            && recovered.try_get_by::<String, _>("attempt_status").unwrap() == "lease_lost"
+            && recovered.try_get_by::<String, _>("run_status").unwrap() == "indeterminate"
+            && recovered.try_get_by::<i64, _>("owners").unwrap() == 1
+            && recovered.try_get_by::<i64, _>("recovery_audits").unwrap() == 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < persistence_recovery_deadline,
+            "peer Core did not retain Indeterminate ownership after the production Handler persistence stop"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let persisted_command_status: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND operation_id=$3",
+            vec![
+                owner.tenant_id.into(),
+                persistence_run_id.into(),
+                persistence_operation_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect Core command after persistence-boundary Recovery")
+        .expect("production Handler command row remains present")
+        .try_get_by("status")
+        .expect("decode Core command status after persistence-boundary Recovery");
+    assert_eq!(
+        persisted_command_status, "indeterminate",
+        "Core must retain its uncertain command state until human Resolution"
+    );
+    let persistence_resolution_path =
+        format!("/api/v1/work-plan-tasks/{persistence_task_id}/jobs/{persistence_job_id}/resolve");
+    let persistence_resolution_payload = json!({
+        "rationale":"The Core process stopped while persisting the Apply result. The isolated interface and durable Agent ledger both confirm the approved MTU write completed.",
+        "evidence":{
+            "source":"isolated-network-namespace-interface-and-agent-ledger",
+            "observed_interface":{"name":persistence_interface,"mtu":1475},
+            "agent_command_status":"succeeded"
+        },
+        "decision":{
+            "decision":"confirm_succeeded",
+            "result":{"operation":"resource.interface.mtu.set","outcome":"human-confirmed-after-result-persistence-stop","resource_id":persistence_resource_id,"mtu":1475}
+        }
+    });
+    let (persistence_resolution_status, persistence_resolution_body) = core_process_http_post(
+        &core_b.url,
+        &persistence_resolution_path,
+        &owner.token,
+        &persistence_resolution_payload,
+    );
+    assert_eq!(
+        persistence_resolution_status, 200,
+        "human Resolution after production Handler result-persistence stop: {persistence_resolution_body}"
+    );
+    assert_eq!(persistence_resolution_body["status"], "succeeded");
+    let persistence_task_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let task_status: String = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT task.status FROM work_plan_tasks task WHERE task.tenant_id=$1 AND task.id=$2",
+                vec![owner.tenant_id.into(), persistence_task_id.into()],
+            ))
+            .await
+            .expect("poll WorkPlan Task projection after human Resolution")
+            .expect("production Handler persistence Task remains present")
+            .try_get_by("status")
+            .expect("decode WorkPlan Task projection status");
+        if task_status == "succeeded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < persistence_task_deadline,
+            "WorkPlan Task projection did not reach succeeded after human Resolution, status={task_status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let persistence_final_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,run.status AS run_status,task.status AS task_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=job.id)::bigint AS owners, \
+                    (SELECT count(*) FROM job_resolutions WHERE tenant_id=$1 AND job_id=job.id)::bigint AS job_resolutions, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=run.id)::bigint AS run_resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.job_run_indeterminate_resolved' AND metadata->>'run_id'=$3::text)::bigint AS resolution_audits, \
+                    (SELECT count(*) FROM event_outbox WHERE tenant_id=$1 AND event_type='job.operations_indeterminate_resolved' AND aggregate_id=job.id)::bigint AS resolution_outbox \
+             FROM jobs job JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.id=$3 \
+             JOIN work_plan_task_jobs link ON link.tenant_id=job.tenant_id AND link.job_id=job.id \
+             JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id AND task.id=link.task_id \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                persistence_job_id.into(),
+                persistence_run_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect final production Handler persistence-boundary Resolution")
+        .expect("production Handler persistence-boundary final state exists");
+    assert_eq!(
+        persistence_final_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        persistence_final_state
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        persistence_final_state
+            .try_get_by::<String, _>("task_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        persistence_final_state
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        0
+    );
+    for column in [
+        "job_resolutions",
+        "run_resolutions",
+        "resolution_audits",
+        "resolution_outbox",
+    ] {
+        assert_eq!(
+            persistence_final_state
+                .try_get_by::<i64, _>(column)
+                .unwrap(),
+            1,
+            "{column} commits once after explicit human Resolution"
+        );
+    }
+    core_a = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &all_resource_ids,
+        &config_directory,
+        port_a,
+        &root,
+        true,
+    );
+    core_a.wait_ready().await;
+    eprintln!(
+        "Production MTU Handler result-persistence Core-stop evidence: plan={persistence_plan_id}, job={persistence_job_id}, run={persistence_run_id}, Agent=succeeded, peer Recovery=indeterminate, human Resolution=confirm_succeeded, owners=0"
+    );
+
+    // Direct Operations Resolution has its own Core-side Audit commit
+    // boundary. Reconcile one real Agent command, stop Core A while the Audit
+    // insert is blocked, then let Core B retry the identical human decision.
+    let direct_resolution_specs = resource_specs[19..21].to_vec();
+    let (direct_crash_resource_id, direct_crash_interface) = &direct_resolution_specs[0];
+    let direct_crash_agent = agents
+        .iter_mut()
+        .find(|agent| agent.client.resource_id == *direct_crash_resource_id)
+        .expect("find the Direct Operations Resolution crash Agent");
+    let direct_crash_directory = root.join(direct_crash_resource_id.to_string());
+    let direct_crash_marker = direct_crash_directory.join("direct-resolution-agent-crash-marker");
+    let direct_crash_wrapper = direct_crash_directory.join("ip-direct-resolution-crash-wrapper");
+    let quoted_direct_interface = direct_crash_interface.replace('\'', "'\\''");
+    let quoted_direct_marker = direct_crash_marker
+        .display()
+        .to_string()
+        .replace('\'', "'\\''");
+    let direct_crash_script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\n/usr/sbin/ip \"$@\"\nif [[ \"$#\" -eq 6 && \"$1\" == link && \"$2\" == set && \"$3\" == dev && \"$4\" == '{quoted_direct_interface}' && \"$5\" == mtu && \"$6\" == 1481 && ! -e '{quoted_direct_marker}' ]]; then\nprintf '%s\\n' applied > '{quoted_direct_marker}'\nsync -f '{quoted_direct_marker}'\nkill -KILL \"$PPID\"\nfi\n"
+    );
+    fs::write(&direct_crash_wrapper, direct_crash_script)
+        .expect("write Direct Operations Resolution crash wrapper");
+    fs::set_permissions(&direct_crash_wrapper, fs::Permissions::from_mode(0o700))
+        .expect("make Direct Operations Resolution wrapper executable");
+    direct_crash_agent.config.ip_binary = direct_crash_wrapper;
+    direct_crash_agent.crash_marker = Some(direct_crash_marker.clone());
+    direct_crash_agent.restart().await;
+    let (direct_resolution_plan_id, direct_resolution_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &direct_resolution_specs,
+        "Direct Operations Resolution Core-stop at Audit insert",
+        1481,
+    )
+    .await;
+    let (direct_apply_status, direct_apply_body) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{direct_resolution_plan_id}/apply"),
+        &owner.token,
+        &json!({"plan_digest":direct_resolution_digest}),
+    );
+    assert!(
+        direct_apply_status >= 500,
+        "the injected Agent stop must interrupt Direct Operations after the real device write: {direct_apply_body}"
+    );
+    wait_device_agent_marker(&direct_crash_marker).await;
+    let direct_resolution_run_id = wait_operation_run_status(
+        &db,
+        owner.tenant_id,
+        direct_resolution_plan_id,
+        "indeterminate",
+    )
+    .await;
+    assert_indeterminate_device_owner_set(
+        &db,
+        owner.tenant_id,
+        direct_resolution_plan_id,
+        direct_resolution_run_id,
+        1,
+    )
+    .await;
+    let direct_crash_agent = agents
+        .iter_mut()
+        .find(|agent| agent.client.resource_id == *direct_crash_resource_id)
+        .expect("find Direct Operations Agent after the injected stop");
+    direct_crash_agent.restart().await;
+    let direct_unknown_operation_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT operation_id FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND resource_id=$3",
+            vec![
+                owner.tenant_id.into(),
+                direct_resolution_run_id.into(),
+                (*direct_crash_resource_id).into(),
+            ],
+        ))
+        .await
+        .expect("read Direct Operations unknown command before Resolution")
+        .expect("Direct Operations crash command exists")
+        .try_get_by("operation_id")
+        .expect("decode Direct Operations unknown operation ID");
+    let direct_unknown_agent_status = device_agent::lookup_device_operation_status(
+        &direct_crash_agent.client,
+        direct_unknown_operation_id,
+    )
+    .await
+    .expect("inspect restarted Direct Operations Agent ledger")
+    .expect("Direct Operations command remains in its durable ledger");
+    assert_eq!(direct_unknown_agent_status.status, "unknown");
+    let direct_observed_interfaces = direct_resolution_specs
+        .iter()
+        .map(|(resource_id, interface)| {
+            let output = Command::new("/usr/sbin/ip")
+                .args(["-j", "link", "show", "dev", interface])
+                .output()
+                .expect("inspect interface before Direct Operations Resolution");
+            assert!(output.status.success());
+            let state: Value =
+                serde_json::from_slice(&output.stdout).expect("decode observed interface state");
+            json!({"resource_id":resource_id,"interface":interface,"mtu":state[0]["mtu"]})
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        direct_observed_interfaces
+            .iter()
+            .all(|interface| interface["mtu"] == 1481)
+    );
+    let direct_resolution_path =
+        format!("/api/v1/operations/runs/{direct_resolution_run_id}/resolve");
+    let direct_resolution_payload = json!({
+        "decision":"confirmed_succeeded",
+        "rationale":"Both isolated interfaces were inspected after the interrupted Apply. The durable Agent ledger and observed MTU values confirm the approved change completed.",
+        "evidence":{
+            "source":"isolated-network-namespace-interface-and-agent-ledger",
+            "observed_interfaces":direct_observed_interfaces,
+            "agent_command_status":"unknown-after-restart"
+        }
+    });
+    let direct_audit_trigger_suffix = direct_resolution_run_id.simple().to_string();
+    let direct_audit_trigger =
+        format!("test_pause_direct_resolution_audit_{direct_audit_trigger_suffix}");
+    let direct_audit_function =
+        format!("test_pause_direct_resolution_audit_fn_{direct_audit_trigger_suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {direct_audit_function}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.event_type = 'operations.run_indeterminate_resolved' AND NEW.metadata->>'run_id' = '{direct_resolution_run_id}' THEN \
+               PERFORM pg_sleep(5); \
+             END IF; RETURN NEW; END $$"
+        ),
+    ))
+    .await
+    .expect("create Direct Operations Resolution Audit gate");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {direct_audit_trigger} BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION {direct_audit_function}()"
+        ),
+    ))
+    .await
+    .expect("install Direct Operations Resolution Audit gate");
+    let mut direct_audit_resolution_request = spawn_device_agent_operations_post(
+        &core_a.url,
+        &direct_resolution_path,
+        &owner.token,
+        &direct_resolution_payload,
+    );
+    let direct_audit_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let waiting = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event='PgSleep' AND query ILIKE '%INSERT INTO%audit_events%') AS waiting",
+            ))
+            .await
+            .expect("inspect Direct Operations Resolution Audit gate")
+            .expect("Direct Operations Audit gate activity row");
+        if waiting
+            .try_get_by::<bool, _>("waiting")
+            .expect("decode Direct Operations Audit gate activity")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < direct_audit_wait_deadline,
+            "Core A did not reach the Direct Operations Resolution Audit commit boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let direct_audit_crash_status = core_a.process.kill_and_wait();
+    assert!(
+        !direct_audit_crash_status.success(),
+        "Core A must stop inside the Direct Operations Resolution Audit insert"
+    );
+    let direct_audit_request_status = direct_audit_resolution_request
+        .wait()
+        .expect("wait for Direct Operations Resolution request after Core stop");
+    assert!(
+        !direct_audit_request_status.success(),
+        "the stopped Core cannot return a committed Direct Operations Resolution"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {direct_audit_trigger} ON audit_events"),
+    ))
+    .await
+    .expect("remove Direct Operations Resolution Audit gate");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {direct_audit_function}()"),
+    ))
+    .await
+    .expect("remove Direct Operations Resolution Audit gate function");
+    let interrupted_direct_resolution = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=run.id)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=run.id)::bigint AS resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_resolved' AND metadata->>'run_id'=$2::text)::bigint AS audits \
+             FROM operation_runs run WHERE run.tenant_id=$1 AND run.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                direct_resolution_run_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect Direct Operations Resolution rollback after Core stop")
+        .expect("Direct Operations interrupted Resolution row");
+    assert_eq!(
+        interrupted_direct_resolution
+            .try_get_by::<String, _>("status")
+            .unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        interrupted_direct_resolution
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        interrupted_direct_resolution
+            .try_get_by::<i64, _>("resolutions")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        interrupted_direct_resolution
+            .try_get_by::<i64, _>("audits")
+            .unwrap(),
+        0
+    );
+    let direct_agent_decision: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND resource_id=$3",
+            vec![
+                owner.tenant_id.into(),
+                direct_resolution_run_id.into(),
+                (*direct_crash_resource_id).into(),
+            ],
+        ))
+        .await
+        .expect("inspect Core command after interrupted Direct Operations Resolution")
+        .expect("Direct Operations command remains present")
+        .try_get_by("status")
+        .expect("decode Core command state after interrupted Resolution");
+    assert_eq!(
+        direct_agent_decision, "indeterminate",
+        "Core-side state must roll back while the Agent-side decision remains durable"
+    );
+    let direct_agent_terminal = device_agent::lookup_device_operation_status(
+        &direct_crash_agent.client,
+        direct_unknown_operation_id,
+    )
+    .await
+    .expect("query Agent-side direct Resolution decision after Core stop")
+    .expect("Direct Operations Agent decision survives Core stop");
+    assert_eq!(direct_agent_terminal.status, "succeeded");
+    let (direct_peer_retry_status, direct_peer_retry_body) = core_process_http_post(
+        &core_b.url,
+        &direct_resolution_path,
+        &owner.token,
+        &direct_resolution_payload,
+    );
+    assert_eq!(
+        direct_peer_retry_status, 200,
+        "peer Core retries Direct Operations Resolution after Audit-boundary stop: {direct_peer_retry_body}"
+    );
+    assert_eq!(direct_peer_retry_body["status"], "succeeded");
+    let completed_direct_resolution = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.status, \
+                    (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_run_id=run.id)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions WHERE tenant_id=$1 AND run_id=run.id)::bigint AS resolutions, \
+                    (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND event_type='operations.run_indeterminate_resolved' AND metadata->>'run_id'=$2::text)::bigint AS audits \
+             FROM operation_runs run WHERE run.tenant_id=$1 AND run.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                direct_resolution_run_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect Direct Operations Resolution after peer-Core retry")
+        .expect("Direct Operations final Resolution row");
+    assert_eq!(
+        completed_direct_resolution
+            .try_get_by::<String, _>("status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        completed_direct_resolution
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        completed_direct_resolution
+            .try_get_by::<i64, _>("resolutions")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        completed_direct_resolution
+            .try_get_by::<i64, _>("audits")
+            .unwrap(),
+        1
+    );
+    core_a = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &all_resource_ids,
+        &config_directory,
+        port_a,
+        &root,
+        true,
+    );
+    core_a.wait_ready().await;
+    eprintln!(
+        "Direct Operations Resolution Audit Core-stop evidence: plan={direct_resolution_plan_id}, run={direct_resolution_run_id}, Agent decision=succeeded, Core transaction=rolled_back, peer retry=succeeded, owners=0"
     );
 
     // This isolated Agent writes the MTU, fsyncs a marker, and then kills
@@ -17670,6 +18801,7 @@ async fn phase3_d2_full_core_device_agent_operations() {
         .status()
         .expect("bring Indeterminate Rollback interface up");
     assert!(rollback_interface_up.success());
+    wait_linux_network_snapshot_stable(&["marron16", "marronbr0", "marronrollback"]).await;
     let (mtu_drift_ip_binary, mtu_verify_drift_marker) =
         device_agent_mtu_verify_drift_wrapper(&root, resource_specs[16].0, "marron16", 1427, 1400);
     agents.push(
@@ -17761,11 +18893,6 @@ async fn phase3_d2_full_core_device_agent_operations() {
     assert_eq!(mtu_verify_failure_job_status, "failed");
     assert!(mtu_verify_failure_result.is_none());
     assert_eq!(mtu_verify_failure_task_status, "failed");
-    assert!(
-        mtu_verify_drift_marker.exists(),
-        "the isolated Agent must inject state drift after the requested MTU Apply"
-    );
-
     let compensation_job = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -17779,6 +18906,16 @@ async fn phase3_d2_full_core_device_agent_operations() {
         .await
         .expect("inspect compensated production MTU Job")
         .expect("compensated production MTU Job exists");
+    assert!(
+        mtu_verify_drift_marker.exists(),
+        "the isolated Agent must inject state drift after the requested MTU Apply, last_error_code={}, attempt_error_code={}",
+        compensation_job
+            .try_get_by::<String, _>("last_error_code")
+            .unwrap(),
+        compensation_job
+            .try_get_by::<String, _>("attempt_error_code")
+            .unwrap()
+    );
     assert_eq!(
         compensation_job.try_get_by::<String, _>("status").unwrap(),
         "failed"
