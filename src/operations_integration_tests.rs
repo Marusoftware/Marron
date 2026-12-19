@@ -14937,6 +14937,447 @@ async fn phase3_d2_full_core_device_agent_operations() {
         "Production MTU Handler result-persistence Core-stop evidence: plan={persistence_plan_id}, job={persistence_job_id}, run={persistence_run_id}, Agent=succeeded, peer Recovery=indeterminate, human Resolution=confirm_succeeded, owners=0"
     );
 
+    // Stop Core A inside complete_claim after the production Handler has
+    // durably completed Apply and Verify. The Job / Attempt success updates,
+    // owner release, and success event must roll back together. Peer Recovery
+    // must retain the Job owner as Indeterminate until a human resolves the
+    // already-terminal Operation Run and Job outcome.
+    let (finalization_resource_id, finalization_interface) = &resource_specs[21];
+    let (finalization_plan_id, finalization_plan_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &resource_specs[21..22],
+        "Production MTU Handler Core-stop at Job finalization",
+        1476,
+    )
+    .await;
+    let (_finalization_work_plan_id, finalization_task_id, finalization_task_version) =
+        create_device_agent_mtu_work_plan(
+            &core_a.url,
+            &owner,
+            *finalization_resource_id,
+            finalization_plan_id,
+            &finalization_plan_digest,
+        )
+        .await;
+    let finalization_trigger_suffix = Uuid::new_v4().simple().to_string();
+    let finalization_trigger =
+        format!("test_pause_mtu_job_finalization_{finalization_trigger_suffix}");
+    let finalization_function = format!("{finalization_trigger}_fn");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {finalization_function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF NEW.status='succeeded' AND EXISTS ( \
+                 SELECT 1 FROM work_plan_task_jobs link \
+                 WHERE link.tenant_id=NEW.tenant_id AND link.job_id=NEW.id \
+                   AND link.task_id='{finalization_task_id}'::uuid) THEN \
+                 PERFORM pg_sleep(120); \
+               END IF; \
+               RETURN NEW; \
+             END $$"
+        ),
+    ))
+    .await
+    .expect("install scoped Job finalization transaction pause");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {finalization_trigger} BEFORE UPDATE OF status ON jobs \
+             FOR EACH ROW EXECUTE FUNCTION {finalization_function}()"
+        ),
+    ))
+    .await
+    .expect("install production Handler Job finalization trigger");
+    let finalization_job_id = enqueue_device_agent_mtu_job(
+        &core_a.url,
+        &owner,
+        finalization_task_id,
+        finalization_task_version,
+    );
+    let finalization_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let waiting = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE wait_event='PgSleep' \
+                   AND query ILIKE 'UPDATE jobs SET status = ''succeeded''%') AS waiting",
+            ))
+            .await
+            .expect("inspect production Handler Job finalization transaction")
+            .expect("Job finalization activity row");
+        if waiting
+            .try_get_by::<bool, _>("waiting")
+            .expect("decode Job finalization wait state")
+        {
+            break;
+        }
+        assert!(
+            core_a.process.process_alive(),
+            "Core A exited before reaching the Job finalization boundary"
+        );
+        assert!(
+            tokio::time::Instant::now() < finalization_wait_deadline,
+            "production MTU Handler did not reach complete_claim Job status persistence"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let finalization_pre_stop = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,attempt.status AS attempt_status, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.execution_origin='job' AND run.phase='apply' AND run.status='succeeded')::bigint AS apply_runs, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.execution_origin='job' AND run.phase='verify' AND run.status='succeeded')::bigint AS verify_runs, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND command.status='succeeded')::bigint AS succeeded_commands, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id AND owner.owner_kind='job' AND owner.state='active')::bigint AS active_job_owners, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id AND owner.owner_kind='operation')::bigint AS operation_owners \
+             FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), finalization_job_id.into()],
+        ))
+        .await
+        .expect("inspect Job and completed Operation phases before finalization stop")
+        .expect("Job finalization boundary rows exist");
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "running"
+    );
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "running"
+    );
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<i64, _>("apply_runs")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<i64, _>("verify_runs")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<i64, _>("succeeded_commands")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<i64, _>("active_job_owners")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        finalization_pre_stop
+            .try_get_by::<i64, _>("operation_owners")
+            .unwrap(),
+        0,
+        "successful Verify has already completed the Operation ownership phase"
+    );
+    let finalization_operation_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT command.operation_id FROM operation_device_commands command \
+             JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id \
+             WHERE run.tenant_id=$1 AND run.job_id=$2 AND command.status='succeeded'",
+            vec![owner.tenant_id.into(), finalization_job_id.into()],
+        ))
+        .await
+        .expect("inspect production Handler command before Job finalization stop")
+        .expect("finalization Agent command exists")
+        .try_get_by("operation_id")
+        .expect("decode finalization Agent operation ID");
+    let finalization_agent = agents
+        .iter()
+        .find(|agent| agent.client.resource_id == *finalization_resource_id)
+        .expect("find finalization-boundary Device Agent");
+    let finalization_agent_result = device_agent::lookup_device_operation_status(
+        &finalization_agent.client,
+        finalization_operation_id,
+    )
+    .await
+    .expect("read durable Agent ledger before Job finalization stop")
+    .expect("finalization-boundary Agent command exists in its ledger");
+    assert_eq!(
+        finalization_agent_result.status, "succeeded",
+        "the Agent ledger must confirm the command before stopping Job completion"
+    );
+    let finalization_interface_state = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", finalization_interface])
+        .output()
+        .expect("inspect interface before Job finalization Core stop");
+    assert!(finalization_interface_state.status.success());
+    let finalization_interface_state: Value =
+        serde_json::from_slice(&finalization_interface_state.stdout)
+            .expect("decode interface before Job finalization Core stop");
+    assert_eq!(finalization_interface_state[0]["mtu"], 1476);
+
+    let finalization_core_status = core_a.process.kill_and_wait();
+    assert!(
+        !finalization_core_status.success(),
+        "Core A must stop inside the Job completion transaction"
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {finalization_trigger} ON jobs"),
+    ))
+    .await
+    .expect("remove Job finalization pause after Core stop");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {finalization_function}()"),
+    ))
+    .await
+    .expect("remove Job finalization trigger function");
+
+    let finalization_rollback_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,attempt.status AS attempt_status, \
+                    (SELECT count(*) FROM event_outbox event WHERE event.tenant_id=job.tenant_id AND event.aggregate_id=job.id AND event.event_type='job.succeeded')::bigint AS success_events, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id AND owner.owner_kind='job' AND owner.state='active')::bigint AS active_job_owners \
+             FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), finalization_job_id.into()],
+        ))
+        .await
+        .expect("inspect atomic rollback of interrupted Job completion")
+        .expect("Job state remains after completion rollback");
+    assert_eq!(
+        finalization_rollback_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "running"
+    );
+    assert_eq!(
+        finalization_rollback_state
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "running",
+        "Attempt success must roll back with the interrupted Job update"
+    );
+    assert_eq!(
+        finalization_rollback_state
+            .try_get_by::<i64, _>("success_events")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        finalization_rollback_state
+            .try_get_by::<i64, _>("active_job_owners")
+            .unwrap(),
+        1,
+        "the transaction rollback must retain the Job Resource owner"
+    );
+
+    let finalization_lease = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT lease_owner,generation FROM jobs WHERE tenant_id=$1 AND id=$2 AND status='running'",
+            vec![owner.tenant_id.into(), finalization_job_id.into()],
+        ))
+        .await
+        .expect("read interrupted Job lease for deterministic Recovery")
+        .expect("interrupted Job retains its original lease");
+    let finalization_lease_owner: Uuid = finalization_lease
+        .try_get_by("lease_owner")
+        .expect("decode finalization Job lease owner");
+    let finalization_generation: i64 = finalization_lease
+        .try_get_by("generation")
+        .expect("decode finalization Job generation");
+    let expired_finalization_job = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' \
+             WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner=$3 AND generation=$4",
+            vec![
+                owner.tenant_id.into(),
+                finalization_job_id.into(),
+                finalization_lease_owner.into(),
+                finalization_generation.into(),
+            ],
+        ))
+        .await
+        .expect("expire only the Job stopped during final completion");
+    assert_eq!(expired_finalization_job.rows_affected(), 1);
+    let finalization_recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let recovered = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT job.status AS job_status,attempt.status AS attempt_status, \
+                        (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id AND owner.owner_kind='job' AND owner.state='indeterminate' AND owner.lease_expires_at='infinity'::timestamptz)::bigint AS fenced_job_owners, \
+                        (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id AND owner.owner_kind='operation')::bigint AS operation_owners, \
+                        (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.execution_origin='job' AND run.phase='apply' AND run.status='succeeded')::bigint AS apply_runs, \
+                        (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.execution_origin='job' AND run.phase='verify' AND run.status='succeeded')::bigint AS verify_runs, \
+                        (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS command_count \
+                 FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+                 WHERE job.tenant_id=$1 AND job.id=$2",
+                vec![owner.tenant_id.into(), finalization_job_id.into()],
+            ))
+            .await
+            .expect("inspect peer Recovery at Job finalization boundary")
+            .expect("Job finalization Recovery row exists");
+        if recovered.try_get_by::<String, _>("job_status").unwrap() == "indeterminate"
+            && recovered.try_get_by::<String, _>("attempt_status").unwrap() == "lease_lost"
+            && recovered.try_get_by::<i64, _>("fenced_job_owners").unwrap() == 1
+            && recovered.try_get_by::<i64, _>("operation_owners").unwrap() == 0
+            && recovered.try_get_by::<i64, _>("apply_runs").unwrap() == 1
+            && recovered.try_get_by::<i64, _>("verify_runs").unwrap() == 1
+            && recovered.try_get_by::<i64, _>("command_count").unwrap() == 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < finalization_recovery_deadline,
+            "peer Core did not preserve Indeterminate Job ownership after finalization stop"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let finalization_resolution_path = format!(
+        "/api/v1/work-plan-tasks/{finalization_task_id}/jobs/{finalization_job_id}/resolve"
+    );
+    let finalization_resolution_payload = json!({
+        "rationale":"Core stopped inside the Job completion transaction after the approved MTU Apply and Verify Runs had both committed. The enrolled Agent ledger and isolated interface confirm the completed state.",
+        "evidence":{
+            "source":"isolated-network-namespace-interface-and-completed-operation-runs",
+            "observed_interface":{"name":finalization_interface,"mtu":1476},
+            "completed_phases":["apply:succeeded","verify:succeeded"],
+            "agent_command_count":1
+        },
+        "decision":{
+            "decision":"confirm_succeeded",
+            "result":{"operation":"resource.interface.mtu.set","outcome":"human-confirmed-after-job-finalization-stop","resource_id":finalization_resource_id,"mtu":1476}
+        }
+    });
+    let (finalization_resolution_status, finalization_resolution_body) = core_process_http_post(
+        &core_b.url,
+        &finalization_resolution_path,
+        &owner.token,
+        &finalization_resolution_payload,
+    );
+    assert_eq!(
+        finalization_resolution_status, 200,
+        "human Resolution after Job finalization Core stop: {finalization_resolution_body}"
+    );
+    assert_eq!(finalization_resolution_body["status"], "succeeded");
+    let finalization_task_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let task_status: String = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status FROM work_plan_tasks WHERE tenant_id=$1 AND id=$2",
+                vec![owner.tenant_id.into(), finalization_task_id.into()],
+            ))
+            .await
+            .expect("poll WorkPlan Task after finalization Resolution")
+            .expect("finalization WorkPlan Task remains present")
+            .try_get_by("status")
+            .expect("decode finalization WorkPlan Task status");
+        if task_status == "succeeded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < finalization_task_deadline,
+            "WorkPlan Task projection did not reach succeeded after finalization Resolution"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let finalization_final_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,attempt.status AS attempt_status,task.status AS task_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id)::bigint AS owners, \
+                    (SELECT count(*) FROM job_resolutions resolution WHERE resolution.tenant_id=job.tenant_id AND resolution.job_id=job.id)::bigint AS job_resolutions, \
+                    (SELECT count(*) FROM operation_run_resolutions resolution JOIN operation_runs run ON run.tenant_id=resolution.tenant_id AND run.id=resolution.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS operation_resolutions, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS command_count, \
+                    (SELECT count(*) FROM event_outbox event WHERE event.tenant_id=job.tenant_id AND event.aggregate_id=job.id AND event.event_type='job.succeeded')::bigint AS success_events \
+             FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+             JOIN work_plan_task_jobs link ON link.tenant_id=job.tenant_id AND link.job_id=job.id \
+             JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id AND task.id=link.task_id \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), finalization_job_id.into()],
+        ))
+        .await
+        .expect("inspect final Job completion-boundary Resolution")
+        .expect("finalization Job and Task state exists");
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "lease_lost",
+        "the interrupted Worker Attempt stays lease_lost after human Job resolution"
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<String, _>("task_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<i64, _>("job_resolutions")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<i64, _>("operation_resolutions")
+            .unwrap(),
+        0,
+        "already-succeeded Apply / Verify Runs need no synthetic Agent Resolution"
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<i64, _>("command_count")
+            .unwrap(),
+        1,
+        "human Job completion must not dispatch or replay the Agent command"
+    );
+    assert_eq!(
+        finalization_final_state
+            .try_get_by::<i64, _>("success_events")
+            .unwrap(),
+        0,
+        "Job resolution records reconciliation without fabricating a Worker success event"
+    );
+    core_a = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &all_resource_ids,
+        &config_directory,
+        port_a,
+        &root,
+        true,
+    );
+    core_a.wait_ready().await;
+    eprintln!(
+        "Production MTU Handler Job-finalization Core-stop evidence: plan={finalization_plan_id}, job={finalization_job_id}, completed phases=Apply/Verify, Core completion transaction rolled back, peer Recovery=indeterminate, human Resolution=confirm_succeeded, Agent commands=1, owners=0"
+    );
+
     // Direct Operations Resolution has its own Core-side Audit commit
     // boundary. Reconcile one real Agent command, stop Core A while the Audit
     // insert is blocked, then let Core B retry the identical human decision.

@@ -634,3 +634,30 @@ The test paused Core B, installed a one-shot trigger on the exact scheduled Main
 The responsible assignee's `confirm-start` request was then tested with an injected Protection activation failure. PostgreSQL confirmed Maintenance remained `confirmation_pending` at the same version, Protection remained `pending_activation`, and no start event or Outbox entry survived. Removing the failure and retrying the same expected version succeeded. Maintenance became `active`, Protection became `active`, the assignee Principal was recorded, and exactly one start event was committed in Maintenance Events, WorkPlan Events, Audit, and Outbox. Core B stayed Ready.
 
 The same full process campaign passed the pre-existing peer-Core Recovery, Job claim, Job-versus-Direct Operations fencing, Job / Direct Apply / Verify / Rollback process-stop, and handoff crash cases. The new Maintenance case itself passed in 44.10 seconds. The release gate is narrowed for the tested Maintenance due-transition and assignee Protection activation boundaries. Other Maintenance start / resume / end crash and commit points remain open, along with the remaining production Handler checkpoints, other Direct Operations Resolution decisions / Outbox boundaries, lost or corrupt Agent-ledger operator recovery, broader partial mutation recovery, and sustained database / clock / failover stress. Both mutation gates remain default-off and production release remains **Blocked**.
+
+## 18. Production Handler final Job completion transaction Core stop — 2026-12-19
+
+The final `bash scripts/test-device-agent-operations.sh` run passed with `1 passed; 0 failed; 0 ignored` (230.61-second test body). It used disposable PostgreSQL 18, two production Core processes, the real MTU Job Handler, an enrolled Device Agent, and an isolated dummy interface.
+
+The test installed a one-shot trigger for the exact WorkPlan Job's `jobs.status = 'succeeded'` update. It waited until Apply and Verify were already persisted as successful, independently checked the Agent's durable ledger and the actual MTU value, and stopped Core A while `complete_claim` was committing Job completion.
+
+The completion transaction rolled back atomically. The Job and Attempt remained `running`, the Job success Outbox event was absent, and the active Job Resource owner remained present. After the exact lease was expired, Core B marked the Job Indeterminate and the Attempt `lease_lost`. The Job Resource owner remained Indeterminate with infinite expiry. The two successful Operation Runs and the single Agent command were preserved without replay.
+
+An authenticated human `confirm_succeeded` Job Resolution completed the WorkPlan Task projection and released the owner. The transaction inserted exactly one Job Resolution. It did not invent an Operation Run Resolution or create another Agent command because Apply and Verify had already reached terminal success. The interrupted Attempt remained `lease_lost`, and no Worker `job.succeeded` event was fabricated.
+
+The new final-completion checkpoint closes one more production Handler process-stop boundary. It does not close the whole Handler interruption matrix. Pre-reservation, reservation, handoff, pre-dispatch, remaining Verify / Rollback failures, and broader multi-step mutations remain open. Existing Agent endpoint checks cover signed Device Identity / Epoch mismatch and stale Generation. The production Handler enrollment / fencing cross-check matrix remains incomplete. Same-Resource Job versus Direct Operations contention and overlapping multi-Resource Operations acquisition are covered by the existing real-Core campaigns.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test --locked --features test-core-harness,device-agent-netns-tests --bin marron-core --no-run` | Passed without warnings from the new test. |
+| `cargo test --locked --bin marron-core` | Passed: 68 passed, 0 failed, 49 ignored. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed. |
+| `bash -n scripts/test-device-agent-operations.sh scripts/test-device-agent-netns.sh scripts/test-integration.sh scripts/test-core-processes.sh` | Passed. |
+| `git diff --check` | Passed. |
+| `bash scripts/test-device-agent-operations.sh` | Passed: 1 passed, 0 failed, 0 ignored; 230.61-second test body. |
+| `bash scripts/test-device-agent-netns.sh` | Passed all isolated Agent endpoint, identity, epoch, stale Generation, restart, lost-response, and unresolved-command checks. |
+| `bash scripts/test-integration.sh` | Passed all 35 configured disposable PostgreSQL integration cases. |
+| `bash scripts/test-core-processes.sh` | Passed end to end, including Maintenance scheduler / Protection retry, two-Core Job contention, Job / Direct Operations fencing, and Job / Direct Apply / Verify / Rollback crash recovery. An initial run timed out in the existing distinct-Job contention case. A fresh full run passed that case and the complete script. |
+
+Remaining production release gates include the complete Handler stage-by-stage process-stop / authorization / Generation matrix, other Maintenance start / resume / end commit boundaries, other Direct Operations Resolution decisions and Outbox commit points, a reviewed operator procedure for lost / corrupt Agent ledgers and unresolved physical replacement, broader partial multi-Resource / multi-action Apply and Indeterminate Rollback, and sustained database / clock / failover / external-writer stress. Both mutation gates remain default-off. Human Approval and exact Plan Digest binding remain mandatory. Unknown outcomes remain Indeterminate without automatic replay or owner release. Production release remains **Blocked**.
