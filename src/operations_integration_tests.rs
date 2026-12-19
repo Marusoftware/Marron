@@ -13473,6 +13473,19 @@ async fn create_device_agent_mtu_job(
     plan_id: Uuid,
     digest: &str,
 ) -> (Uuid, Uuid, Uuid) {
+    let (work_plan_id, task_id, task_version) =
+        create_device_agent_mtu_work_plan(core_url, owner, resource_id, plan_id, digest).await;
+    let job_id = enqueue_device_agent_mtu_job(core_url, owner, task_id, task_version);
+    (job_id, work_plan_id, task_id)
+}
+
+async fn create_device_agent_mtu_work_plan(
+    core_url: &str,
+    owner: &Identity,
+    resource_id: Uuid,
+    plan_id: Uuid,
+    digest: &str,
+) -> (Uuid, Uuid, i64) {
     let (status, work_plan) = core_process_http_post(
         core_url,
         "/api/v1/work-plans",
@@ -13525,15 +13538,26 @@ async fn create_device_agent_mtu_job(
         &json!({"expected_version":planned["version"],"reason":"execute approved MTU mutation through the production handler"}),
     );
     assert_eq!(status, 200, "start MTU WorkPlan: {started}");
+    let task_version = task["version"]
+        .as_i64()
+        .expect("created MTU Task returns an integer version");
+    (work_plan_id, task_id, task_version)
+}
+
+fn enqueue_device_agent_mtu_job(
+    core_url: &str,
+    owner: &Identity,
+    task_id: Uuid,
+    task_version: i64,
+) -> Uuid {
     let (status, enqueued) = core_process_http_post(
         core_url,
         &format!("/api/v1/work-plan-tasks/{task_id}/jobs"),
         &owner.token,
-        &json!({"expected_version":task["version"]}),
+        &json!({"expected_version":task_version}),
     );
     assert_eq!(status, 202, "enqueue MTU WorkPlan Job: {enqueued}");
-    let job_id = Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap();
-    (job_id, work_plan_id, task_id)
+    Uuid::parse_str(enqueued["job_id"].as_str().unwrap()).unwrap()
 }
 
 async fn wait_device_agent_mtu_job(
@@ -14105,6 +14129,120 @@ async fn phase3_d2_full_core_device_agent_operations() {
     .await
     .expect("restore requester Apply Policy for later real-Agent scenarios");
 
+    // Disable the immutable requester in the same transaction that inserts
+    // the matching Job. The worker cannot observe the queued Job until this
+    // transaction commits, so it deterministically sees the disabled
+    // Principal before the production Handler reaches Operations handoff.
+    let (disabled_principal_plan, disabled_principal_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &mtu_specs,
+        "Reject MTU Job after requester Principal disablement",
+        1424,
+    )
+    .await;
+    let (disabled_principal_work_plan, disabled_principal_task, disabled_principal_task_version) =
+        create_device_agent_mtu_work_plan(
+            &core_a.url,
+            &owner,
+            mtu_specs[0].0,
+            disabled_principal_plan,
+            &disabled_principal_digest,
+        )
+        .await;
+    let trigger_suffix = Uuid::new_v4().simple().to_string();
+    let trigger_function = format!("marron_test_disable_requester_{trigger_suffix}");
+    let trigger_name = format!("marron_test_disable_requester_job_{trigger_suffix}");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE FUNCTION {trigger_function}() RETURNS trigger LANGUAGE plpgsql AS $function$ \
+             BEGIN \
+               IF NEW.kind = 'resource.interface.mtu.set' AND NEW.payload->>'task_id' = '{disabled_principal_task}' THEN \
+                 UPDATE local_users SET disabled_at=COALESCE(disabled_at,clock_timestamp()) WHERE principal_id='{owner_principal}'; \
+               END IF; \
+               RETURN NEW; \
+             END; \
+             $function$",
+            owner_principal = owner.principal_id,
+        ),
+    ))
+    .await
+    .expect("install test-only transactional requester disable trigger");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!(
+            "CREATE TRIGGER {trigger_name} AFTER INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION {trigger_function}()"
+        ),
+    ))
+    .await
+    .expect("attach requester disable trigger to Job insertion");
+    let disabled_principal_job = enqueue_device_agent_mtu_job(
+        &core_a.url,
+        &owner,
+        disabled_principal_task,
+        disabled_principal_task_version,
+    );
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP TRIGGER {trigger_name} ON jobs"),
+    ))
+    .await
+    .expect("remove requester disable trigger after its targeted Job insert");
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("DROP FUNCTION {trigger_function}()"),
+    ))
+    .await
+    .expect("remove requester disable trigger function");
+    let disabled_before_worker: Option<chrono::DateTime<Utc>> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT disabled_at FROM local_users WHERE principal_id=$1",
+            vec![owner.principal_id.into()],
+        ))
+        .await
+        .expect("verify requester was disabled before queued Job became visible")
+        .expect("requester Local User remains available")
+        .try_get_by("disabled_at")
+        .expect("decode pre-worker requester disabled_at");
+    assert!(disabled_before_worker.is_some());
+    let (disabled_principal_status, _, disabled_principal_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, disabled_principal_job).await;
+    assert_eq!(disabled_principal_status, "failed");
+    assert_eq!(disabled_principal_task_status, "failed");
+    assert_device_agent_mtu_job_rejected_before_operations(
+        &db,
+        owner.tenant_id,
+        disabled_principal_job,
+        disabled_principal_work_plan,
+        disabled_principal_task,
+        &mtu_specs[0].1,
+        1423,
+    )
+    .await;
+    let requester_disabled_at: Option<chrono::DateTime<Utc>> = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT disabled_at FROM local_users WHERE principal_id=$1",
+            vec![owner.principal_id.into()],
+        ))
+        .await
+        .expect("inspect requester Principal disablement")
+        .expect("requester Local User remains available")
+        .try_get_by("disabled_at")
+        .expect("decode requester Principal disabled_at");
+    assert!(requester_disabled_at.is_some());
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE local_users SET disabled_at=NULL WHERE principal_id=$1",
+        vec![owner.principal_id.into()],
+    ))
+    .await
+    .expect("restore requester Principal after its disabled-state rejection test");
+
     let (missing_enrollment_plan, missing_enrollment_digest) = create_device_agent_operation_plan(
         &db,
         &core_a.url,
@@ -14206,7 +14344,7 @@ async fn phase3_d2_full_core_device_agent_operations() {
             .expect("decode interface after missing enrollment rejection");
     assert_eq!(enrollment_failure_interface[0]["mtu"], 1423);
     eprintln!(
-        "Production MTU Handler admission evidence: stale Plan digest, missing human Approval, revoked Discovery Authorization, and revoked requester Apply Policy were rejected before Operations handoff; missing Agent enrollment failed before external start and dispatch."
+        "Production MTU Handler admission evidence: stale Plan digest, missing human Approval, revoked Discovery Authorization, revoked requester Apply Policy, and disabled requester Principal were rejected before Operations handoff; missing Agent enrollment failed before external start and dispatch."
     );
 
     // Live partial Apply: one Agent dies after the iproute2 write, its restart
