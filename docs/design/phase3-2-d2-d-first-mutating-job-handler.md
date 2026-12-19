@@ -3,7 +3,7 @@
 **Date:** 2026-12-19
 **Branch:** codex/phase3-2-d2-release-gate
 **PR:** #14 (Open / Draft)
-**Status:** The typed MTU Job Handler and its guarded compensation path are implemented. The disposable PostgreSQL / isolated real-Agent campaign passed on 2026-12-19 with normal Apply / Verify, known Verify-mismatch compensation, and preflight rejection of a stale Plan digest, missing human Approval, and revoked Discovery Authorization. Rejected preflight Jobs create no Resource owner, Operation Run, or Agent command, and leave the interface unchanged. The compensation case verifies restoration of the saved MTU, the Apply / Verify / Rollback Run sequence, durable Agent Apply / Rollback command results, terminal failed Job / Task projection, the compensation proof in the Job Outbox event, and release of the complete Resource owner set. Focused Rust tests, the normal Core test binary, Clippy, feature-enabled target checks, and the full PostgreSQL integration script also passed. Production release remains **Blocked** while the broader multi-Core and Handler failure / authorization matrices remain open.
+**Status:** The typed MTU Job Handler and its guarded compensation path are implemented. The 2026-12-19 disposable PostgreSQL / isolated real-Agent campaign passed normal Apply / Verify, known Verify-mismatch compensation, preflight rejection of a stale Plan digest, missing human Approval, revoked Discovery Authorization, and revoked requester `operations:apply` Policy. It also verified that a missing Agent enrollment fails before the external-start marker and command dispatch. Preflight-rejected Jobs create no Operation Run or Agent command and retain no Resource owner. The missing-enrollment Run is durably marked failed before external start, sends no command, and releases the Resource owner. The compensation case verifies restoration of the saved MTU, the Apply / Verify / Rollback Run sequence, durable Agent Apply / Rollback command results, terminal failed Job / Task projection, the compensation proof in the Job Outbox event, and release of the complete Resource owner set. Focused Rust tests, the normal Core test binary, Clippy, feature-enabled target checks, and the full PostgreSQL integration script also passed. Production release remains **Blocked** while the broader multi-Core and Handler failure / authorization matrices remain open.
 
 **Parent:** [Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md)
 **Handoff:** [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
@@ -106,7 +106,7 @@ The new Handler compensation case deliberately changes the isolated interface MT
 
 The test fixture uses a private, one-shot `ip` wrapper for the enrolled test Agent. It performs the actual `ip link set` requested by the signed Agent operation, then injects a single state change before the read-only Verify. The rollback command is dispatched through the same real Agent and restores the saved pre-change state. The fixture is restricted to the temporary network namespace.
 
-### Production Handler admission preflight — 2026-12-19
+### Production Handler admission and enrollment checks — 2026-12-19
 
 The same isolated real-Agent campaign now submits three invalid MTU WorkPlan Jobs against a Resource whose interface is already at MTU 1423:
 
@@ -115,13 +115,16 @@ The same isolated real-Agent campaign now submits three invalid MTU WorkPlan Job
 | Task carries a stale Plan digest | Job / Task fail before reservation. |
 | The Plan's human Approval is removed | Job / Task fail before reservation. |
 | The Plan-bound Discovery Authorization is disabled | Job / Task fail before reservation. |
+| The requester's `operations:apply` Policy grant is revoked after Plan Approval | Operations rejects the immutable requester before the Job-to-Run handoff. |
 
-For every case, PostgreSQL confirms one NonReplayable failed Attempt, a terminal failed Task projection, zero Job Resource owners, zero Operation Runs, and zero Agent command rows. The isolated interface remains at MTU 1423. The test therefore verifies that these invalidations cannot reach the Device Agent.
+For every preflight case, PostgreSQL confirms one NonReplayable failed Attempt, a terminal failed Task projection, zero Job Resource owners, zero Operation Runs, and zero Agent command rows. The isolated interface remains at MTU 1423. The test therefore verifies that these invalidations cannot reach the Device Agent.
+
+The same campaign removes the selected Resource's protected Core Agent enrollment file before enqueuing another approved MTU Job. The Handler validates the Plan and reaches the Operations Apply phase, but the Resource-scoped Adapter capability check fails because no enrolled Agent is available. PostgreSQL confirms one failed Apply Run with `external_started_at IS NULL`, zero Agent command rows, and zero remaining Resource owners. The isolated interface remains at MTU 1423. The enrollment file is restored before the test continues.
 
 ## 8. Remaining release gates
 
 - Exercise production Handler interruption before reservation, after reservation / before handoff, after handoff, before Agent dispatch, after Agent acceptance / write, lost response, Apply result persistence, Verify, Rollback, and Job / Task completion. The broad process-crash campaign currently uses the test-only synthetic handler and does not replace this matrix.
-- Extend Handler-specific admission tests for changed requester Policy / Principal state, missing Agent enrollment, identity / epoch mismatch, old generation, and Job / direct Operations contention. The real-Agent preflight campaign now covers a stale Plan digest, missing human Approval, and revoked Discovery Authorization. Shared Operations boundaries have existing coverage, while the full Handler-specific cross-product remains incomplete.
+- Extend Handler-specific admission tests for changed requester Policy / Principal state, Agent identity / epoch mismatch, old generation, and Job / direct Operations contention. The real-Agent campaign now covers stale Plan digest, missing human Approval, revoked Discovery Authorization, revoked requester `operations:apply` Policy, and missing Agent enrollment. Requester Principal disablement and the Agent identity / epoch / generation combinations remain unverified through the production Handler. Shared Operations boundaries have existing coverage, while the full Handler-specific cross-product remains incomplete.
 - Run focused PostgreSQL and two-Core Recovery / contention campaigns against the production Handler, including the remaining pre-/post-effect crash and peer-Core cases.
 - Keep Agent-bypass writers, lost / corrupt Agent ledger recovery, external configuration managers, and broader Apply / Rollback actions as deployment risks.
 

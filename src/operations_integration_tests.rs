@@ -14038,8 +14038,175 @@ async fn phase3_d2_full_core_device_agent_operations() {
         1423,
     )
     .await;
+
+    let (revoked_policy_plan, revoked_policy_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &mtu_specs,
+        "Reject MTU Job after requester Apply Policy revocation",
+        1424,
+    )
+    .await;
+    let apply_policy_rule: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND resource_id IS NULL AND action='operations:apply' AND effect='allow' ORDER BY created_at LIMIT 1",
+            vec![owner.tenant_id.into(), owner.principal_id.into()],
+        ))
+        .await
+        .expect("find the requester's global Apply Policy grant")
+        .expect("requester Apply Policy grant exists")
+        .try_get_by("id")
+        .expect("decode requester Apply Policy rule ID");
+    let revoked_policy = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM policy_rules WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), apply_policy_rule.into()],
+        ))
+        .await
+        .expect("revoke requester Apply Policy after Plan Approval");
+    assert_eq!(revoked_policy.rows_affected(), 1);
+    let (revoked_policy_job, revoked_policy_work_plan, revoked_policy_task) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            mtu_specs[0].0,
+            revoked_policy_plan,
+            &revoked_policy_digest,
+        )
+        .await;
+    let (revoked_policy_status, _, revoked_policy_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, revoked_policy_job).await;
+    assert_eq!(revoked_policy_status, "failed");
+    assert_eq!(revoked_policy_task_status, "failed");
+    assert_device_agent_mtu_job_rejected_before_operations(
+        &db,
+        owner.tenant_id,
+        revoked_policy_job,
+        revoked_policy_work_plan,
+        revoked_policy_task,
+        &mtu_specs[0].1,
+        1423,
+    )
+    .await;
+    auth::create_policy_rule(
+        &db,
+        owner.tenant_id,
+        CreatePolicyRule {
+            principal_id: owner.principal_id,
+            resource_id: None,
+            action: "operations:apply".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("restore requester Apply Policy for later real-Agent scenarios");
+
+    let (missing_enrollment_plan, missing_enrollment_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &mtu_specs,
+        "Reject MTU Job when Agent enrollment is missing",
+        1424,
+    )
+    .await;
+    let enrollment_path = config_directory.join(format!("{}.json", mtu_specs[0].0));
+    let disabled_enrollment_path =
+        config_directory.join(format!("{}.json.disabled", mtu_specs[0].0));
+    fs::rename(&enrollment_path, &disabled_enrollment_path)
+        .expect("temporarily remove the Resource's Core Agent enrollment");
+    let (missing_enrollment_job, _missing_enrollment_work_plan, _missing_enrollment_task) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            mtu_specs[0].0,
+            missing_enrollment_plan,
+            &missing_enrollment_digest,
+        )
+        .await;
+    let (missing_enrollment_status, _, missing_enrollment_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, missing_enrollment_job).await;
+    fs::rename(&disabled_enrollment_path, &enrollment_path)
+        .expect("restore the Resource's Core Agent enrollment after rejection");
+    assert_eq!(missing_enrollment_status, "failed");
+    assert_eq!(missing_enrollment_task_status, "failed");
+    let missing_enrollment_evidence = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.retry_safety,job.attempts,task.status AS task_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id)::bigint AS remaining_owners, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS operation_runs, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='apply' AND run.status='failed' AND run.external_started_at IS NULL)::bigint AS safely_failed_runs, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS agent_commands \
+             FROM jobs job JOIN work_plan_task_jobs link ON link.tenant_id=job.tenant_id AND link.job_id=job.id \
+             JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id AND task.id=link.task_id \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), missing_enrollment_job.into()],
+        ))
+        .await
+        .expect("inspect missing-Agent-enrollment Job outcome")
+        .expect("missing-Agent-enrollment Job evidence exists");
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<String, _>("retry_safety")
+            .unwrap(),
+        "non_replayable"
+    );
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<i16, _>("attempts")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<String, _>("task_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<i64, _>("remaining_owners")
+            .unwrap(),
+        0,
+        "known pre-dispatch enrollment failure releases the Resource owner"
+    );
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<i64, _>("operation_runs")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<i64, _>("safely_failed_runs")
+            .unwrap(),
+        1,
+        "missing enrollment fails before the external-start marker"
+    );
+    assert_eq!(
+        missing_enrollment_evidence
+            .try_get_by::<i64, _>("agent_commands")
+            .unwrap(),
+        0,
+        "missing enrollment sends no Agent command"
+    );
+    let enrollment_failure_interface = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", &mtu_specs[0].1])
+        .output()
+        .expect("inspect interface after missing enrollment rejection");
+    assert!(enrollment_failure_interface.status.success());
+    let enrollment_failure_interface: Value =
+        serde_json::from_slice(&enrollment_failure_interface.stdout)
+            .expect("decode interface after missing enrollment rejection");
+    assert_eq!(enrollment_failure_interface[0]["mtu"], 1423);
     eprintln!(
-        "Production MTU Handler preflight evidence: stale Plan digest, missing human Approval, and revoked Discovery Authorization were rejected before reservation or Agent dispatch."
+        "Production MTU Handler admission evidence: stale Plan digest, missing human Approval, revoked Discovery Authorization, and revoked requester Apply Policy were rejected before Operations handoff; missing Agent enrollment failed before external start and dispatch."
     );
 
     // Live partial Apply: one Agent dies after the iproute2 write, its restart
