@@ -562,3 +562,49 @@ The Job, Rollback Run, Rollback Device command, and Resource owner remained Inde
 - Sustained database failover / latency, host clock changes, and external writers that bypass the Agent remain deployment stress / threat-model gaps.
 
 Both `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS` and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remain default-off. Human Approval and Plan Digest binding remain required. Uncertain effects remain Indeterminate without automatic replay or owner release. D.2-D development can continue, while the production release gate remains **Blocked**.
+
+## 14. Production Handler contention and Agent recovery refusal — 2026-12-19
+
+The latest `bash scripts/test-device-agent-operations.sh` campaign passed (`1 passed; 0 failed; 0 ignored`; 90.98-second test body). It used disposable PostgreSQL 18, two Core processes, real Resource-bound Device Agents, and dummy interfaces inside a temporary user / network namespace. No deployment database or physical host interface was used.
+
+### Production Handler versus Direct Operations
+
+An approved Direct Operations Plan on Core B targeted the same Resource as a production MTU WorkPlan Job on Core A. The Job had crossed the atomic Job-to-Run handoff and its real Agent had completed the device write before the competing Apply was submitted. Core B returned HTTP 409. PostgreSQL confirmed zero Operation Runs and zero Device command rows for the losing Plan, while the Job's Resource owner remained present. This verifies live two-Core Job / Direct Operations exclusion on the production Handler path.
+
+### Device Identity / Epoch and replacement refusal
+
+After a real post-write response loss had been recovered to Indeterminate, the test attempted to provision a new Agent Identity / Epoch against the existing SQLite path. Provisioning refused to overwrite the old database, and opening it with the replacement identity returned `enrollment_mismatch`.
+
+The Core-side enrollment JSON was then changed temporarily to a mismatched Device Identity and, separately, a mismatched Device Epoch. Authenticated human Resolution was rejected for each mismatch. The original protected enrollment record was restored after these checks.
+
+### Missing and corrupt Agent ledger
+
+The test stopped the Agent, moved the durable SQLite ledger and any WAL / SHM files aside, and verified that Agent startup failed closed and human Resolution was rejected. It restored the original ledger, then repeated the check with a corrupt file at the expected path. Startup and Resolution again failed closed. The original database and sidecar files were restored, the Agent restarted, and its interrupted command remained `unknown`.
+
+After each refusal, PostgreSQL continued to show the Job and Operation Run as Indeterminate and retained the Resource owner with an infinite expiry. The subsequent human Resolution was accepted only after restoring the original enrollment and ledger. It reconciled the existing unknown command, completed the Job / Run, and released the Resource owner. These tests prove fail-closed behavior and owner retention. They do not implement a safe automated repair for a lost or corrupt ledger.
+
+### Verification results
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all` | Passed |
+| `cargo test --locked --features test-core-harness,device-agent-netns-tests --bin marron-core --no-run` | Passed |
+| `cargo test --locked --bin marron-core` | Passed: 68 passed, 0 failed, 48 ignored. |
+| `bash scripts/test-device-agent-operations.sh` | Passed: 1 passed, 0 failed, 0 ignored; 90.98-second test body. |
+| `bash scripts/test-device-agent-netns.sh` | Passed all isolated Agent endpoint checks, including stale Generation and signed Device Identity / Epoch rejection. |
+| `bash scripts/test-integration.sh` | Passed all 35 configured disposable PostgreSQL integration cases. |
+| `bash scripts/test-core-processes.sh` | Passed two-Core process stop / peer-Recovery cases for Job and Direct Operations Apply / Verify / Rollback boundaries. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed. |
+| `bash -n scripts/test-device-agent-operations.sh scripts/test-device-agent-netns.sh scripts/test-integration.sh scripts/test-core-processes.sh` | Passed |
+| `git diff --check` | Passed |
+
+### Remaining production release gates
+
+- The production Handler interruption matrix is still incomplete across pre-reservation, reservation, handoff, pre-dispatch, Agent acceptance, result persistence, Verify, Rollback, and final Job / Task completion. The current real-Agent Handler campaign proves post-write response loss and Indeterminate Rollback, alongside the existing successful execution and compensation paths.
+- Maintenance scheduled-start / assignee confirmation / Protection and Core-stop combinations remain incomplete.
+- Direct Operations physical Core-stop during Resolution / Audit / Outbox commit boundaries and the remaining decision / SQL boundary matrix remain incomplete.
+- A reviewed operator procedure for recovering or replacing an Agent with an unresolved command after lost / corrupt ledger state remains unavailable. Keep ownership Indeterminate and refuse automatic replacement or reconstruction.
+- Partial multi-Resource / multi-action Apply and Indeterminate Rollback remain outside the current single-Resource MTU Handler. Broader Rollback actions remain unsupported unless explicitly advertised and verified.
+- Sustained database failover / latency, host clock changes, and external writers that bypass the Agent remain deployment stress / threat-model gaps.
+
+Both `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS` and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remain default-off. Human Approval and exact Plan Digest binding remain required. Uncertain effects remain Indeterminate without automatic replay or owner release. D.2-D development can continue, while the production release gate remains **Blocked**.

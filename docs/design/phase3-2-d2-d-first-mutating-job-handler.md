@@ -3,7 +3,7 @@
 **Date:** 2026-12-19
 **Branch:** codex/phase3-2-d2-release-gate
 **PR:** #14 (Open / Draft)
-**Status:** The typed MTU Job Handler and its guarded compensation path are implemented. The 2026-12-19 disposable PostgreSQL / isolated real-Agent campaign passed normal Apply / Verify, known Verify-mismatch compensation, preflight rejection of a stale Plan digest, missing human Approval, revoked Discovery Authorization, revoked requester `operations:apply` Policy, and a disabled requester Principal. It also verified that a missing Agent enrollment fails before the external-start marker and command dispatch. Preflight-rejected Jobs create no Operation Run or Agent command and retain no Resource owner. The missing-enrollment Run is durably marked failed before external start, sends no command, and releases the Resource owner. The compensation case verifies restoration of the saved MTU, the Apply / Verify / Rollback Run sequence, durable Agent Apply / Rollback command results, terminal failed Job / Task projection, the compensation proof in the Job Outbox event, and release of the complete Resource owner set. The latest 86.41-second real-Agent campaign passed all production Handler admission, normal execution, compensation, and existing Resolution / Recovery cases. Production release remains **Blocked** while the broader multi-Core and Handler failure / authorization matrices remain open.
+**Status:** The typed MTU Job Handler and its guarded compensation path are implemented. The latest 2026-12-19 disposable PostgreSQL / two-Core / isolated real-Agent campaign passed normal Apply / Verify, known Verify-mismatch compensation, admission rejection for stale Plan digest, missing human Approval, revoked Discovery Authorization, revoked requester `operations:apply` Policy, disabled requester Principal, and missing Agent enrollment. It also passed production Handler response-loss Recovery, Indeterminate Rollback with human reconciliation, Job-versus-Direct-Operations Resource contention, and fail-closed recovery checks for mismatched Device Identity / Epoch, replacement against an unresolved ledger, unavailable ledger, and corrupt ledger. Those refusal cases preserved the Indeterminate Job / Run and Resource owner until the original ledger was restored and an authenticated human Resolution was submitted. Production release remains **Blocked** because the complete Handler interruption matrix, remaining Maintenance / Direct Operations Resolution boundaries, broader multi-action recovery, and infrastructure stress are open.
 
 **Parent:** [Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md)
 **Handoff:** [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
@@ -125,9 +125,11 @@ The same campaign removes the selected Resource's protected Core Agent enrollmen
 ## 8. Remaining release gates
 
 - Exercise production Handler interruption before reservation, after reservation / before handoff, after handoff, before Agent dispatch, after Agent acceptance / write, lost response, Apply result persistence, Verify, Rollback, and Job / Task completion. The broad process-crash campaign currently uses the test-only synthetic handler and does not replace this matrix.
-- Extend Handler-specific admission tests for Agent identity / epoch mismatch, old generation, and Job / direct Operations contention. The real-Agent campaign now covers stale Plan digest, missing human Approval, revoked Discovery Authorization, revoked requester `operations:apply` Policy, disabled requester Principal, and missing Agent enrollment. Shared Operations boundaries have existing coverage, while the full Handler-specific cross-product remains incomplete.
-- Run focused PostgreSQL and two-Core Recovery / contention campaigns against the production Handler, including the remaining pre-/post-effect crash and peer-Core cases.
-- Keep Agent-bypass writers, lost / corrupt Agent ledger recovery, external configuration managers, and broader Apply / Rollback actions as deployment risks.
+- Complete the Handler-specific stale Generation / enrollment mismatch matrix at the mutation dispatch boundary. Agent endpoint tests cover signed Identity / Epoch mismatch and stale Generation rejection. The production Handler campaign now verifies Core Recovery refusal when the enrolled Identity / Epoch changes and verifies Job-versus-Direct-Operations contention while the Handler owns the Resource.
+- Exercise the remaining Maintenance scheduled-start / assignee / Protection process-stop combinations and Direct Operations physical Core-stop during Resolution / Audit / Outbox commit boundaries.
+- Define a separately reviewed operator recovery procedure for lost / corrupt Agent ledgers, older SQLite backup restoration, and physical replacement while commands are unresolved. Current tests prove that missing / corrupt ledgers and replacement Identity / Epoch are refused and retain Indeterminate ownership. They do not implement automated ledger reconstruction or safe physical replacement recovery.
+- Verify partial multi-Resource / multi-action Apply and Indeterminate Rollback recovery before any broader mutating Handler or action is supported. The current production MTU Handler remains limited to one Resource.
+- Complete sustained database failover / latency, host clock-change, and external-writer threat-model testing.
 
 Until these gates are closed, this is a first supported development path, not authorization for production rollout.
 
@@ -160,3 +162,38 @@ The Handler remains `NonReplayable`. Agent restart converts an interrupted comma
 The focused run `bash scripts/test-device-agent-operations.sh` passed with `1 passed; 0 failed; 0 ignored` (90.16-second test body). The separate `bash scripts/test-device-agent-netns.sh` endpoint campaign passed, including signed Identity / Epoch mismatch rejection. `cargo fmt --all -- --check`, test-harness compilation with `--features test-core-harness,device-agent-netns-tests`, and `git diff --check` passed.
 
 Still open are the complete production Handler stage-by-stage process-stop / persistence matrix, Maintenance scheduled-start / assignee / Protection crash combinations, Direct Operations physical Core-stop during Resolution, unresolved-command Agent replacement or lost / corrupt ledger recovery, partial multi-Resource / multi-action Apply and Rollback, and sustained database / clock / failover stress. Both `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS` and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remain default-off. Human Approval and Plan Digest binding remain mandatory. Production release remains **Blocked**.
+
+## 10. Recovery refusal and live Job / Direct Operations contention — 2026-12-19
+
+The latest `bash scripts/test-device-agent-operations.sh` campaign passed (`1 passed; 0 failed; 0 ignored`; 90.98-second test body) using disposable PostgreSQL 18, two Core processes, real Resource-bound Device Agents, and dummy interfaces in a temporary user / network namespace.
+
+### Production Handler versus Direct Operations
+
+The test prepared an approved Direct Operations Plan on Core B for the same Resource targeted by a production MTU WorkPlan Job on Core A. After the Job had crossed the Job-to-Run handoff and the real Agent had performed the device write, Core B's competing Apply returned HTTP 409. PostgreSQL confirmed that the losing Plan had no Operation Run or Device command, while the Job retained its Resource owner. This adds a live production Handler contention case to the earlier synthetic-handler and Direct Operations concurrency coverage.
+
+### Identity, Epoch, replacement, and ledger refusal
+
+After the Agent response-loss case reached Indeterminate, the campaign tried to provision and open a replacement Agent with a new Device Identity / Epoch against the existing state-store path. Provisioning refused to overwrite the file, and opening the old ledger with the replacement enrollment returned `enrollment_mismatch`.
+
+The test then temporarily changed the Core-side protected enrollment record to a different Device Identity and, separately, a different Device Epoch. Human Resolution was rejected in both cases. The original enrollment record was restored before continuing.
+
+The same unresolved command was tested with the SQLite ledger unavailable and then with a corrupt replacement file. Agent startup failed closed, and human Resolution was rejected while each condition was present. The original database and any WAL / SHM files were preserved and restored. After restart, the original command remained `unknown`. PostgreSQL continued to show the Job and Run as Indeterminate with the Resource owner retained. Only the subsequent authenticated human Resolution against the restored enrollment and ledger completed the Run and released ownership.
+
+These tests verify refusal and fence retention. They do not provide an automated repair procedure for lost / corrupt state stores or physical device replacement with unresolved commands. Those remain operator recovery and production-release gates.
+
+### Verification results
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all` | Passed |
+| `cargo test --locked --features test-core-harness,device-agent-netns-tests --bin marron-core --no-run` | Passed |
+| `cargo test --locked --bin marron-core` | Passed: 68 passed, 0 failed, 48 ignored. |
+| `bash scripts/test-device-agent-operations.sh` | Passed: 1 passed, 0 failed, 0 ignored; 90.98-second test body. |
+| `bash scripts/test-device-agent-netns.sh` | Passed all isolated Agent endpoint checks, including stale Generation and signed Device Identity / Epoch rejection. |
+| `bash scripts/test-integration.sh` | Passed all 35 configured disposable PostgreSQL integration cases. |
+| `bash scripts/test-core-processes.sh` | Passed the two-Core process stop / peer-Recovery campaign, including Job and Direct Operations Apply / Verify / Rollback crash boundaries. |
+| `cargo clippy --all-targets --locked -- -D warnings` | Passed. |
+| `bash -n scripts/test-device-agent-operations.sh` | Passed |
+| `git diff --check` | Passed |
+
+The Agent endpoint's signed Identity / Epoch mismatch and stale Generation checks remain separately recorded in Section 9. This increment does not claim that every production Handler pre-dispatch / post-dispatch interruption boundary has been exercised. Both mutation gates remain default-off, the Handler remains `NonReplayable`, and human Approval / exact Plan Digest binding remain required. D.2-D development may continue, while production release remains **Blocked**.

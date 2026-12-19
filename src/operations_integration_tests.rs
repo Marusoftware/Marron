@@ -14161,6 +14161,19 @@ async fn phase3_d2_full_core_device_agent_operations() {
     )
     .await;
     let lost_response_specs = resource_specs[18..19].to_vec();
+    // Prepare a competing Direct Operations Plan before the WorkPlan Job
+    // acquires the Resource. Its Apply must lose against the production
+    // Handler's live Job-to-Operations owner on Core B.
+    let (competing_direct_plan_id, competing_direct_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_b.url,
+        &owner,
+        &approver,
+        &lost_response_specs,
+        "Direct Operations competing with production MTU Job",
+        1450,
+    )
+    .await;
     let (lost_response_plan_id, lost_response_plan_digest) = create_device_agent_operation_plan(
         &db,
         &core_a.url,
@@ -14191,6 +14204,54 @@ async fn phase3_d2_full_core_device_agent_operations() {
     assert!(
         !stopped_core_status.success(),
         "the enrolled Agent must stop Core A after the device write and before its response"
+    );
+    let (competing_apply_status, competing_apply_body) = core_process_http_post(
+        &core_b.url,
+        &format!("/api/v1/operations/plans/{competing_direct_plan_id}/apply"),
+        &owner.token,
+        &json!({"plan_digest":competing_direct_digest}),
+    );
+    assert_eq!(
+        competing_apply_status, 409,
+        "Direct Operations must conflict with the production WorkPlan Handler's Resource owner: {competing_apply_body}"
+    );
+    let competing_direct_counts = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT \
+                (SELECT count(*) FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2)::bigint AS runs, \
+                (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=$1 AND run.plan_id=$2)::bigint AS commands, \
+                (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$3 AND job_id=$4)::bigint AS job_owners",
+            vec![
+                owner.tenant_id.into(),
+                competing_direct_plan_id.into(),
+                (*lost_response_resource_id).into(),
+                lost_response_job_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect production Job versus Direct Operations contention")
+        .expect("production Job versus Direct Operations contention row");
+    assert_eq!(
+        competing_direct_counts
+            .try_get_by::<i64, _>("runs")
+            .unwrap(),
+        0,
+        "losing Direct Operations request creates no Run"
+    );
+    assert_eq!(
+        competing_direct_counts
+            .try_get_by::<i64, _>("commands")
+            .unwrap(),
+        0,
+        "losing Direct Operations request creates no Agent command"
+    );
+    assert_eq!(
+        competing_direct_counts
+            .try_get_by::<i64, _>("job_owners")
+            .unwrap(),
+        1,
+        "the production Job retains its Resource owner after the competing Apply is rejected"
     );
     let stopped_agent_status = lost_response_agent.process.kill_and_wait();
     assert!(
@@ -14416,6 +14477,229 @@ async fn phase3_d2_full_core_device_agent_operations() {
             "result":{"operation":"resource.interface.mtu.set","outcome":"human-confirmed-after-response-loss","resource_id":lost_response_resource_id,"mtu":1449}
         }
     });
+
+    // Preserve the original enrollment and reject every replacement shape
+    // while the command remains unresolved. A new identity / epoch cannot
+    // overwrite the old SQLite file or be opened against its metadata.
+    let stopped_for_enrollment_test = lost_response_agent.process.kill_and_wait();
+    assert!(
+        !stopped_for_enrollment_test.success(),
+        "stop the Agent before checking replacement against its existing ledger"
+    );
+    let mut replacement_identity_config = lost_response_agent.config.clone();
+    replacement_identity_config.device_identity = Uuid::new_v4();
+    replacement_identity_config.device_epoch = Uuid::new_v4();
+    let replacement_provision_error = DeviceAgent::provision(replacement_identity_config.clone())
+        .await
+        .expect_err("an unresolved Agent ledger cannot be overwritten by replacement enrollment");
+    assert!(
+        replacement_provision_error.contains("could not create Agent database"),
+        "unresolved Agent database remains protected against replacement: {replacement_provision_error}"
+    );
+    let replacement_open_error = match DeviceAgent::open(replacement_identity_config).await {
+        Ok(_) => panic!("an unresolved Agent ledger must reject replacement identity / epoch"),
+        Err(error) => error,
+    };
+    assert!(
+        replacement_open_error
+            .to_string()
+            .contains("enrollment_mismatch"),
+        "unresolved Agent ledger rejects replacement identity / epoch: {replacement_open_error}"
+    );
+
+    let enrollment_config_path = config_directory.join(format!("{lost_response_resource_id}.json"));
+    let original_enrollment_config = fs::read(&enrollment_config_path)
+        .expect("preserve original Core enrollment while testing mismatch rejection");
+    let mut mismatched_enrollment: Value = serde_json::from_slice(&original_enrollment_config)
+        .expect("decode original Core Agent enrollment");
+    mismatched_enrollment["device_identity"] = json!(Uuid::new_v4());
+    fs::write(
+        &enrollment_config_path,
+        serde_json::to_vec(&mismatched_enrollment)
+            .expect("encode mismatched Device Identity enrollment"),
+    )
+    .expect("install temporary mismatched Device Identity enrollment");
+    let (identity_resolution_status, identity_resolution_body) = core_process_http_post(
+        &core_b.url,
+        &lost_response_resolution_path,
+        &owner.token,
+        &lost_response_resolution_payload,
+    );
+    assert_eq!(
+        identity_resolution_status, 400,
+        "Core must reject human Resolution against a mismatched Device Identity: {identity_resolution_body}"
+    );
+    mismatched_enrollment["device_identity"] = json!(lost_response_agent.client.device_identity);
+    mismatched_enrollment["device_epoch"] = json!(Uuid::new_v4());
+    fs::write(
+        &enrollment_config_path,
+        serde_json::to_vec(&mismatched_enrollment)
+            .expect("encode mismatched Device Epoch enrollment"),
+    )
+    .expect("install temporary mismatched Device Epoch enrollment");
+    let (epoch_resolution_status, epoch_resolution_body) = core_process_http_post(
+        &core_b.url,
+        &lost_response_resolution_path,
+        &owner.token,
+        &lost_response_resolution_payload,
+    );
+    assert_eq!(
+        epoch_resolution_status, 400,
+        "Core must reject human Resolution against a mismatched Device Epoch: {epoch_resolution_body}"
+    );
+    fs::write(&enrollment_config_path, &original_enrollment_config)
+        .expect("restore original Core Agent enrollment after identity / epoch checks");
+
+    // Missing and corrupt local ledgers must block Agent startup and human
+    // Resolution. Keep the original files intact so the positive recovery
+    // below can prove that the same Unknown operation is still present.
+    let ledger_path = &lost_response_agent.config.database_path;
+    let ledger_wal_path = PathBuf::from(format!("{}-wal", ledger_path.display()));
+    let ledger_shm_path = PathBuf::from(format!("{}-shm", ledger_path.display()));
+    let missing_ledger_path = ledger_path.with_extension("sqlite.missing-test-backup");
+    let missing_wal_path = ledger_wal_path.with_extension("wal.missing-test-backup");
+    let missing_shm_path = ledger_shm_path.with_extension("shm.missing-test-backup");
+    fs::rename(ledger_path, &missing_ledger_path)
+        .expect("simulate unavailable Agent SQLite ledger without destroying test evidence");
+    if ledger_wal_path.exists() {
+        fs::rename(&ledger_wal_path, &missing_wal_path)
+            .expect("preserve Agent WAL while simulating ledger loss");
+    }
+    if ledger_shm_path.exists() {
+        fs::rename(&ledger_shm_path, &missing_shm_path)
+            .expect("preserve Agent shared-memory file while simulating ledger loss");
+    }
+    let missing_ledger_open_error =
+        match DeviceAgent::open(lost_response_agent.config.clone()).await {
+            Ok(_) => panic!("Agent must refuse to start when its durable ledger is missing"),
+            Err(error) => error,
+        };
+    assert!(
+        missing_ledger_open_error
+            .to_string()
+            .contains("state_store_unavailable"),
+        "missing Agent ledger is a startup failure: {missing_ledger_open_error}"
+    );
+    let (missing_ledger_resolution_status, missing_ledger_resolution_body) = core_process_http_post(
+        &core_b.url,
+        &lost_response_resolution_path,
+        &owner.token,
+        &lost_response_resolution_payload,
+    );
+    assert_eq!(
+        missing_ledger_resolution_status, 400,
+        "human Resolution must remain blocked while the Agent ledger is unavailable: {missing_ledger_resolution_body}"
+    );
+    fs::rename(&missing_ledger_path, ledger_path)
+        .expect("restore original Agent ledger after missing-ledger fail-closed check");
+    if missing_wal_path.exists() {
+        fs::rename(&missing_wal_path, &ledger_wal_path)
+            .expect("restore preserved Agent WAL after missing-ledger check");
+    }
+    if missing_shm_path.exists() {
+        fs::rename(&missing_shm_path, &ledger_shm_path)
+            .expect("restore preserved Agent shared-memory file after missing-ledger check");
+    }
+
+    let corrupt_ledger_path = ledger_path.with_extension("sqlite.corrupt-test-backup");
+    let corrupt_wal_path = ledger_wal_path.with_extension("wal.corrupt-test-backup");
+    let corrupt_shm_path = ledger_shm_path.with_extension("shm.corrupt-test-backup");
+    fs::rename(ledger_path, &corrupt_ledger_path)
+        .expect("preserve original Agent ledger before corruption test");
+    if ledger_wal_path.exists() {
+        fs::rename(&ledger_wal_path, &corrupt_wal_path)
+            .expect("preserve Agent WAL before corruption test");
+    }
+    if ledger_shm_path.exists() {
+        fs::rename(&ledger_shm_path, &corrupt_shm_path)
+            .expect("preserve Agent shared-memory file before corruption test");
+    }
+    device_operations_write_private(ledger_path, b"marron-corrupt-agent-ledger\n");
+    let corrupt_ledger_open_error =
+        match DeviceAgent::open(lost_response_agent.config.clone()).await {
+            Ok(_) => panic!("Agent must refuse to start with a corrupt durable ledger"),
+            Err(error) => error,
+        };
+    assert!(
+        corrupt_ledger_open_error
+            .to_string()
+            .contains("state_store_unavailable")
+            || corrupt_ledger_open_error
+                .to_string()
+                .contains("internal_error"),
+        "corrupt Agent ledger is a startup failure: {corrupt_ledger_open_error}"
+    );
+    let (corrupt_ledger_resolution_status, corrupt_ledger_resolution_body) = core_process_http_post(
+        &core_b.url,
+        &lost_response_resolution_path,
+        &owner.token,
+        &lost_response_resolution_payload,
+    );
+    assert_eq!(
+        corrupt_ledger_resolution_status, 400,
+        "human Resolution must remain blocked while the Agent ledger is corrupt: {corrupt_ledger_resolution_body}"
+    );
+    fs::remove_file(ledger_path).expect("remove corrupt test ledger file");
+    fs::rename(&corrupt_ledger_path, ledger_path)
+        .expect("restore original Agent ledger after corrupt-ledger fail-closed check");
+    if corrupt_wal_path.exists() {
+        fs::rename(&corrupt_wal_path, &ledger_wal_path)
+            .expect("restore preserved Agent WAL after corrupt-ledger check");
+    }
+    if corrupt_shm_path.exists() {
+        fs::rename(&corrupt_shm_path, &ledger_shm_path)
+            .expect("restore preserved Agent shared-memory file after corrupt-ledger check");
+    }
+    lost_response_agent.process = DeviceAgentOperationsAgent::spawn_process(
+        &lost_response_agent.config,
+        &lost_response_agent.log_path,
+    );
+    lost_response_agent.wait_ready().await;
+    let restored_ledger_result = device_agent::lookup_device_operation_status(
+        &lost_response_agent.client,
+        lost_response_operation_id,
+    )
+    .await
+    .expect("query restored durable Agent ledger before human Resolution")
+    .expect("restored Agent ledger retains the interrupted operation");
+    assert_eq!(restored_ledger_result.status, "unknown");
+
+    let retained_indeterminate_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,run.status AS run_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id AND owner.state='indeterminate' AND owner.lease_expires_at='infinity'::timestamptz)::bigint AS owners \
+             FROM jobs job JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.id=$3 \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                lost_response_job_id.into(),
+                lost_response_run_id.into(),
+            ],
+        ))
+        .await
+        .expect("verify fail-closed Agent recovery state")
+        .expect("Indeterminate Job / Run remains present");
+    assert_eq!(
+        retained_indeterminate_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        retained_indeterminate_state
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        retained_indeterminate_state
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        1,
+        "Agent identity mismatch, replacement, missing ledger, and corrupt ledger do not release the Resource owner"
+    );
+
     let (resolution_status, resolution_body) = core_process_http_post(
         &core_b.url,
         &lost_response_resolution_path,
