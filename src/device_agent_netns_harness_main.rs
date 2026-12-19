@@ -231,7 +231,68 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     if wrapper_log.lines().filter(|line| *line == expected).count() != 1 {
         return Err("duplicate / stale requests caused a second device command".into());
     }
-    println!("PASS: stale generations are rejected and duplicate operation IDs are idempotent");
+
+    let mut wrong_identity_client = spec_a.client.clone();
+    wrong_identity_client.device_identity = Uuid::new_v4();
+    let wrong_identity_command = command(&spec_a, 21, 1411);
+    let wrong_identity_operation_id = wrong_identity_command.envelope.operation_id;
+    let mut wrong_identity_command = wrong_identity_command;
+    wrong_identity_command.envelope.device_identity = wrong_identity_client.device_identity;
+    let identity_error =
+        match device_agent::submit_device_command(&wrong_identity_client, wrong_identity_command)
+            .await
+        {
+            Ok(_) => {
+                return Err(
+                    "Agent accepted a signed command for a different device identity".into(),
+                );
+            }
+            Err(error) => error,
+        };
+    if !identity_error.contains("HTTP 403") {
+        return Err(format!(
+            "wrong device identity was not rejected by the enrolled Agent: {identity_error}"
+        ));
+    }
+    if device_agent::lookup_device_operation_status(&spec_a.client, wrong_identity_operation_id)
+        .await?
+        .is_some()
+    {
+        return Err("wrong-identity command was persisted in the enrolled Agent ledger".into());
+    }
+
+    let mut wrong_epoch_client = spec_a.client.clone();
+    wrong_epoch_client.device_epoch = Uuid::new_v4();
+    let wrong_epoch_command = command(&spec_a, 21, 1412);
+    let wrong_epoch_operation_id = wrong_epoch_command.envelope.operation_id;
+    let mut wrong_epoch_command = wrong_epoch_command;
+    wrong_epoch_command.envelope.device_epoch = wrong_epoch_client.device_epoch;
+    let epoch_error =
+        match device_agent::submit_device_command(&wrong_epoch_client, wrong_epoch_command).await {
+            Ok(_) => {
+                return Err("Agent accepted a signed command for a different device epoch".into());
+            }
+            Err(error) => error,
+        };
+    if !epoch_error.contains("HTTP 403") {
+        return Err(format!(
+            "wrong device epoch was not rejected by the enrolled Agent: {epoch_error}"
+        ));
+    }
+    if device_agent::lookup_device_operation_status(&spec_a.client, wrong_epoch_operation_id)
+        .await?
+        .is_some()
+    {
+        return Err("wrong-epoch command was persisted in the enrolled Agent ledger".into());
+    }
+
+    let wrapper_log = fs::read_to_string(root.join("ip-command.log")).unwrap_or_default();
+    if wrapper_log.lines().filter(|line| *line == expected).count() != 1 {
+        return Err("identity / epoch mismatch caused an unexpected device command".into());
+    }
+    println!(
+        "PASS: duplicate and stale generations plus signed identity / epoch mismatches are rejected"
+    );
 
     set_ip_gate(&control_dir, "link set dev marron0 mtu 1300", "before")?;
     let lower = command(&spec_a, 21, 1300);

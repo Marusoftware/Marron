@@ -11879,6 +11879,10 @@ impl DeviceAgentOperationsChild {
             .expect("inspect isolated process")
     }
 
+    fn process_id(&self) -> u32 {
+        self.child.as_ref().expect("process is running").id()
+    }
+
     fn kill_and_wait(&mut self) -> std::process::ExitStatus {
         let mut child = self.child.take().expect("process is running");
         if child
@@ -11936,6 +11940,7 @@ struct DeviceAgentOperationsAgent {
 struct DeviceAgentOperationsAgentOptions {
     crash_on_command: bool,
     crash_before_command: bool,
+    kill_core_after_command_pid: Option<u32>,
     ip_binary_override: Option<PathBuf>,
 }
 
@@ -11993,6 +11998,34 @@ fn device_agent_mtu_verify_drift_wrapper(
     (wrapper, marker)
 }
 
+fn device_agent_mtu_drift_then_crash_rollback_wrapper(
+    root: &std::path::Path,
+    resource_id: Uuid,
+    interface: &str,
+    planned_mtu: u64,
+    drift_mtu: u64,
+    rollback_mtu: u64,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let directory = root.join(resource_id.to_string());
+    fs::create_dir_all(&directory).expect("create Indeterminate Rollback Agent directory");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+        .expect("protect Indeterminate Rollback Agent directory");
+
+    let wrapper = directory.join("ip-mtu-drift-crash-rollback-wrapper");
+    let drift_marker = directory.join("mtu-verify-drift-injected");
+    let rollback_marker = directory.join("mtu-rollback-applied-agent-stopped");
+    let quoted_interface = interface.replace('\'', "'\\''");
+    let quoted_drift_marker = drift_marker.display().to_string().replace('\'', "'\\''");
+    let quoted_rollback_marker = rollback_marker.display().to_string().replace('\'', "'\\''");
+    let script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\n/usr/sbin/ip \"$@\"\nif [[ \"$#\" -eq 6 && \"$1\" == link && \"$2\" == set && \"$3\" == dev && \"$4\" == '{quoted_interface}' && \"$5\" == mtu && \"$6\" == '{planned_mtu}' && ! -e '{quoted_drift_marker}' ]]; then\n/usr/sbin/ip link set dev '{quoted_interface}' mtu '{drift_mtu}'\nprintf '%s\\n' drift > '{quoted_drift_marker}'\nsync -f '{quoted_drift_marker}'\nelif [[ \"$#\" -eq 6 && \"$1\" == link && \"$2\" == set && \"$3\" == dev && \"$4\" == '{quoted_interface}' && \"$5\" == mtu && \"$6\" == '{rollback_mtu}' && -e '{quoted_drift_marker}' && ! -e '{quoted_rollback_marker}' ]]; then\nprintf '%s\\n' applied > '{quoted_rollback_marker}'\nsync -f '{quoted_rollback_marker}'\nkill -KILL \"$PPID\"\nfi\n"
+    );
+    fs::write(&wrapper, script).expect("write Indeterminate Rollback Agent wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
+        .expect("make Indeterminate Rollback Agent wrapper executable");
+    (wrapper, drift_marker, rollback_marker)
+}
+
 impl DeviceAgentOperationsAgent {
     async fn create(
         root: &std::path::Path,
@@ -12025,12 +12058,29 @@ impl DeviceAgentOperationsAgent {
         let device_epoch = Uuid::new_v4();
         let database_path = state_directory.join("agent.sqlite");
         let socket_path = socket_directory.join("agent.sock");
-        let crash_marker = options
-            .crash_on_command
-            .then(|| directory.join("agent-command-crash-checkpoint"));
-        let ip_binary = if let Some(marker) = crash_marker.as_ref() {
+        let crash_marker = (options.crash_on_command
+            || options.kill_core_after_command_pid.is_some())
+        .then(|| directory.join("agent-command-crash-checkpoint"));
+        let ip_binary = if let Some(core_pid) = options.kill_core_after_command_pid {
+            let wrapper = directory.join("ip-kill-core-after-command-wrapper");
+            let marker = crash_marker
+                .as_ref()
+                .expect("Core-stop Agent wrapper has a marker")
+                .display()
+                .to_string()
+                .replace('\'', "'\\''");
+            let release = directory.join("agent-command-release");
+            let release = release.display().to_string().replace('\'', "'\\''");
+            let script = format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\n/usr/sbin/ip \"$@\"\nprintf '%s\\n' applied > '{marker}'\nsync -f '{marker}'\nkill -KILL {core_pid}\nwhile [[ ! -e '{release}' ]]; do sleep 0.01; done\n"
+            );
+            fs::write(&wrapper, script).expect("write isolated Agent-to-Core crash wrapper");
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
+                .expect("make Agent-to-Core crash wrapper executable");
+            wrapper
+        } else if let Some(marker_path) = crash_marker.as_ref() {
             let wrapper = directory.join("ip-agent-crash-wrapper");
-            let marker = marker.display().to_string().replace('\'', "'\\''");
+            let marker = marker_path.display().to_string().replace('\'', "'\\''");
             let script = if options.crash_before_command {
                 format!(
                     "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' not-applied > '{marker}'\nsync -f '{marker}'\nkill -KILL \"$PPID\"\nexit 137\n"
@@ -12201,6 +12251,49 @@ impl DeviceAgentOperationsCore {
         root: &std::path::Path,
         enable_job_handler: bool,
     ) -> Self {
+        Self::start_with_mutating_job_handler(
+            database_url,
+            tenant_id,
+            resource_ids,
+            agent_config_directory,
+            port,
+            root,
+            enable_job_handler,
+            true,
+        )
+    }
+
+    fn start_recovery_peer(
+        database_url: &str,
+        tenant_id: Uuid,
+        resource_ids: &[Uuid],
+        agent_config_directory: &std::path::Path,
+        port: u16,
+        root: &std::path::Path,
+    ) -> Self {
+        Self::start_with_mutating_job_handler(
+            database_url,
+            tenant_id,
+            resource_ids,
+            agent_config_directory,
+            port,
+            root,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_mutating_job_handler(
+        database_url: &str,
+        tenant_id: Uuid,
+        resource_ids: &[Uuid],
+        agent_config_directory: &std::path::Path,
+        port: u16,
+        root: &std::path::Path,
+        enable_job_handler: bool,
+        enable_mutating_job_handler: bool,
+    ) -> Self {
         let url = format!("http://127.0.0.1:{port}");
         let log_path = root.join(format!("core-{port}.log"));
         let mut command = Command::new("target/debug/marron-core-test-harness");
@@ -12209,7 +12302,6 @@ impl DeviceAgentOperationsCore {
             .env("MARRON_LISTEN_ADDR", format!("127.0.0.1:{port}"))
             .env("MARRON_TEST_DEVICE_AGENT_ADAPTER", "enabled")
             .env("MARRON_ENABLE_DEVICE_AGENT_MUTATIONS", "1")
-            .env("MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS", "1")
             .env("MARRON_DEVICE_AGENT_CONFIG_DIR", agent_config_directory)
             .env("MARRON_LINUX_NATIVE_TENANT_ID", tenant_id.to_string())
             .env(
@@ -12221,6 +12313,9 @@ impl DeviceAgentOperationsCore {
                     .join(","),
             )
             .env("MARRON_LOG_LEVEL", "info");
+        if enable_mutating_job_handler {
+            command.env("MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS", "1");
+        }
         if enable_job_handler {
             command.env("MARRON_TEST_APPLY_JOB_HANDLER", "enabled");
         }
@@ -13757,6 +13852,11 @@ async fn phase3_d2_full_core_device_agent_operations() {
     // later, immediately before their own Preview / Apply campaign.
     resource_specs.push((Uuid::new_v4(), "marron16".into()));
     resource_specs.push((Uuid::new_v4(), "marronbr0".into()));
+    resource_specs.push((Uuid::new_v4(), "marroncrash".into()));
+    resource_specs.push((Uuid::new_v4(), "marron19".into()));
+    resource_specs.push((Uuid::new_v4(), "marron20".into()));
+    resource_specs.push((Uuid::new_v4(), "marron21".into()));
+    resource_specs.push((Uuid::new_v4(), "marronrollback".into()));
     let all_resource_ids = resource_specs
         .iter()
         .map(|(resource_id, _)| *resource_id)
@@ -13773,6 +13873,7 @@ async fn phase3_d2_full_core_device_agent_operations() {
                 DeviceAgentOperationsAgentOptions {
                     crash_on_command: matches!(index, 0 | 2 | 4 | 8 | 10 | 12 | 13 | 14 | 15),
                     crash_before_command: matches!(index, 10 | 12 | 13 | 14 | 15),
+                    kill_core_after_command_pid: None,
                     ip_binary_override: None,
                 },
             )
@@ -13800,17 +13901,624 @@ async fn phase3_d2_full_core_device_agent_operations() {
         &root,
         true,
     );
-    let mut core_b = DeviceAgentOperationsCore::start(
+    let mut core_b = DeviceAgentOperationsCore::start_recovery_peer(
         &database_url,
         owner.tenant_id,
         &all_resource_ids,
         &config_directory,
         port_b,
         &root,
-        false,
     );
     core_a.wait_ready().await;
     core_b.wait_ready().await;
+
+    // Exercise overlapping but non-identical multi-Resource sets across two
+    // independent production Core processes. Core A owns Resources 19 / 20
+    // while its real Agent command for Resource 20 is held at the device
+    // boundary. Core B then requests Resources 20 / 21 and must fail before
+    // creating a Run, command rows, or a partial owner on Resource 21.
+    for (_, interface) in &resource_specs[19..22] {
+        let created = Command::new("/usr/sbin/ip")
+            .args(["link", "add", interface, "type", "dummy"])
+            .status()
+            .expect("create isolated multi-Core contention dummy interface");
+        assert!(created.success(), "create {interface}");
+        let up = Command::new("/usr/sbin/ip")
+            .args(["link", "set", "dev", interface, "up"])
+            .status()
+            .expect("bring up isolated multi-Core contention interface");
+        assert!(up.success(), "bring up {interface}");
+    }
+    let (set_a_resource_id, set_a_interface) = &resource_specs[19];
+    let (shared_resource_id, shared_interface) = &resource_specs[20];
+    let (set_b_resource_id, set_b_interface) = &resource_specs[21];
+    let shared_agent_directory = root.join(shared_resource_id.to_string());
+    fs::create_dir_all(&shared_agent_directory)
+        .expect("create shared Resource Agent wrapper directory");
+    fs::set_permissions(&shared_agent_directory, fs::Permissions::from_mode(0o700))
+        .expect("protect shared Resource Agent wrapper directory");
+    let shared_command_entered = shared_agent_directory.join("multi-core-command-entered");
+    let shared_command_release = shared_agent_directory.join("multi-core-command-release");
+    let shared_ip_wrapper = shared_agent_directory.join("ip-multi-core-contention-wrapper");
+    let quoted_entered = shared_command_entered
+        .display()
+        .to_string()
+        .replace('\'', "'\\''");
+    let quoted_release = shared_command_release
+        .display()
+        .to_string()
+        .replace('\'', "'\\''");
+    let quoted_shared_interface = shared_interface.replace('\'', "'\\''");
+    let shared_wrapper_script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"$#\" -eq 6 && \"$1\" == link && \"$2\" == set && \"$3\" == dev && \"$4\" == '{quoted_shared_interface}' && \"$5\" == mtu && \"$6\" == 1460 && ! -e '{quoted_entered}' ]]; then\nprintf '%s\\n' entered > '{quoted_entered}'\nsync -f '{quoted_entered}'\nwhile [[ ! -e '{quoted_release}' ]]; do sleep 0.01; done\nfi\nexec /usr/sbin/ip \"$@\"\n"
+    );
+    fs::write(&shared_ip_wrapper, shared_wrapper_script)
+        .expect("write shared Resource Agent contention wrapper");
+    fs::set_permissions(&shared_ip_wrapper, fs::Permissions::from_mode(0o700))
+        .expect("make shared Resource Agent contention wrapper executable");
+    agents.push(
+        DeviceAgentOperationsAgent::create(
+            &root,
+            &config_directory,
+            owner.tenant_id,
+            *set_a_resource_id,
+            set_a_interface,
+            DeviceAgentOperationsAgentOptions::default(),
+        )
+        .await,
+    );
+    agents.push(
+        DeviceAgentOperationsAgent::create(
+            &root,
+            &config_directory,
+            owner.tenant_id,
+            *shared_resource_id,
+            shared_interface,
+            DeviceAgentOperationsAgentOptions {
+                ip_binary_override: Some(shared_ip_wrapper),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    agents.push(
+        DeviceAgentOperationsAgent::create(
+            &root,
+            &config_directory,
+            owner.tenant_id,
+            *set_b_resource_id,
+            set_b_interface,
+            DeviceAgentOperationsAgentOptions::default(),
+        )
+        .await,
+    );
+    let multi_core_set_a = vec![resource_specs[19].clone(), resource_specs[20].clone()];
+    let multi_core_set_b = vec![resource_specs[20].clone(), resource_specs[21].clone()];
+    let (multi_core_plan_a, multi_core_digest_a) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &multi_core_set_a,
+        "Core A multi-Resource overlapping acquisition",
+        1460,
+    )
+    .await;
+    let (multi_core_plan_b, multi_core_digest_b) = create_device_agent_operation_plan(
+        &db,
+        &core_b.url,
+        &owner,
+        &approver,
+        &multi_core_set_b,
+        "Core B multi-Resource overlapping acquisition",
+        1470,
+    )
+    .await;
+    let core_a_url = core_a.url.clone();
+    let owner_token = owner.token.clone();
+    let apply_plan_a_task = tokio::task::spawn_blocking(move || {
+        core_process_http_post(
+            &core_a_url,
+            &format!("/api/v1/operations/plans/{multi_core_plan_a}/apply"),
+            &owner_token,
+            &json!({"plan_digest":multi_core_digest_a}),
+        )
+    });
+    let shared_command_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !shared_command_entered.is_file() {
+        assert!(
+            core_a.process.process_alive() && core_b.process.process_alive(),
+            "a production Core exited while the overlapping-set command was starting"
+        );
+        assert!(
+            tokio::time::Instant::now() < shared_command_deadline,
+            "Core A did not reach the shared Resource Agent command boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let held_owner_rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT resource_id FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_plan_id=$2 AND owner_kind='operation' AND state='active' ORDER BY resource_id",
+            vec![owner.tenant_id.into(), multi_core_plan_a.into()],
+        ))
+        .await
+        .expect("inspect full Core A owner set while shared Agent command is held")
+        .into_iter()
+        .map(|row| row.try_get_by("resource_id").expect("read Core A owned Resource"))
+        .collect::<Vec<Uuid>>();
+    let mut expected_owner_rows = vec![*set_a_resource_id, *shared_resource_id];
+    expected_owner_rows.sort_unstable();
+    assert_eq!(held_owner_rows, expected_owner_rows);
+    let (core_b_overlap_status, core_b_overlap_body) = core_process_http_post(
+        &core_b.url,
+        &format!("/api/v1/operations/plans/{multi_core_plan_b}/apply"),
+        &owner.token,
+        &json!({"plan_digest":multi_core_digest_b}),
+    );
+    assert_eq!(
+        core_b_overlap_status, 409,
+        "Core B must reject its overlapping multi-Resource set before dispatch: {core_b_overlap_body}"
+    );
+    let rejected_overlap = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT \
+               (SELECT count(*) FROM operation_runs WHERE tenant_id=$1 AND plan_id=$2 AND execution_origin='direct')::bigint AS runs, \
+               (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE command.tenant_id=$1 AND run.plan_id=$2)::bigint AS commands, \
+               (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND operation_plan_id=$2)::bigint AS plan_owners, \
+               (SELECT count(*) FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$3)::bigint AS non_overlapping_resource_owners",
+            vec![
+                owner.tenant_id.into(),
+                multi_core_plan_b.into(),
+                (*set_b_resource_id).into(),
+            ],
+        ))
+        .await
+        .expect("verify Core B overlapping-set conflict rolled back atomically")
+        .expect("Core B overlap rollback evidence row");
+    assert_eq!(rejected_overlap.try_get_by::<i64, _>("runs").unwrap(), 0);
+    assert_eq!(
+        rejected_overlap.try_get_by::<i64, _>("commands").unwrap(),
+        0
+    );
+    assert_eq!(
+        rejected_overlap
+            .try_get_by::<i64, _>("plan_owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        rejected_overlap
+            .try_get_by::<i64, _>("non_overlapping_resource_owners")
+            .unwrap(),
+        0,
+        "Core B must not retain Resource 21 after its Resource 20 conflict"
+    );
+    fs::write(&shared_command_release, "release\n")
+        .expect("release Core A's shared Resource Agent command");
+    let (core_a_apply_status, core_a_apply_body) = apply_plan_a_task
+        .await
+        .expect("join Core A overlapping multi-Resource Apply");
+    assert_eq!(
+        core_a_apply_status, 200,
+        "Core A's complete multi-Resource Apply succeeds after release: {core_a_apply_body}"
+    );
+    assert_eq!(core_a_apply_body["run"]["status"], "succeeded");
+    let completed_owners: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=ANY($2)",
+            vec![
+                owner.tenant_id.into(),
+                vec![*set_a_resource_id, *shared_resource_id].into(),
+            ],
+        ))
+        .await
+        .expect("verify Core A released its entire overlapping Resource set")
+        .expect("Core A final owner count row")
+        .try_get_by("count")
+        .expect("decode Core A final owner count");
+    assert_eq!(completed_owners, 0);
+    for (interface, expected_mtu) in [(set_a_interface, 1460), (shared_interface, 1460)] {
+        let output = Command::new("/usr/sbin/ip")
+            .args(["-j", "link", "show", "dev", interface])
+            .output()
+            .expect("inspect interface after multi-Core Apply");
+        assert!(output.status.success());
+        let state: Value = serde_json::from_slice(&output.stdout)
+            .expect("decode interface after multi-Core Apply");
+        assert_eq!(state[0]["mtu"], expected_mtu);
+    }
+    eprintln!(
+        "Multi-Core multi-Resource overlap evidence: Core A plan={multi_core_plan_a} owns [19,20], Core B plan={multi_core_plan_b} requests [20,21], conflict=HTTP 409, Core B runs=0 commands=0 owners=0, Resource 21 owners=0, Core A final=succeeded"
+    );
+
+    // This isolated Agent writes the MTU, fsyncs a marker, and then kills
+    // Core A while the production Handler is still waiting for the Agent
+    // response. The Agent remains alive and durably records its result.
+    let (lost_response_resource_id, lost_response_interface) = &resource_specs[18];
+    let interface_created = Command::new("/usr/sbin/ip")
+        .args(["link", "add", lost_response_interface, "type", "dummy"])
+        .status()
+        .expect("create isolated Agent lost-response dummy interface");
+    assert!(interface_created.success());
+    let interface_up = Command::new("/usr/sbin/ip")
+        .args(["link", "set", "dev", lost_response_interface, "up"])
+        .status()
+        .expect("bring isolated Agent lost-response interface up");
+    assert!(interface_up.success());
+    let mut lost_response_agent = DeviceAgentOperationsAgent::create(
+        &root,
+        &config_directory,
+        owner.tenant_id,
+        *lost_response_resource_id,
+        lost_response_interface,
+        DeviceAgentOperationsAgentOptions {
+            kill_core_after_command_pid: Some(core_a.process.process_id()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let lost_response_specs = resource_specs[18..19].to_vec();
+    let (lost_response_plan_id, lost_response_plan_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &lost_response_specs,
+        "Production MTU Handler Agent response loss",
+        1449,
+    )
+    .await;
+    let (lost_response_job_id, lost_response_work_plan_id, lost_response_task_id) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            *lost_response_resource_id,
+            lost_response_plan_id,
+            &lost_response_plan_digest,
+        )
+        .await;
+    wait_device_agent_marker(
+        lost_response_agent
+            .crash_marker
+            .as_ref()
+            .expect("lost-response Agent has a durable command marker"),
+    )
+    .await;
+    let stopped_core_status = core_a.process.kill_and_wait();
+    assert!(
+        !stopped_core_status.success(),
+        "the enrolled Agent must stop Core A after the device write and before its response"
+    );
+    let stopped_agent_status = lost_response_agent.process.kill_and_wait();
+    assert!(
+        !stopped_agent_status.success(),
+        "stop the Agent while its post-write command response is still held, preserving the durable running boundary"
+    );
+
+    let lost_response_run = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT run.id AS run_id,job.lease_owner::text AS job_lease_owner,job.generation, \
+                    job.status AS job_status,attempt.status AS attempt_status, \
+                    (attempt.external_started_at IS NOT NULL) AS attempt_external_started, \
+                    run.phase AS run_phase,run.status AS run_status, \
+                    (run.external_started_at IS NOT NULL) AS run_external_started, \
+                    command.operation_id,command.status AS command_status \
+             FROM jobs job \
+             JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts AND attempt.generation=job.generation \
+             JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.job_attempt_number=job.attempts AND run.job_generation=job.generation AND run.execution_origin='job' \
+             JOIN operation_device_commands command ON command.tenant_id=run.tenant_id AND command.run_id=run.id AND command.resource_id=$3 \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                lost_response_job_id.into(),
+                (*lost_response_resource_id).into(),
+            ],
+        ))
+        .await
+        .expect("inspect production Handler after Agent-side write and Core stop")
+        .expect("lost-response Job / Run / command row exists");
+    assert_eq!(
+        lost_response_run
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "running"
+    );
+    assert_eq!(
+        lost_response_run
+            .try_get_by::<String, _>("attempt_status")
+            .unwrap(),
+        "running"
+    );
+    assert!(
+        lost_response_run
+            .try_get_by::<bool, _>("attempt_external_started")
+            .unwrap()
+    );
+    assert_eq!(
+        lost_response_run
+            .try_get_by::<String, _>("run_phase")
+            .unwrap(),
+        "apply"
+    );
+    assert_eq!(
+        lost_response_run
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "running"
+    );
+    assert!(
+        lost_response_run
+            .try_get_by::<bool, _>("run_external_started")
+            .unwrap()
+    );
+    let lost_response_run_id: Uuid = lost_response_run
+        .try_get_by("run_id")
+        .expect("decode lost-response Operation Run ID");
+    let lost_response_operation_id: Uuid = lost_response_run
+        .try_get_by("operation_id")
+        .expect("decode lost-response Agent Operation ID");
+    let lost_response_job_lease_owner: String = lost_response_run
+        .try_get_by("job_lease_owner")
+        .expect("decode lost-response Job lease owner");
+    let lost_response_job_generation: i64 = lost_response_run
+        .try_get_by("generation")
+        .expect("decode lost-response Job generation");
+
+    // The disconnected HTTP request cancels the in-flight child command
+    // future. The Agent has already persisted `running` and the device write
+    // happened, so restart must convert that durable record to `unknown`
+    // without replaying it. Human Resolution will reconcile the outcome.
+    lost_response_agent.process = DeviceAgentOperationsAgent::spawn_process(
+        &lost_response_agent.config,
+        &lost_response_agent.log_path,
+    );
+    lost_response_agent.wait_ready().await;
+    let agent_ledger_result = device_agent::lookup_device_operation_status(
+        &lost_response_agent.client,
+        lost_response_operation_id,
+    )
+    .await
+    .expect("query restarted Agent ledger after Core response loss")
+    .expect("interrupted Agent command remains in the durable ledger");
+    assert_eq!(
+        agent_ledger_result.status, "unknown",
+        "Agent restart fences the interrupted command without replay"
+    );
+    let applied_after_lost_response = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", lost_response_interface])
+        .output()
+        .expect("inspect interface after Agent response loss");
+    assert!(applied_after_lost_response.status.success());
+    let applied_after_lost_response: Value =
+        serde_json::from_slice(&applied_after_lost_response.stdout)
+            .expect("decode interface after Agent response loss");
+    assert_eq!(applied_after_lost_response[0]["mtu"], 1449);
+
+    let current_job_status: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM jobs WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), lost_response_job_id.into()],
+        ))
+        .await
+        .expect("inspect response-loss Job before prompting peer Recovery")
+        .expect("response-loss Job remains present")
+        .try_get_by("status")
+        .expect("decode response-loss Job status");
+    if current_job_status == "running" {
+        let expired_job = db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE jobs SET lease_until=clock_timestamp()-interval '1 second' \
+                 WHERE tenant_id=$1 AND id=$2 AND status='running' AND lease_owner::text=$3 AND generation=$4",
+                vec![
+                    owner.tenant_id.into(),
+                    lost_response_job_id.into(),
+                    lost_response_job_lease_owner.into(),
+                    lost_response_job_generation.into(),
+                ],
+            ))
+            .await
+            .expect("expire only the Job lease interrupted by Agent response loss");
+        assert_eq!(expired_job.rows_affected(), 1);
+    } else {
+        assert_eq!(
+            current_job_status, "indeterminate",
+            "only peer Recovery may advance the interrupted Job before human Resolution"
+        );
+    }
+
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let recovered = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT job.status AS job_status,attempt.status AS attempt_status,run.status AS run_status, \
+                        (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id)::bigint AS owner_count, \
+                        (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id AND owner.owner_kind='operation' AND owner.operation_run_id=$3 AND owner.state='indeterminate' AND owner.lease_expires_at='infinity'::timestamptz)::bigint AS fenced_operation_owners, \
+                        (SELECT count(*) FROM audit_events audit WHERE audit.tenant_id=$1 AND audit.event_type='operations.job_run_indeterminate' AND audit.metadata->>'job_id'=job.id::text AND audit.metadata->>'run_id'=$3::text)::bigint AS recovery_audits \
+                 FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id AND attempt.attempt_number=job.attempts \
+                 JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.id=$3 \
+                 WHERE job.tenant_id=$1 AND job.id=$2",
+                vec![
+                    owner.tenant_id.into(),
+                    lost_response_job_id.into(),
+                    lost_response_run_id.into(),
+                ],
+            ))
+            .await
+            .expect("inspect peer-Core Recovery after production Handler response loss");
+        if let Some(row) = recovered {
+            let job_status: String = row.try_get_by("job_status").unwrap();
+            let attempt_status: String = row.try_get_by("attempt_status").unwrap();
+            let run_status: String = row.try_get_by("run_status").unwrap();
+            let owner_count: i64 = row.try_get_by("owner_count").unwrap();
+            let recovery_audits: i64 = row.try_get_by("recovery_audits").unwrap();
+            if job_status == "indeterminate"
+                && attempt_status == "lease_lost"
+                && run_status == "indeterminate"
+                && owner_count == 1
+                && recovery_audits == 1
+            {
+                assert_eq!(
+                    row.try_get_by::<i64, _>("fenced_operation_owners").unwrap(),
+                    1
+                );
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "peer Core did not fence the production Handler's lost-response outcome"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let indeterminate_agent_command = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT status FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2",
+            vec![owner.tenant_id.into(), lost_response_run_id.into()],
+        ))
+        .await
+        .expect("inspect Core command state after lost-response Recovery")
+        .expect("Core Agent command row remains present");
+    assert_eq!(
+        indeterminate_agent_command
+            .try_get_by::<String, _>("status")
+            .unwrap(),
+        "indeterminate"
+    );
+    let agent_ledger_result = device_agent::lookup_device_operation_status(
+        &lost_response_agent.client,
+        lost_response_operation_id,
+    )
+    .await
+    .expect("read durable unknown Agent result before human Resolution")
+    .expect("Agent unknown result remains in the durable ledger");
+    assert_eq!(agent_ledger_result.status, "unknown");
+
+    let lost_response_resolution_path = format!(
+        "/api/v1/work-plan-tasks/{lost_response_task_id}/jobs/{lost_response_job_id}/resolve"
+    );
+    let lost_response_resolution_payload = json!({
+        "rationale":"The isolated interface was inspected after the Agent restarted with an unknown command. The observed MTU confirms the requested write completed before the response was lost.",
+        "evidence":{
+            "source":"isolated-network-namespace-interface-and-restarted-agent-ledger",
+            "observed_interface":{"name":lost_response_interface,"mtu":1449},
+            "agent_command_status":"unknown"
+        },
+        "decision":{
+            "decision":"confirm_succeeded",
+            "result":{"operation":"resource.interface.mtu.set","outcome":"human-confirmed-after-response-loss","resource_id":lost_response_resource_id,"mtu":1449}
+        }
+    });
+    let (resolution_status, resolution_body) = core_process_http_post(
+        &core_b.url,
+        &lost_response_resolution_path,
+        &owner.token,
+        &lost_response_resolution_payload,
+    );
+    assert_eq!(
+        resolution_status, 200,
+        "human Resolution must reconcile the durable Agent command after lost response: {resolution_body}"
+    );
+    assert_eq!(resolution_body["status"], "succeeded");
+    let resolved_lost_response = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,run.status AS run_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id)::bigint AS owners, \
+                    (SELECT count(*) FROM operation_run_resolutions resolution WHERE resolution.tenant_id=$1 AND resolution.run_id=run.id AND resolution.decision='confirmed_succeeded')::bigint AS run_resolutions, \
+                    (SELECT count(*) FROM job_resolutions resolution WHERE resolution.tenant_id=$1 AND resolution.job_id=job.id AND resolution.decision='confirmed_succeeded')::bigint AS job_resolutions \
+             FROM jobs job JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.id=$3 \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                lost_response_job_id.into(),
+                lost_response_run_id.into(),
+            ],
+        ))
+        .await
+        .expect("verify human Resolution after production Handler response loss")
+        .expect("resolved production Handler Job row remains present");
+    assert_eq!(
+        resolved_lost_response
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        resolved_lost_response
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "succeeded"
+    );
+    assert_eq!(
+        resolved_lost_response
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        resolved_lost_response
+            .try_get_by::<i64, _>("run_resolutions")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        resolved_lost_response
+            .try_get_by::<i64, _>("job_resolutions")
+            .unwrap(),
+        1
+    );
+    let projection_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let projection_count: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM work_plan_events \
+                 WHERE tenant_id=$1 AND work_plan_id=$2 AND object_id=$3 \
+                   AND event_type='automated_task_job_state_projected' \
+                   AND metadata->>'job_id'=$4 AND metadata->>'job_status'='succeeded'",
+                vec![
+                    owner.tenant_id.into(),
+                    lost_response_work_plan_id.into(),
+                    lost_response_task_id.into(),
+                    lost_response_job_id.to_string().into(),
+                ],
+            ))
+            .await
+            .expect("inspect WorkPlan projection after lost-response Resolution")
+            .expect("lost-response WorkPlan projection count row")
+            .try_get_by("count")
+            .expect("decode lost-response WorkPlan projection count");
+        if projection_count == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < projection_deadline,
+            "WorkPlan Task did not receive the human-resolved Job projection"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    core_a = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &all_resource_ids,
+        &config_directory,
+        port_a,
+        &root,
+        true,
+    );
+    core_a.wait_ready().await;
+    eprintln!(
+        "Production MTU Handler lost-response evidence: plan={lost_response_plan_id}, job={lost_response_job_id}, run={lost_response_run_id}, Agent restart=unknown without replay, Peer Recovery=indeterminate, human Resolution=succeeded, Resource owners=0"
+    );
 
     // Production MTU Job path: WorkPlan -> Worker -> shared ownership ->
     // atomic Operations handoff -> real Device Agent Apply -> Verify.
@@ -16668,6 +17376,16 @@ async fn phase3_d2_full_core_device_agent_operations() {
         .status()
         .expect("bring isolated Bridge up");
     assert!(bridge_up.success());
+    let rollback_interface_created = Command::new("/usr/sbin/ip")
+        .args(["link", "add", "marronrollback", "type", "dummy"])
+        .status()
+        .expect("create isolated Indeterminate Rollback dummy interface");
+    assert!(rollback_interface_created.success());
+    let rollback_interface_up = Command::new("/usr/sbin/ip")
+        .args(["link", "set", "dev", "marronrollback", "up"])
+        .status()
+        .expect("bring Indeterminate Rollback interface up");
+    assert!(rollback_interface_up.success());
     let (mtu_drift_ip_binary, mtu_verify_drift_marker) =
         device_agent_mtu_verify_drift_wrapper(&root, resource_specs[16].0, "marron16", 1427, 1400);
     agents.push(
@@ -16679,6 +17397,29 @@ async fn phase3_d2_full_core_device_agent_operations() {
             "marron16",
             DeviceAgentOperationsAgentOptions {
                 ip_binary_override: Some(mtu_drift_ip_binary),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    let (indeterminate_rollback_ip_binary, rollback_drift_marker, rollback_crash_marker) =
+        device_agent_mtu_drift_then_crash_rollback_wrapper(
+            &root,
+            resource_specs[22].0,
+            "marronrollback",
+            1431,
+            1400,
+            1500,
+        );
+    agents.push(
+        DeviceAgentOperationsAgent::create(
+            &root,
+            &config_directory,
+            owner.tenant_id,
+            resource_specs[22].0,
+            "marronrollback",
+            DeviceAgentOperationsAgentOptions {
+                ip_binary_override: Some(indeterminate_rollback_ip_binary),
                 ..Default::default()
             },
         )
@@ -16932,6 +17673,293 @@ async fn phase3_d2_full_core_device_agent_operations() {
     eprintln!(
         "Production MTU Job compensation evidence: plan={mtu_verify_failure_plan_id}, job={mtu_verify_failure_job_id}, work_plan={mtu_verify_failure_work_plan_id}, task={mtu_verify_failure_task_id}, phases={compensation_phases:?}, commands={compensation_commands:?}, confirmed_compensation=true, remaining_owners={remaining_compensation_owners}, mtu_restored={}",
         after_mtu_rollback[0]["mtu"],
+    );
+
+    // The next Verify failure enters real compensating Rollback, applies the
+    // saved baseline MTU, and then kills the Device Agent before it can persist
+    // the command result. The Agent ledger must recover as Unknown, the Job
+    // and Resource owner stay Indeterminate, and only explicit human
+    // Resolution may release the fence.
+    let indeterminate_rollback_specs = resource_specs[22..23].to_vec();
+    let rollback_baseline = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", "marronrollback"])
+        .output()
+        .expect("inspect Indeterminate Rollback interface baseline");
+    assert!(rollback_baseline.status.success());
+    let rollback_baseline: Value = serde_json::from_slice(&rollback_baseline.stdout)
+        .expect("decode Indeterminate Rollback interface baseline");
+    assert_eq!(rollback_baseline[0]["mtu"], 1500);
+    let (indeterminate_rollback_plan_id, indeterminate_rollback_digest) =
+        create_device_agent_operation_plan(
+            &db,
+            &core_a.url,
+            &owner,
+            &approver,
+            &indeterminate_rollback_specs,
+            "Real Device Agent Indeterminate Rollback recovery",
+            1431,
+        )
+        .await;
+    let (
+        indeterminate_rollback_job_id,
+        indeterminate_rollback_work_plan_id,
+        indeterminate_rollback_task_id,
+    ) = create_device_agent_mtu_job(
+        &core_a.url,
+        &owner,
+        indeterminate_rollback_specs[0].0,
+        indeterminate_rollback_plan_id,
+        &indeterminate_rollback_digest,
+    )
+    .await;
+    let (indeterminate_rollback_job_status, _, indeterminate_rollback_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, indeterminate_rollback_job_id).await;
+    assert_eq!(indeterminate_rollback_job_status, "indeterminate");
+    assert_eq!(indeterminate_rollback_task_status, "indeterminate");
+    assert!(rollback_drift_marker.exists());
+    assert!(
+        rollback_crash_marker.exists(),
+        "the saved-baseline Rollback must complete on the device before Agent termination"
+    );
+    let rollback_agent = agents
+        .iter_mut()
+        .find(|agent| agent.client.resource_id == indeterminate_rollback_specs[0].0)
+        .expect("find Indeterminate Rollback Agent");
+    assert!(
+        !rollback_agent.process.process_alive(),
+        "Agent must have stopped after applying the saved baseline and before persisting its result"
+    );
+
+    let indeterminate_rollback_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,job.attempts,run.id AS run_id,run.status AS run_status,run.phase AS run_phase, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id AND owner.owner_kind='operation' AND owner.state='indeterminate' AND owner.lease_expires_at='infinity'::timestamptz)::bigint AS fenced_owners, \
+                    (SELECT count(*) FROM operation_runs phase WHERE phase.tenant_id=$1 AND phase.job_id=job.id AND phase.phase='apply' AND phase.status='succeeded')::bigint AS successful_apply_phases, \
+                    (SELECT count(*) FROM operation_runs phase WHERE phase.tenant_id=$1 AND phase.job_id=job.id AND phase.phase='verify' AND phase.status='failed')::bigint AS failed_verify_phases, \
+                    (SELECT count(*) FROM operation_runs phase WHERE phase.tenant_id=$1 AND phase.job_id=job.id AND phase.phase='rollback' AND phase.status='indeterminate')::bigint AS indeterminate_rollback_phases, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs phase ON phase.tenant_id=command.tenant_id AND phase.id=command.run_id WHERE command.tenant_id=$1 AND job.id=phase.job_id AND phase.phase='apply' AND command.status='succeeded')::bigint AS successful_apply_commands, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs phase ON phase.tenant_id=command.tenant_id AND phase.id=command.run_id WHERE command.tenant_id=$1 AND job.id=phase.job_id AND phase.phase='rollback' AND command.status='indeterminate')::bigint AS indeterminate_rollback_commands \
+             FROM jobs job JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='rollback' \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), indeterminate_rollback_job_id.into()],
+        ))
+        .await
+        .expect("inspect Job and phase state after Agent loss during Rollback")
+        .expect("Indeterminate Rollback state row");
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "indeterminate"
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<String, _>("run_phase")
+            .unwrap(),
+        "rollback"
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i16, _>("attempts")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i64, _>("fenced_owners")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i64, _>("successful_apply_phases")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i64, _>("failed_verify_phases")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i64, _>("indeterminate_rollback_phases")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i64, _>("successful_apply_commands")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        indeterminate_rollback_state
+            .try_get_by::<i64, _>("indeterminate_rollback_commands")
+            .unwrap(),
+        1
+    );
+    let indeterminate_rollback_run_id: Uuid = indeterminate_rollback_state
+        .try_get_by("run_id")
+        .expect("decode Indeterminate Rollback Run ID");
+
+    rollback_agent.restart().await;
+    let rollback_command = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT operation_id FROM operation_device_commands WHERE tenant_id=$1 AND run_id=$2 AND phase='rollback' AND resource_id=$3",
+            vec![owner.tenant_id.into(), indeterminate_rollback_run_id.into(), indeterminate_rollback_specs[0].0.into()],
+        ))
+        .await
+        .expect("read Indeterminate Rollback Agent command ID")
+        .expect("Indeterminate Rollback Agent command row exists");
+    let rollback_operation_id: Uuid = rollback_command
+        .try_get_by("operation_id")
+        .expect("decode Indeterminate Rollback Agent operation ID");
+    let rollback_agent_status =
+        device_agent::lookup_device_operation_status(&rollback_agent.client, rollback_operation_id)
+            .await
+            .expect("query Agent after restart during Rollback")
+            .expect("Agent retains the interrupted Rollback ledger row");
+    assert_eq!(rollback_agent_status.status, "unknown");
+    let restored_interface = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", "marronrollback"])
+        .output()
+        .expect("inspect real interface after Indeterminate Rollback Agent restart");
+    assert!(restored_interface.status.success());
+    let restored_interface: Value = serde_json::from_slice(&restored_interface.stdout)
+        .expect("decode interface after Indeterminate Rollback Agent restart");
+    assert_eq!(restored_interface[0]["mtu"], 1500);
+
+    let rollback_resolution_path = format!(
+        "/api/v1/work-plan-tasks/{indeterminate_rollback_task_id}/jobs/{indeterminate_rollback_job_id}/resolve"
+    );
+    let rollback_resolution_payload = json!({
+        "rationale":"Verify observed external drift. The Agent restarted with an unknown Rollback command, and the isolated interface inspection confirms the saved baseline MTU was restored before the Agent response was lost.",
+        "evidence":{
+            "source":"isolated-network-namespace-interface-and-agent-ledger-inspection",
+            "observed_interface":{"name":"marronrollback","mtu":1500},
+            "agent_rollback_command_status":"unknown",
+            "device_operation_resolutions":[{
+                "resource_id":indeterminate_rollback_specs[0].0,
+                "decision":"confirmed_succeeded"
+            }]
+        },
+        "decision":{
+            "decision":"confirm_failed",
+            "code":"operator_confirmed_verify_failure_after_restored_rollback",
+            "message":"Verify failed. The operator confirmed from the device and Agent ledger that the saved configuration was restored by Rollback."
+        }
+    });
+    let (rollback_resolution_status, rollback_resolution_body) = core_process_http_post(
+        &core_a.url,
+        &rollback_resolution_path,
+        &owner.token,
+        &rollback_resolution_payload,
+    );
+    assert_eq!(
+        rollback_resolution_status, 200,
+        "human Resolution reconciles the unknown Rollback command and failed Job outcome: {rollback_resolution_body}"
+    );
+    assert_eq!(rollback_resolution_body["status"], "failed");
+    let resolved_rollback_state = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status AS job_status,run.status AS run_status,plan.status AS plan_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=$1 AND owner.job_id=job.id)::bigint AS owners, \
+                    (SELECT count(*) FROM job_resolutions resolution WHERE resolution.tenant_id=$1 AND resolution.job_id=job.id AND resolution.decision='confirmed_failed')::bigint AS job_resolutions, \
+                    (SELECT count(*) FROM operation_run_resolutions resolution WHERE resolution.tenant_id=$1 AND resolution.run_id=run.id AND resolution.decision='confirmed_failed')::bigint AS run_resolutions, \
+                    (SELECT count(*) FROM operation_device_commands command WHERE command.tenant_id=$1 AND command.run_id=$3 AND command.phase='rollback' AND command.status='succeeded' AND command.resolution_decision='confirmed_succeeded')::bigint AS resolved_rollback_commands \
+             FROM jobs job JOIN operation_runs run ON run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.id=$3 \
+             JOIN operation_plans plan ON plan.tenant_id=run.tenant_id AND plan.id=run.plan_id \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![owner.tenant_id.into(), indeterminate_rollback_job_id.into(), indeterminate_rollback_run_id.into()],
+        ))
+        .await
+        .expect("verify persisted Indeterminate Rollback human Resolution")
+        .expect("resolved Indeterminate Rollback state row");
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<String, _>("job_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<String, _>("run_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<String, _>("plan_status")
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<i64, _>("owners")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<i64, _>("job_resolutions")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<i64, _>("run_resolutions")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        resolved_rollback_state
+            .try_get_by::<i64, _>("resolved_rollback_commands")
+            .unwrap(),
+        1
+    );
+    let rollback_projection_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let projected_failures: i64 = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM work_plan_events \
+                 WHERE tenant_id=$1 AND work_plan_id=$2 AND object_id=$3 \
+                   AND event_type='automated_task_job_state_projected' \
+                   AND metadata->>'job_id'=$4 AND metadata->>'job_status'='failed'",
+                vec![
+                    owner.tenant_id.into(),
+                    indeterminate_rollback_work_plan_id.into(),
+                    indeterminate_rollback_task_id.into(),
+                    indeterminate_rollback_job_id.to_string().into(),
+                ],
+            ))
+            .await
+            .expect("inspect WorkPlan projection after Indeterminate Rollback Resolution")
+            .expect("Indeterminate Rollback WorkPlan projection row")
+            .try_get_by("count")
+            .expect("decode Indeterminate Rollback WorkPlan projection count");
+        if projected_failures == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rollback_projection_deadline,
+            "WorkPlan Task did not receive the human-resolved Rollback failure projection"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!(
+        "Production MTU Job Indeterminate Rollback evidence: plan={indeterminate_rollback_plan_id}, job={indeterminate_rollback_job_id}, run={indeterminate_rollback_run_id}, phases=Apply:succeeded/Verify:failed/Rollback:indeterminate, Agent restart=unknown, observed MTU=1500, human Resolution=confirmed_failed with rollback confirmed_succeeded, owners=0"
     );
 
     // Real-Agent Link State Rollback: restore the UP state captured by the

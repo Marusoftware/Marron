@@ -1,11 +1,11 @@
 # Phase 3.2-D.2 — Release Gate Verification
 
-**Date:** 2026-12-19 (D.2-D real-Agent Handler compensation and admission verification; earlier gate campaigns recorded below)
+**Date:** 2026-12-19 (D.2-D real-Agent Handler response-loss, Indeterminate Rollback, multi-Core Resource contention, Identity / Epoch, compensation and admission verification; earlier gate campaigns recorded below)
 **Code baseline:** `main` at `ed4a4ba2cd1b9fabd6e82682aa2ed2db19eef276` (PR #13 merge).
 
 **Verification branch:** `codex/phase3-2-d2-release-gate`.
 
-**Decision:** D.2-D implementation may proceed. The typed MTU WorkPlan Job Handler is implemented on the PR #14 Draft branch. The 2026-12-19 disposable PostgreSQL / isolated real-Agent campaign passed normal Apply / Verify, production Handler Verify-mismatch compensation through the enrolled Agent, and Handler admission checks for stale Plan digest, removed human Approval, revoked Discovery Authorization, revoked requester `operations:apply` Policy, disabled requester Principal, and missing Agent enrollment. Each pre-handoff rejection retained no Resource owner and created no Operation Run or Agent command. Missing enrollment failed before external start and command dispatch. Evidence is recorded in [the D.2-D implementation record](./phase3-2-d2-d-first-mutating-job-handler.md). Both the Handler registration gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS`) and Adapter runtime mutation gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATIONS`) remain default-off, and neither is enabled for production. The 2026-12-17 campaign added Service-level overlapping Resource-set contention, Scheduled Maintenance transaction-abort recovery, Direct Operations real-Agent Resolution rollback / retry, and real-Agent Link State / Bridge VLAN filtering Rollback. The 2026-12-18 disposable-PostgreSQL campaign verified Maintenance start / completion transaction rollback, resume-versus-Apply serialization, and completion resend behavior. The full 35-case PostgreSQL integration script passed again on 2026-12-19. The previously completed two-Core process / Recovery campaign and the 2026-12-19 real-Agent campaign provide the process-level and real-device-in-namespace evidence recorded below. Direct Operations heartbeat / peer-Recovery and Job Worker heartbeat / peer-Recovery races are covered. Production release remains **Blocked** because exhaustive multi-Core overlapping Resource sets, scheduled-start / Assignee Core-stop and Protection / Apply failure boundaries, Agent identity / epoch / generation admission checks, Direct Operations Resolution with physical Core-stop at commit boundaries, unresolved-command Agent replacement or lost-ledger recovery, partial Apply / Rollback failure recovery, and the production Handler crash / persistence-boundary matrix remain open.
+**Decision:** D.2-D implementation may proceed. The typed MTU WorkPlan Job Handler is implemented on the PR #14 Draft branch. The 2026-12-19 disposable PostgreSQL / isolated real-Agent campaign passed normal Apply / Verify, production Handler Verify-mismatch compensation, Agent response loss after a real device write followed by Agent restart and human Resolution, and production Handler Indeterminate Rollback followed by explicit human reconciliation. It also passed overlapping multi-Resource acquisition across two live Cores. The Agent endpoint campaign now rejects signed Device Identity / Epoch mismatches and continues to reject stale Generations. Handler admission checks cover stale Plan digest, removed human Approval, revoked Discovery Authorization, revoked requester `operations:apply` Policy, disabled requester Principal, and missing Agent enrollment. Evidence is recorded in [the D.2-D implementation record](./phase3-2-d2-d-first-mutating-job-handler.md). Both the Handler registration gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS`) and Adapter runtime mutation gate (`MARRON_ENABLE_DEVICE_AGENT_MUTATIONS`) remain default-off, and neither is enabled for production. Maintenance start / resume / completion transaction faults and resume-versus-Apply are covered by earlier PostgreSQL campaigns. Direct Operations heartbeat / peer-Recovery and Job Worker heartbeat / peer-Recovery races are covered. Production release remains **Blocked** because Maintenance scheduled-start / assignee / protection crash combinations, the full production Handler stage-by-stage interruption matrix, Direct Operations Resolution Core-stop boundaries, unresolved or corrupt Agent-ledger recovery, broader partial multi-action Apply / Rollback behavior, and sustained infrastructure stress remain open.
 
 ## 1. Purpose and boundary
 
@@ -514,3 +514,51 @@ The Job and Task both terminate as `failed`. The failed attempt retains `NonRepl
 The full 35-case `bash scripts/test-integration.sh` and the two-Core `bash scripts/test-core-processes.sh` campaigns were not rerun in this increment. Earlier results remain historical evidence and do not replace the open multi-Core and process-stop gates.
 
 The production Handler admission matrix still lacks Device Identity / Epoch mismatch and stale Generation cases. Production Handler process interruption / lost response / persistence boundaries, simultaneous multi-Core overlapping Resource sets, remaining Maintenance / Resolution failure boundaries, unresolved-command Agent replacement / lost-ledger recovery, partial Apply / Indeterminate Rollback recovery, and sustained infrastructure stress remain open. Both mutation gates remain default-off and the production release gate remains **Blocked**.
+
+## 13. Production Handler response loss, Indeterminate Rollback, and multi-Core Resource contention — 2026-12-19
+
+The final `bash scripts/test-device-agent-operations.sh` run passed with `1 passed; 0 failed; 0 ignored` and a 90.16-second test body. It used disposable PostgreSQL 18, two Core OS processes, real Resource-bound Device Agents, and dummy interfaces in a temporary user / network namespace. No deployment database or physical interface was used.
+
+### Two-Core multi-Resource acquisition
+
+Core A requested Resources 19 / 20 and entered the real Agent command for Resource 20 while retaining the complete owner set. Core B concurrently requested Resources 20 / 21. Its request returned HTTP 409. The test queried PostgreSQL and verified that Core B created no Operation Run, no Device command rows, and no Resource owners for its Plan. Resource 21, which was not part of Core A's set, had no partial owner left behind. After the Agent command was released, Core A completed successfully, and both of its owner rows were released.
+
+This proves overlapping but non-identical multi-Resource acquisition across two live Core processes for Direct Operations. The production MTU WorkPlan Handler remains restricted to one Resource per Task, so no multi-Resource Job Handler support is implied.
+
+### Production Handler device-write / lost-response boundary
+
+The production `resource.interface.mtu.set` Handler ran through a real Core and enrolled Agent. The Agent applied the approved MTU to its dummy interface, persisted a marker, and stopped Core A before the HTTP response could return. The test stopped the Agent while the command was still held, preserving its durable in-flight ledger entry. After Agent restart the entry became `unknown` without a replay.
+
+Recovery Core B, which retained Recovery workers but did not register the mutating Job Handler, marked the NonReplayable Job and Apply Run Indeterminate and retained the Resource owner with infinite expiry. The test inspected the changed interface and the `unknown` Agent ledger, then submitted an authenticated human `confirm_succeeded` Job Resolution. The Job / Run became succeeded, the Resource owner was released, and the WorkPlan Task projection reached succeeded.
+
+### Production Handler Indeterminate Rollback boundary
+
+The test then exercised a Verify mismatch followed by saved-Backup Rollback. The production Handler applied MTU 1431. A one-shot Agent wrapper introduced external drift to 1400 before read-only Verify. Verify failed, and the Handler dispatched its saved baseline through the real Agent. The Rollback command restored the device MTU to 1500 and stopped the Agent before its result could be persisted.
+
+The Job, Rollback Run, Rollback Device command, and Resource owner remained Indeterminate. Restarting the Agent returned `unknown` for the Rollback operation. The test verified the actual interface MTU was 1500. An authenticated human Resolution then recorded the Rollback command as `confirmed_succeeded` and the overall Job as `confirmed_failed`. Only after that transaction did the Job / Run / Plan become failed, the Resource owner release, and the WorkPlan Task receive its failed projection.
+
+### Agent Identity / Epoch / Generation endpoint checks
+
+`bash scripts/test-device-agent-netns.sh` passed. In addition to its pre-existing stale Generation, duplicate operation, serialization, restart, and signed reconciliation checks, the Agent-only namespace harness now sends correctly HMAC-signed command envelopes carrying a different Device Identity and a different Device Epoch. Both were rejected with HTTP 403. Neither created a command ledger entry or an additional device command. These are Agent endpoint checks. The full production Handler-specific cross-product for mismatched enrollment, stale Generation, and concurrent Job / Direct Operations authority remains a separate gate.
+
+### Verification results
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `git diff --check` | Passed |
+| `cargo test --locked --features test-core-harness,device-agent-netns-tests --bin marron-core --no-run` | Passed. |
+| `bash -n scripts/test-device-agent-operations.sh scripts/test-device-agent-netns.sh` | Passed. |
+| `bash scripts/test-device-agent-netns.sh` | Passed all isolated endpoint cases, including signed Identity / Epoch mismatch rejection. |
+| `bash scripts/test-device-agent-operations.sh` | Passed: 1 passed, 0 failed, 0 ignored; 90.16-second test body. |
+
+### Remaining production release gates
+
+- The production Handler's complete interruption matrix across pre-reservation, reservation, handoff, Agent dispatch, result persistence, Verify, Rollback, and final Job / Task completion is not exhaustive. This increment proves post-device-write response loss and the Indeterminate Rollback boundary.
+- Maintenance scheduled-start / assignee / Protection and process-stop combinations remain incomplete. Existing start / resume / completion transaction rollback and resume-versus-Apply tests remain valid evidence.
+- Direct Operations physical Core-stop during Resolution and the remaining decision / SQL commit-boundary combinations remain incomplete. Existing Job-origin Resolution Core-stop, Direct Operations transaction rollback / retry, and Maintenance transaction tests cover distinct portions.
+- Interrupted Agent command restart and human reconciliation are covered. Lost / corrupt SQLite ledger, older backup restore, and physical device replacement while commands are unresolved still have no safe automated recovery. Keep the Resource Indeterminate and require a separately reviewed recovery procedure.
+- Partial multi-Resource Apply and Indeterminate Rollback across multiple mutation steps remain outside the current single-Resource MTU Handler. Broader Rollback actions are still unsupported unless explicitly advertised and verified.
+- Sustained database failover / latency, host clock changes, and external writers that bypass the Agent remain deployment stress / threat-model gaps.
+
+Both `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS` and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remain default-off. Human Approval and Plan Digest binding remain required. Uncertain effects remain Indeterminate without automatic replay or owner release. D.2-D development can continue, while the production release gate remains **Blocked**.

@@ -83,3 +83,25 @@ scripts/test-device-agent-operations.sh
 The 2026-12-14 run completed with `1 passed; 0 failed`. The script removes the temporary PostgreSQL container and private namespace state on exit. The Core-to-Agent path and Core restart cases use actual Core and Agent processes; no host interface or real device is touched. This evidence verifies complete Resource owner retention when one endpoint becomes uncertain, including both direct and Job-origin Operations, and verifies peer-Core Recovery against the persisted `operation_device_commands` rows.
 
 The new evidence does not close the remaining items above or approve production mutation. D.2-D stays blocked and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remains unset for production Core and Agent processes.
+
+## Device Identity / Epoch mismatch follow-up — 2026-12-19
+
+The endpoint campaign now sends two additional correctly HMAC-signed commands through the normal Agent client functions. The first uses a different Device Identity in both the client enrollment context and signed envelope. The second uses a different Device Epoch. The enrolled Agent returned HTTP 403 for both requests. The harness queried the original enrollment's ledger and confirmed neither operation ID was persisted. It also re-read the `ip` wrapper log and confirmed the rejected requests caused no device command.
+
+The complete `bash scripts/test-device-agent-netns.sh` run passed. It reported:
+
+```text
+PASS: both Resource Agents are ready over protected Unix sockets
+PASS: duplicate and stale generations plus signed identity / epoch mismatches are rejected
+PASS: concurrent Resource commands serialize in generation order
+PASS: an accepted command resumes after Agent restart with the same operation ID
+PASS: a withheld HTTP response is reconciled by status lookup for the same operation ID
+PASS: restart during a device write yields unknown, blocks later writes, and requires signed reconciliation
+PASS: two independent Resources retain separate outcomes during a partial failure
+All Disposable Network Namespace Device Agent checks passed.
+Namespace will be destroyed on exit; host networking was not modified.
+```
+
+The existing stale-generation case remains part of this run. A lower Resource Generation is rejected before device dispatch, same-generation reuse is rejected according to operation identity / digest rules, and duplicate delivery of the same immutable operation remains idempotent. The new Identity / Epoch requests prove endpoint enrollment binding for signed command envelopes. They do not exercise the full production Handler authorization cross-product.
+
+The campaign uses only its disposable user / network namespace and dummy interfaces. The production mutation switches remain default-off outside explicit isolated test processes. D.2-D production release remains **Blocked** pending unresolved / corrupt Agent-ledger recovery, broader process-stop and Maintenance / Resolution boundaries, and infrastructure stress.

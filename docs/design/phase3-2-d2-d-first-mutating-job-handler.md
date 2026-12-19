@@ -130,3 +130,33 @@ The same campaign removes the selected Resource's protected Core Agent enrollmen
 - Keep Agent-bypass writers, lost / corrupt Agent ledger recovery, external configuration managers, and broader Apply / Rollback actions as deployment risks.
 
 Until these gates are closed, this is a first supported development path, not authorization for production rollout.
+
+## 9. Process interruption and Indeterminate Rollback recovery — 2026-12-19
+
+The disposable PostgreSQL / two-Core / real-Agent campaign now exercises two additional production Handler interruption boundaries.
+
+### Core response lost after a real device write
+
+The enrolled Agent applied the approved MTU to an isolated dummy interface and persisted a filesystem marker. Its test wrapper then stopped Core A before the command response returned. The test stopped the Agent while its durable command remained `running`, restarted it, and verified that the ledger changed to `unknown` without replay. The surviving Recovery Core marked the NonReplayable Job and Apply Run Indeterminate and retained the Resource owner with infinite expiry. The device state and Agent ledger were inspected before an authenticated human `confirm_succeeded` Resolution. The Job / Run and WorkPlan Task then became succeeded, and the owner was released by the Resolution transaction.
+
+### Agent stops after applying saved Rollback state
+
+The production Handler applied an approved MTU, then a controlled external drift made read-only Verify fail. The Handler dispatched the saved baseline MTU through the enrolled Agent. The device command restored MTU 1500 and the test stopped the Agent after the kernel-side change but before result persistence. After restart the Agent reported `unknown` for the Rollback command. PostgreSQL retained the Job, Rollback Run, command, and Resource owner as Indeterminate. Human Resolution separately confirmed the Rollback command as `confirmed_succeeded` and the overall Job as `confirmed_failed`. The Plan, Job, and Run then reached failed, the Resource owner was released, and the WorkPlan Task projection reached failed.
+
+This proves the single-Resource MTU Handler's post-write lost-response boundary and its Indeterminate Rollback recovery. It does not prove every Handler checkpoint or a multi-Resource partial Apply.
+
+### Multi-Core Resource contention
+
+The same campaign exercised overlapping multi-Resource Direct Operations sets across two live Core processes. Core A held Resources 19 / 20 while Core B requested 20 / 21. Core B received HTTP 409 and left no Run, Device command, or owner, including on Resource 21. Core A completed after the Agent gate was released. The current MTU WorkPlan Handler continues to accept exactly one Resource target.
+
+### Agent admission checks
+
+The Agent-only namespace campaign now sends signed envelopes with a mismatched Device Identity and mismatched Device Epoch. Both return HTTP 403 and create no command ledger entry or device side effect. Existing endpoint checks cover stale Generation rejection. These checks exercise the enrolled Agent endpoint. A full production Handler-specific enrollment mismatch matrix remains open.
+
+### Safety and remaining work
+
+The Handler remains `NonReplayable`. Agent restart converts an interrupted command to `unknown`. Peer Recovery retains the owner as Indeterminate. No automatic replay, automatic Rollback retry, or automatic owner release occurs. The human Resolution carries both the endpoint decision and the overall Job decision, and releases ownership only after the complete database transaction succeeds.
+
+The focused run `bash scripts/test-device-agent-operations.sh` passed with `1 passed; 0 failed; 0 ignored` (90.16-second test body). The separate `bash scripts/test-device-agent-netns.sh` endpoint campaign passed, including signed Identity / Epoch mismatch rejection. `cargo fmt --all -- --check`, test-harness compilation with `--features test-core-harness,device-agent-netns-tests`, and `git diff --check` passed.
+
+Still open are the complete production Handler stage-by-stage process-stop / persistence matrix, Maintenance scheduled-start / assignee / Protection crash combinations, Direct Operations physical Core-stop during Resolution, unresolved-command Agent replacement or lost / corrupt ledger recovery, partial multi-Resource / multi-action Apply and Rollback, and sustained database / clock / failover stress. Both `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS` and `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS` remain default-off. Human Approval and Plan Digest binding remain mandatory. Production release remains **Blocked**.

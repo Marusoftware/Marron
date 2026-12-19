@@ -1,7 +1,7 @@
 # Phase 3.2-D.2 — Device-side Fencing Design
 
 **Status:** Core-to-Agent path implemented; endpoint-only and PostgreSQL-backed Operations campaigns passed; release hardening remains incomplete<br>
-**Updated:** 2026-12-15<br>
+**Updated:** 2026-12-19<br>
 **Scope:** Mutating Operations Adapter calls for one Resource at a time<br>
 **Release gate:** D.2-D remains blocked until a concrete endpoint implements and passes this contract
 
@@ -204,6 +204,7 @@ Because the current Operations bridge invokes the DeviceAdapter one Resource at 
 | Lower generation arrives after a newer one | Reject; no device mutation. | Passed; lower generation returned `stale_fence` without another `ip` execution. |
 | Same generation and same operation ID / digest is retried | Return the prior state or result; execution count remains one. | Passed; the duplicate returned the original success and the wrapper log remained at one execution. |
 | Same generation but a different operation ID or digest | Reject as a conflict. | Passed; a different operation ID returned `generation_conflict`. |
+| Correctly signed command carries a different enrolled Device Identity or Device Epoch | Reject before ledger persistence and device dispatch. | Passed on 2026-12-19; both mismatches returned HTTP 403, neither operation ID appeared in the enrolled Agent ledger, and the device-command wrapper count did not increase. |
 | Older queued request arrives after a newer generation has been accepted | Reject before any write. | Not directly exercised; a lower generation after the accepted generation and serialized concurrent generations were checked separately. |
 | New generation arrives while an older operation is running | Serialize; never overlap or let the old operation write after the newer generation takes effect. | Passed; generation 22 remained queued until generation 21 completed, then applied last. |
 | Agent restarts after acceptance but before dispatch | Recover the durable record and safely resume the same operation ID. | Passed; a checkpoint after the acceptance transaction was killed and the same operation resumed after restart. |
@@ -223,6 +224,20 @@ All endpoint tests must run against disposable namespaces, VMs, or synthetic end
 D.2-D stays blocked until the endpoint has a durable generation store, stable per-Resource operation IDs, a serialized mutation executor, stale-generation rejection at the device commit boundary, idempotent same-operation retries, queryable terminal status, restart reconciliation, and the full verification matrix above. Multi-Resource Core owner retention, Core restart Recovery, and the basic Apply / Verify / Rollback sequence now have disposable PostgreSQL / Agent evidence. Stale queued-request ordering, enrollment replacement, managed-network detection without the test bypass, the complete human Resolution / Audit / Outbox matrix, and broader Rollback actions still need evidence. The Linux Native Adapter must not expose mutating capability as production-ready before that gate passes. Ansible remains read-only until it can satisfy the same contract for every remote write.
 
 Until then, uncertain post-dispatch outcomes stay Indeterminate with the complete Resource owner set retained for authorized human reconciliation.
+
+## 13. Production Handler response-loss and Indeterminate Rollback evidence — 2026-12-19
+
+The disposable PostgreSQL / two-Core / real-Agent campaign now proves two production MTU Handler failure boundaries.
+
+First, an enrolled Agent applied the requested MTU and then stopped Core A before returning the response. The Agent was stopped while its command was held. On restart, the durable `running` command became `unknown` without replay. The peer Core marked the Job and Apply Run Indeterminate and retained the Resource owner with infinite expiry. Human Resolution used the observed interface and Agent ledger, then resolved the Job as succeeded and released the owner in the same authorized database transition.
+
+Second, Apply succeeded and Verify observed an injected drift. The production Handler dispatched the saved baseline as Rollback. The real Agent changed the dummy interface back to MTU 1500, then stopped before persisting the Rollback result. Agent restart returned `unknown`. PostgreSQL retained the Job, Rollback Run, command, and Resource owner as Indeterminate. Human Resolution recorded the endpoint Rollback as `confirmed_succeeded` while resolving the overall Job as `confirmed_failed`. The Resource owner was released only after this explicit resolution. The WorkPlan Task projection became failed.
+
+The same two-Core campaign held Resources 19 / 20 on Core A while Core B requested 20 / 21. Core B received HTTP 409 and left no Run, Device command, or partial Resource owner, including on Resource 21. Core A completed successfully after the shared Agent command was released. This verifies multi-Core overlapping multi-Resource acquisition for Direct Operations. The current MTU WorkPlan Handler still requires exactly one Resource target.
+
+`bash scripts/test-device-agent-netns.sh` also passed signed Device Identity / Epoch mismatch rejection and the existing stale Generation, duplicate-operation, serialization, restart, Unknown, and signed-resolution cases. The endpoint rejected both enrollment mismatches with HTTP 403 before creating ledger rows or reaching the device command. The full `bash scripts/test-device-agent-operations.sh` campaign passed with `1 passed; 0 failed; 0 ignored` in 90.16 seconds.
+
+These tests do not implement safe recovery from a lost or corrupt SQLite ledger, an older state-store backup, or physical replacement while commands remain unresolved. The Resource must remain Indeterminate until a reviewed recovery procedure exists. External writers that bypass the Agent also remain outside this fencing guarantee. Production mutation remains default-off and the D.2-D production release gate remains **Blocked**.
 
 ## 11. Agent process configuration
 
