@@ -13578,6 +13578,85 @@ async fn wait_device_agent_mtu_job(
     }
 }
 
+async fn assert_device_agent_mtu_job_rejected_before_operations(
+    db: &sea_orm::DatabaseConnection,
+    tenant_id: Uuid,
+    job_id: Uuid,
+    work_plan_id: Uuid,
+    task_id: Uuid,
+    interface: &str,
+    expected_mtu: u64,
+) {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.status,job.retry_safety,job.attempts,task.status AS task_status, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id)::bigint AS job_owners, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS operation_runs, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id)::bigint AS agent_commands, \
+                    (SELECT count(*) FROM work_plan_events event WHERE event.tenant_id=job.tenant_id AND event.work_plan_id=$3 AND event.event_type='automated_task_job_state_projected' AND event.object_kind='task' AND event.object_id=$4 AND event.metadata->>'job_id'=job.id::text AND event.metadata->>'job_status'='failed')::bigint AS failed_task_projections \
+             FROM jobs job \
+             JOIN work_plan_task_jobs link ON link.tenant_id=job.tenant_id AND link.job_id=job.id \
+             JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id AND task.id=link.task_id \
+             WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![
+                tenant_id.into(),
+                job_id.into(),
+                work_plan_id.into(),
+                task_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect rejected production MTU Job admission")
+        .expect("rejected production MTU Job exists");
+    let status: String = row.try_get_by("status").expect("read rejected Job status");
+    let retry_safety: String = row
+        .try_get_by("retry_safety")
+        .expect("read rejected Job retry safety");
+    let attempts: i16 = row
+        .try_get_by("attempts")
+        .expect("read rejected Job attempts");
+    let task_status: String = row
+        .try_get_by("task_status")
+        .expect("read rejected Task status");
+    let job_owners: i64 = row
+        .try_get_by("job_owners")
+        .expect("read rejected Job owner count");
+    let operation_runs: i64 = row
+        .try_get_by("operation_runs")
+        .expect("read rejected Operation Run count");
+    let agent_commands: i64 = row
+        .try_get_by("agent_commands")
+        .expect("read rejected Agent command count");
+    let failed_task_projections: i64 = row
+        .try_get_by("failed_task_projections")
+        .expect("read rejected Task projection count");
+
+    assert_eq!(status, "failed");
+    assert_eq!(retry_safety, "non_replayable");
+    assert_eq!(attempts, 1);
+    assert_eq!(task_status, "failed");
+    assert_eq!(job_owners, 0, "preflight rejection retains no Job owner");
+    assert_eq!(
+        operation_runs, 0,
+        "preflight rejection creates no Operation Run"
+    );
+    assert_eq!(
+        agent_commands, 0,
+        "preflight rejection sends no Agent command"
+    );
+    assert_eq!(failed_task_projections, 1);
+
+    let observed = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", interface])
+        .output()
+        .expect("inspect interface after preflight rejection");
+    assert!(observed.status.success(), "read MTU target after rejection");
+    let observed: Value =
+        serde_json::from_slice(&observed.stdout).expect("decode interface after rejection");
+    assert_eq!(observed[0]["mtu"], expected_mtu);
+}
+
 #[tokio::test]
 #[ignore = "requires isolated network namespace, disposable PostgreSQL socket, and real Device Agent processes"]
 async fn phase3_d2_full_core_device_agent_operations() {
@@ -13817,6 +13896,150 @@ async fn phase3_d2_full_core_device_agent_operations() {
     eprintln!(
         "Production MTU Job evidence: plan={mtu_plan_id}, job={mtu_job_id}, work_plan={mtu_work_plan_id}, task={mtu_task_id}, apply_run={}, verify_run={}, interface={}, mtu=1423, task_status={mtu_task_status}",
         mtu_job_result["apply_run_id"], mtu_job_result["verify_run_id"], mtu_specs[0].1,
+    );
+
+    // Handler admission rejects stale Plan digests and missing / revoked
+    // Discovery authorization before Resource reservation or Agent dispatch.
+    let (stale_digest_plan, _) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &mtu_specs,
+        "Reject stale MTU Plan digest",
+        1424,
+    )
+    .await;
+    let (stale_digest_job, stale_digest_work_plan, stale_digest_task) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            mtu_specs[0].0,
+            stale_digest_plan,
+            &"0".repeat(64),
+        )
+        .await;
+    let (stale_digest_status, _, stale_digest_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, stale_digest_job).await;
+    assert_eq!(stale_digest_status, "failed");
+    assert_eq!(stale_digest_task_status, "failed");
+    assert_device_agent_mtu_job_rejected_before_operations(
+        &db,
+        owner.tenant_id,
+        stale_digest_job,
+        stale_digest_work_plan,
+        stale_digest_task,
+        &mtu_specs[0].1,
+        1423,
+    )
+    .await;
+
+    let (missing_approval_plan, missing_approval_digest) = create_device_agent_operation_plan(
+        &db,
+        &core_a.url,
+        &owner,
+        &approver,
+        &mtu_specs,
+        "Reject MTU Plan without human Approval",
+        1424,
+    )
+    .await;
+    let deleted_approvals = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM operation_approvals WHERE tenant_id=$1 AND plan_id=$2",
+            vec![owner.tenant_id.into(), missing_approval_plan.into()],
+        ))
+        .await
+        .expect("remove the human Approval for the missing-approval test");
+    assert_eq!(deleted_approvals.rows_affected(), 1);
+    let (missing_approval_job, missing_approval_work_plan, missing_approval_task) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            mtu_specs[0].0,
+            missing_approval_plan,
+            &missing_approval_digest,
+        )
+        .await;
+    let (missing_approval_status, _, missing_approval_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, missing_approval_job).await;
+    assert_eq!(missing_approval_status, "failed");
+    assert_eq!(missing_approval_task_status, "failed");
+    assert_device_agent_mtu_job_rejected_before_operations(
+        &db,
+        owner.tenant_id,
+        missing_approval_job,
+        missing_approval_work_plan,
+        missing_approval_task,
+        &mtu_specs[0].1,
+        1423,
+    )
+    .await;
+
+    let (revoked_authorization_plan, revoked_authorization_digest) =
+        create_device_agent_operation_plan(
+            &db,
+            &core_a.url,
+            &owner,
+            &approver,
+            &mtu_specs,
+            "Reject MTU Plan after Discovery Authorization revocation",
+            1424,
+        )
+        .await;
+    let revoked_authorization = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT adapter_authorizations ->> $3 AS authorization_id FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+            vec![
+                owner.tenant_id.into(),
+                revoked_authorization_plan.into(),
+                mtu_specs[0].0.to_string().into(),
+            ],
+        ))
+        .await
+        .expect("read Plan-bound Discovery Authorization")
+        .expect("Plan-bound Discovery Authorization exists");
+    let revoked_authorization_id: Uuid = revoked_authorization
+        .try_get_by::<String, _>("authorization_id")
+        .expect("decode Plan-bound Discovery Authorization ID")
+        .parse()
+        .expect("Plan-bound Discovery Authorization ID is a UUID");
+    let revoked = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE discovery_authorizations SET enabled=false WHERE tenant_id=$1 AND id=$2",
+            vec![owner.tenant_id.into(), revoked_authorization_id.into()],
+        ))
+        .await
+        .expect("revoke the Plan-bound Discovery Authorization");
+    assert_eq!(revoked.rows_affected(), 1);
+    let (revoked_authorization_job, revoked_authorization_work_plan, revoked_authorization_task) =
+        create_device_agent_mtu_job(
+            &core_a.url,
+            &owner,
+            mtu_specs[0].0,
+            revoked_authorization_plan,
+            &revoked_authorization_digest,
+        )
+        .await;
+    let (revoked_authorization_status, _, revoked_authorization_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, revoked_authorization_job).await;
+    assert_eq!(revoked_authorization_status, "failed");
+    assert_eq!(revoked_authorization_task_status, "failed");
+    assert_device_agent_mtu_job_rejected_before_operations(
+        &db,
+        owner.tenant_id,
+        revoked_authorization_job,
+        revoked_authorization_work_plan,
+        revoked_authorization_task,
+        &mtu_specs[0].1,
+        1423,
+    )
+    .await;
+    eprintln!(
+        "Production MTU Handler preflight evidence: stale Plan digest, missing human Approval, and revoked Discovery Authorization were rejected before reservation or Agent dispatch."
     );
 
     // Live partial Apply: one Agent dies after the iproute2 write, its restart

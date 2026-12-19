@@ -1,6 +1,6 @@
 # Phase 3.2-D.2 Release Gate — Handover
 
-**Updated:** 2026-12-17<br>
+**Updated:** 2026-12-19<br>
 **Repository:** `Marusoftware/Marron`<br>
 **Working directory:** `/home/maruo/ドキュメント/programs/Marron`<br>
 **Branch:** `codex/phase3-2-d2-release-gate`<br>
@@ -9,9 +9,9 @@
 
 ## 1. Current decision
 
-**D.2-D development may proceed. The production release gate remains Blocked; do not register or enable a production mutating WorkPlan Job Handler.**
+**D.2-D development may proceed. The production release gate remains Blocked. Keep both mutation gates default-off in production.**
 
-The current production WorkPlan handler is the read-only `resource.state.collect` handler. It intentionally supports one target Resource. Database ownership fencing and the tested Core process behavior do not establish endpoint-side fencing for a mutating Adapter. No automatic Approval, arbitrary command execution, replay of uncertain non-idempotent work, or automatic release of an Indeterminate owner is permitted.
+The typed `resource.interface.mtu.set` WorkPlan Handler is registered only when `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS=1`, and the Linux Native Adapter separately requires `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS=1`. Both remain default-off and must stay disabled in production while the failure and authorization matrices remain open. No automatic Approval, arbitrary command execution, replay of uncertain non-idempotent work, or automatic release of an Indeterminate owner is permitted.
 
 ## 2. Working-tree safety
 
@@ -337,3 +337,12 @@ Continue on branch `codex/phase3-2-d2-release-gate`. The typed production WorkPl
 - Extended `phase3_d2_full_core_device_agent_operations` with a production Handler Verify-mismatch case. A private one-shot wrapper for the test Agent performs the approved MTU command, injects one controlled state change before Verify, and allows the Handler's Rollback command to restore the saved MTU. The test verifies the full Run / Agent command sequence, terminal failed Job / Task projection, compensation Outbox proof, three phase Audit records, and zero remaining owners.
 - `bash scripts/test-device-agent-operations.sh` passed after the final fixture refactor (`1 passed; 0 failed; 0 ignored`, test body 71.15 seconds). `cargo test --locked --bin marron-core job_handlers::tests` passed 5 / 5; `cargo test --locked --bin marron-core` passed 68 / 68 with 48 intentionally ignored; Clippy with warnings denied passed; feature-enabled all-target check passed with the existing test-harness-only `workplans_httpapi::router` dead-code warning; all 35 disposable PostgreSQL integration cases passed; shell syntax checks and `git diff --check` passed.
 - The real-Agent Verify-failure / successful-Rollback gate is now closed. Production Handler process-stop / lost-response / persistence-boundary checks, Handler-specific Authorization / Plan / enrollment matrix, multi-Core overlapping Resource sets, remaining Maintenance and Resolution failure boundaries, unresolved-command Agent replacement / lost-ledger recovery, and partial Apply / indeterminate Rollback recovery remain open. Production release remains **Blocked**. Preserve both mutation gates as default-off. Commit `68fc43917bbac36a015a9b335fabf4d4bc1c3df8` was pushed as a fast-forward to the existing PR #14 branch. PR #14 remains Open / Draft. No approval, Ready-for-review transition, or merge was performed.
+
+## 31. Progress update — 2026-12-19 (Production Handler admission preflight)
+
+- Extended `phase3_d2_full_core_device_agent_operations` with three invalid WorkPlan Job submissions through the production `resource.interface.mtu.set` Handler. The cases use a stale Plan digest, a removed human Approval, and a disabled Plan-bound Discovery Authorization.
+- Each Job and Task reaches `failed` with one NonReplayable Attempt and one failed Task projection. PostgreSQL confirms zero Job Resource owners, zero Operation Runs, and zero Device Agent command rows. The isolated interface remains at its pre-test MTU of 1423 in all three cases.
+- The first run found a test-only SQL decoding mismatch because `jobs.attempts` is `smallint`. The fixture now decodes it as `i16`. The final `bash scripts/test-device-agent-operations.sh` run passed (`1 passed; 0 failed; 0 ignored`, test body 70.72 seconds) against disposable PostgreSQL and dummy interfaces in the temporary user / network namespace. The same run also repeated the existing real-Agent Resolution, Recovery, and MTU compensation scenarios successfully.
+- `cargo test --locked --bin marron-core` passed (68 passed, 0 failed, 48 ignored). `cargo clippy --all-targets --locked -- -D warnings`, `cargo check --locked --features test-core-harness,device-agent-netns-tests --all-targets`, `cargo fmt --all -- --check`, `bash -n scripts/test-device-agent-operations.sh`, and `git diff --check` passed. The feature-enabled check emitted the existing test-harness-only `workplans_httpapi::router` dead-code warning.
+- Admission cases closed by this increment: stale Plan digest, missing human Approval, and revoked Discovery Authorization. Still open: requester Policy / Principal changes, missing Agent enrollment, Device Identity / Epoch mismatch, old Generation, and Job / direct Operations contention through the production Handler.
+- Production Handler process-stop / lost-response / persistence-boundary checks, exhaustive multi-Core overlapping Resource sets, remaining Maintenance and Resolution failure boundaries, unresolved-command Agent replacement / lost-ledger recovery, and partial Apply / Indeterminate Rollback recovery remain open. Production release remains **Blocked**. Both mutation gates remain default-off in production.
