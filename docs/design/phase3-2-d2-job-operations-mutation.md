@@ -1,12 +1,12 @@
 # Phase 3.2-D.2 — Job / Operations Mutation Integration
 
-**Status:** D.2-A design accepted. D.2-B ownership / direct Operations recovery was delivered in merged PR #12. D.2-C Job-to-Operations handoff is implemented and verified in the branch for Draft PR #13. The full PostgreSQL 18 integration script passes all 21 configured cases, including D.2-C. The extended multi-process / multi-Core failure matrix remains a release gate.
+**Status:** D.2-A design accepted. D.2-B ownership / direct Operations recovery was delivered in merged PR #12. D.2-C Job-to-Operations handoff was merged in PR #13 on 2026-12-07. D.2-D's first typed MTU Job Handler is implemented on the PR #14 Draft branch. The 2026-12-19 disposable PostgreSQL / two-Core / real-Agent campaign covers normal Apply / Verify, guarded compensation, admission checks, post-write response-loss Recovery, Indeterminate Rollback, live Job-versus-Direct-Operations contention, and fail-closed Identity / Epoch / ledger recovery refusal. The production Handler remains limited to one Resource and one typed MTU action. Its full stage-by-stage interruption matrix and the remaining Maintenance, Direct Operations Resolution, partial multi-action recovery, and infrastructure stress gates remain open. Both production mutation settings remain default-off and production release remains **Blocked**. See [D.2-D first mutating Job Handler](./phase3-2-d2-d-first-mutating-job-handler.md) and [D.2 release-gate verification](./phase3-2-d2-release-gate-verification.md).
 
 **Baseline:** `main` at `d96faf37f473b8a3415ed68d1c5e054db8a10328`; D.1 implementation at `683d7c007e7e4970825ca3bb12bb80003e120ca2`.
 
-**Related implementation PRs:** [#12 — merged; D.1 / D.2-A / D.2-B](https://github.com/Marusoftware/Marron/pull/12) · [#13 — Draft; D.2-C](https://github.com/Marusoftware/Marron/pull/13).
+**Related implementation PRs:** [#12 — merged; D.1 / D.2-A / D.2-B](https://github.com/Marusoftware/Marron/pull/12) · [#13 — merged; D.2-C](https://github.com/Marusoftware/Marron/pull/13).
 
-This document records the implementation findings, the accepted Resource ownership model, the Job / Operations contract, and the work that must precede a mutating Job Handler. D.2-B is recorded in [Resource Execution Ownership Registry and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md); D.2-C is recorded in [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md). No mutating Job Handler is enabled by these increments.
+This document preserves the D.2-A design and D.2-B / D.2-C implementation history. D.2-B is recorded in [Resource Execution Ownership Registry and Operations Recovery](./phase3-2-d2-b-resource-execution-ownership-recovery.md); D.2-C is recorded in [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md). The first D.2-D Handler and its current verification boundary are recorded separately in [the D.2-D implementation record](./phase3-2-d2-d-first-mutating-job-handler.md).
 
 ## 1. Decision
 
@@ -191,10 +191,10 @@ All lock consumers must migrate together: Job acquisition / renewal / recovery /
 
 1. **D.2-A — Design (this document):** accepted shared ownership direction, authorization contract, crash behavior, state mapping, and migration constraints.
 2. **D.2-B — Ownership and recovery foundation (implemented; merged in PR #12):** adds the Registry, persistent Resource generations, legacy-lock migration / read-only views, direct Operation Run fencing / Indeterminate / resolution, Core recovery worker, and unified lock readers / writers. The configured PostgreSQL 18 migration and runtime integration suite passed for that increment. Multi-process Core crash campaigns and exhaustive simultaneous Job / Operations acquisition stress remain release gates.
-3. **D.2-C — Operations Job API (implemented and integration-verified):** adds the transactional Job-to-Run handoff and atomic return, keeps ownership across Apply / Verify / Rollback, and connects Job / Run resolution and Audit / Outbox evidence. The PostgreSQL integration case also verifies that a failed Verify is recorded independently and proceeds to Rollback while the Job retains the complete Resource set between phases. All 21 configured PostgreSQL integration cases pass against the disposable PostgreSQL 18 container.
-4. **D.2-D — First mutating Handler:** enable one explicitly typed Task kind using an existing current Plan and human Approval. Keep arbitrary Adapter commands and automatic Approval out of the Handler contract.
+3. **D.2-C — Operations Job API (implemented and merged in PR #13):** adds the transactional Job-to-Run handoff and atomic return, keeps ownership across Apply / Verify / Rollback, and connects Job / Run resolution and Audit / Outbox evidence. The PostgreSQL integration case also verifies that a failed Verify is recorded independently and proceeds to Rollback while the Job retains the complete Resource set between phases. At merge time, all 21 configured PostgreSQL integration cases passed against the disposable PostgreSQL 18 container; the later release-gate campaign and its 22-case result are recorded separately.
+4. **D.2-D — First mutating Handler (implemented on PR #14):** registers one explicitly typed MTU Task kind behind a separate default-off registration gate and uses an existing current Plan and human Approval. Arbitrary Adapter commands and automatic Approval remain outside the Handler contract. Its incomplete real-Agent and crash-recovery evidence remains a production release gate.
 
-Do not start D.2-D until D.2-B and D.2-C pass the concurrency, multi-Core, stale-generation, crash-recovery, Protection / Maintenance, Approval invalidation, rollback, Indeterminate, and Tenant-isolation checks below.
+The D.2-D development implementation may proceed behind its default-off gates. Do not enable production mutations until D.2-B, D.2-C, and the new Handler pass the concurrency, multi-Core, stale-generation, crash-recovery, Protection / Maintenance, Approval invalidation, Rollback, Indeterminate, and Tenant-isolation checks below and the outstanding release gates in [the D.2 verification record](./phase3-2-d2-release-gate-verification.md) are closed.
 
 ## 9. Required verification before mutation is enabled
 
@@ -209,7 +209,7 @@ Do not start D.2-D until D.2-B and D.2-C pass the concurrency, multi-Core, stale
 - Cancellation before and after handoff; retry and replay rules; Task Verification and WorkPlan close-out.
 - Audit, Outbox, Job Attempt, Operation Run Step, evidence, and migration Down refusal with unresolved ownership.
 
-For D.2-B implementation status and verification history, see [the D.2-B implementation record](./phase3-2-d2-b-resource-execution-ownership-recovery.md). For the D.2-C transaction and verification results, see [the D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md). Multi-process failure campaigns remain release gates.
+For D.2-B implementation status and verification history, see [the D.2-B implementation record](./phase3-2-d2-b-resource-execution-ownership-recovery.md). For the D.2-C transaction and verification results, see [the D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md). The [D.2 release-gate verification record](./phase3-2-d2-release-gate-verification.md) tracks the remaining multi-process and multi-Core failure campaigns.
 
 ## 10. Plugin Handler boundary
 
@@ -221,3 +221,7 @@ Future Plugin Handlers must call the same Core-owned Operations Execution servic
 - A Job approval-wait state is not present. Initial Job mutation is restricted to an already prepared and approved Plan; asynchronous approval waiting is a separate extension.
 - Direct Operations Run resolution is implemented in D.2-B. D.2-C adds Job-originated Run recovery and atomic coordination with Job resolution. The direct Operations resolver continues to refuse Job-originated Runs, and neither resolver may release a Resource while the other side remains Indeterminate.
 - Device-side fencing is adapter / protocol dependent. Until an already dispatched command can be proven stopped or completed, the Core must retain Indeterminate ownership and require observation / evidence.
+
+## 12. D.2-D first mutating Handler
+
+The first implementation is limited to one Linux interface MTU change through the existing Operations and enrolled Device Agent path. It has independent Handler-registration and Adapter-mutation gates, requires the current approved Plan digest and a distinct human approver, and declares the Job NonReplayable. The implementation, two gate variables, typed Task schema, Recovery behavior, test results, and remaining release gates are recorded in [D.2-D first mutating Job Handler](./phase3-2-d2-d-first-mutating-job-handler.md).

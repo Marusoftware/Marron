@@ -1,6 +1,6 @@
 # Phase 3.2-D.2-B — Resource Execution Ownership Registry and Operations Recovery
 
-**Status:** D.2-B implementation and its PostgreSQL 18 migration / Recovery integration checks were delivered in merged PR #12. D.2-C subsequently adds the Job-to-Operations handoff and joint Job / Run resolution in Draft PR #13; see the [D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md). The broader multi-Core failure matrix remains a release gate.
+**Status:** D.2-B implementation and its PostgreSQL 18 migration / Recovery integration checks were delivered in merged PR #12. D.2-C subsequently added the Job-to-Operations handoff and joint Job / Run resolution in merged PR #13; see the [D.2-C implementation record](./phase3-2-d2-c-atomic-job-operations-handoff.md). Independent-process checks were expanded in the [D.2 release-gate verification record](./phase3-2-d2-release-gate-verification.md); full Core crash and multi-host coverage remains outstanding.
 
 **Parent design:** [Phase 3.2-D.2 — Job / Operations Mutation Integration](./phase3-2-d2-job-operations-mutation.md).
 

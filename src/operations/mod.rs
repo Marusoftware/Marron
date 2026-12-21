@@ -7,7 +7,7 @@
 pub mod adapter;
 pub mod adapter_bridge;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::{auth, operations::adapter::*};
+use crate::{adapters::DeviceCommandFence, auth, operations::adapter::*};
 
 const MAX_PLAN_RESOURCES: usize = 100;
 const MAX_PLAN_STEPS: usize = 500;
@@ -437,6 +437,7 @@ pub async fn preview_plan(
         db,
         tenant_id,
         &details.plan.adapter_id,
+        true,
         &details.resource_ids,
         &authorization_ids,
     )
@@ -517,6 +518,7 @@ pub async fn preview_plan(
         db,
         tenant_id,
         &details.plan.adapter_id,
+        true,
         &details.resource_ids,
         &request.authorization_ids,
     )
@@ -627,6 +629,20 @@ pub async fn preview_plan(
     }
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
     ensure_action_allowed(&tx, tenant_id, &details.resource_ids, "operations:preview").await?;
+    let committed_authorization_snapshot = authorization_target_snapshot(
+        &tx,
+        tenant_id,
+        &details.plan.adapter_id,
+        true,
+        &details.resource_ids,
+        &request.authorization_ids,
+    )
+    .await?;
+    if committed_authorization_snapshot.fingerprints != authorization_snapshot.fingerprints {
+        return Err(OperationsError::Conflict(
+            "a Discovery authorization changed while Preview was being committed; request a fresh Preview",
+        ));
+    }
     execute(
         &tx,
         "DELETE FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2",
@@ -895,6 +911,9 @@ struct AuthorizationTargetRow {
     resource_id: Uuid,
     adapter_id: String,
     target: JsonValue,
+    enabled: bool,
+    read_allowed: bool,
+    config_change_allowed: bool,
 }
 
 struct AuthorizationTargetSnapshot {
@@ -910,6 +929,7 @@ async fn authorization_target_snapshot(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     adapter_id: &str,
+    require_config_change: bool,
     resource_ids: &[Uuid],
     authorization_ids: &BTreeMap<Uuid, Uuid>,
 ) -> Result<AuthorizationTargetSnapshot, OperationsError> {
@@ -921,10 +941,15 @@ async fn authorization_target_snapshot(
                 "a Discovery authorization references a Resource outside this Plan",
             ));
         }
+        // Keep the selected Authorization stable through the caller's
+        // transaction. Preview commit and the execution boundary call this
+        // after locking Resources, so a concurrent retarget / revoke cannot
+        // slip between the final check and the Plan or Run commit. The
+        // BTreeMap iteration above gives multi-Resource callers one lock order.
         let row: Option<AuthorizationTargetRow> = fetch_one(
             db,
-            "SELECT resource_id, adapter_id, target FROM discovery_authorizations \
-             WHERE tenant_id = $1 AND id = $2 AND resource_id = $3",
+            "SELECT resource_id, adapter_id, target, enabled, read_allowed, config_change_allowed FROM discovery_authorizations \
+             WHERE tenant_id = $1 AND id = $2 AND resource_id = $3 FOR SHARE",
             vec![
                 tenant_id.into(),
                 (*authorization_id).into(),
@@ -942,11 +967,21 @@ async fn authorization_target_snapshot(
                 "a selected Discovery authorization belongs to a different Resource or Adapter",
             ));
         }
+        if !row.enabled
+            || !row.read_allowed
+            || (require_config_change && !row.config_change_allowed)
+        {
+            return Err(OperationsError::Conflict(
+                "a selected Discovery authorization no longer permits reading and configuration changes for Operations",
+            ));
+        }
         let fingerprint = json_digest(&json!({
             "authorization_id": authorization_id,
             "tenant_id": tenant_id,
             "resource_id": resource_id,
             "adapter_id": adapter_id,
+            "enabled": row.enabled,
+            "read_allowed": row.read_allowed,
             "target": row.target,
         }))?;
         targets.insert(*resource_id, row.target);
@@ -1077,17 +1112,33 @@ async fn apply_plan_inner(
             )
             .await?;
         }
-        mark_external_start(db, &active).await?;
+        mark_external_start(db, &active, Some(&mut execution_request)).await?;
         let report = registry
             .apply(&execution_request)
             .await
             .map_err(OperationsError::Adapter)?;
+        #[cfg(feature = "test-core-harness")]
+        if active.plan.adapter_id == crate::test_support::core_crash_adapter::ADAPTER_ID {
+            crate::test_support::core_crash_adapter::wait_after_apply_completion(
+                active.plan.id,
+                active.id,
+                &active.resource_ids,
+                &report,
+            )
+            .await
+            .map_err(OperationsError::Adapter)?;
+        }
         let (status, step_count) =
             persist_step_results(db, &active, "apply", &report.steps).await?;
         if step_count == 0 {
             return Err(OperationsError::Conflict(
                 "the Adapter Registry returned no execution step results",
             ));
+        }
+        if status != "succeeded" {
+            return Err(OperationsError::Adapter(AdapterError::Failed(
+                format!("Apply completed with {status} Resource outcomes; every target remains fenced for reconciliation"),
+            )));
         }
         finish_run(
             db,
@@ -1229,7 +1280,7 @@ async fn verify_plan_inner(
             .await
             .map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.verify")?;
-        mark_external_start(db, &active).await?;
+        mark_external_start(db, &active, None).await?;
         let report = registry
             .verify(&active.request)
             .await
@@ -1411,16 +1462,16 @@ async fn rollback_plan_inner(
         let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids, &active.request.plan.authorization_targets, &active.request.plan.desired_state)
             .await.map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.rollback")?;
-        mark_external_start(db, &active).await?;
+        mark_external_start(db, &active, Some(&mut rollback_request)).await?;
         let report = registry.rollback(&rollback_request).await.map_err(OperationsError::Adapter)?;
         let (step_status, step_count) = persist_step_results(db, &active, "rollback", &report.steps).await?;
         if step_count == 0 {
             return Err(OperationsError::Conflict("the Adapter Registry returned no rollback step results"));
         }
         let status = step_status.as_str();
-        if active.job_lease.is_some() && status != "succeeded" {
+        if status != "succeeded" {
             return Err(OperationsError::Adapter(AdapterError::Failed(
-                format!("Job-origin Rollback returned {status}; human reconciliation is required"),
+                format!("Rollback returned {status} Resource outcomes; every target remains fenced for reconciliation"),
             )));
         }
         finish_run(db, &active, "rollback", status, report.adapter_run_id.as_deref(), Some(&report.summary), json!({ "steps": report.steps })).await?;
@@ -1569,10 +1620,19 @@ async fn start_run(
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
         })?;
+    let run_id = Uuid::new_v4();
+    let lease_owner = Uuid::new_v4();
+    let lease_generation = 1_i64;
+    lock_resources(&tx, tenant_id, &details.resource_ids).await?;
+    ensure_resource_unowned(&tx, tenant_id, &details.resource_ids).await?;
+    ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await?;
+    // Authorization rows are locked only after the sorted Resource rows,
+    // matching Preview and the external-start transaction's lock order.
     let authorization_snapshot = authorization_target_snapshot(
         &tx,
         tenant_id,
         &details.plan.adapter_id,
+        phase != "verify",
         &details.resource_ids,
         &authorization_ids,
     )
@@ -1616,14 +1676,8 @@ async fn start_run(
         preview: adapter_plan,
         backup_references: Vec::new(),
         backup_payloads: None,
+        device_commands: BTreeMap::new(),
     };
-
-    let run_id = Uuid::new_v4();
-    let lease_owner = Uuid::new_v4();
-    let lease_generation = 1_i64;
-    lock_resources(&tx, tenant_id, &details.resource_ids).await?;
-    ensure_resource_unowned(&tx, tenant_id, &details.resource_ids).await?;
-    ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await?;
     execute(
         &tx,
         "SELECT set_config('marron.protection_model', 'requests', true)",
@@ -1768,8 +1822,9 @@ async fn start_job_run(
     phase: &str,
     digest: &str,
 ) -> Result<ActiveRun, OperationsError> {
-    // D.2-A lock order: WorkPlan, matching Maintenance owner roots, Task,
-    // Job/Attempt, Operation Plan, sorted Resource rows, then Registry rows.
+    // Match Job Recovery's Job-first order, then lock WorkPlan, matching
+    // Maintenance owner roots, Task, Operation Plan, sorted Resources, and
+    // finally the Resource Execution Registry.
     let tx = db.begin().await?;
     let binding: JobOperationBinding = fetch_one(
         &tx,
@@ -1780,6 +1835,34 @@ async fn start_job_run(
     .ok_or(OperationsError::Conflict(
         "Job-origin Operations require an immutable WorkPlan Task Job link",
     ))?;
+    let claim: Option<JobOperationClaim> = fetch_one(
+        &tx,
+        "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested,job.lease_until \
+         FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id \
+           AND attempt.job_id=job.id AND attempt.attempt_number=$3 \
+           AND attempt.lease_owner=$4 AND attempt.generation=$5 \
+         WHERE job.tenant_id=$1 AND job.id=$2 AND job.status='running' \
+           AND job.lease_owner=$4 AND job.generation=$5 AND job.lease_until>clock_timestamp() \
+           AND attempt.status='running' FOR UPDATE OF job,attempt",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.lease_owner.into(),
+            lease.generation.into(),
+        ],
+    )
+    .await?;
+    let Some(claim) = claim else {
+        return Err(OperationsError::Conflict(
+            "the exact Job Attempt lease is no longer current",
+        ));
+    };
+    if claim.cancel_requested {
+        return Err(OperationsError::Conflict(
+            "Job cancellation was requested before Operations handoff",
+        ));
+    }
     let work_plan: Option<PlanRunGuard> = fetch_one(
         &tx,
         "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
@@ -1858,35 +1941,6 @@ async fn start_job_run(
     }) {
         return Err(OperationsError::Conflict(
             "WorkPlan Task is no longer an eligible running Automated Task",
-        ));
-    }
-
-    let claim: Option<JobOperationClaim> = fetch_one(
-        &tx,
-        "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested,job.lease_until \
-         FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id \
-           AND attempt.job_id=job.id AND attempt.attempt_number=$3 \
-           AND attempt.lease_owner=$4 AND attempt.generation=$5 \
-         WHERE job.tenant_id=$1 AND job.id=$2 AND job.status='running' \
-           AND job.lease_owner=$4 AND job.generation=$5 AND job.lease_until>clock_timestamp() \
-           AND attempt.status='running' FOR UPDATE OF job,attempt",
-        vec![
-            lease.tenant_id.into(),
-            lease.job_id.into(),
-            lease.attempt_number.into(),
-            lease.lease_owner.into(),
-            lease.generation.into(),
-        ],
-    )
-    .await?;
-    let Some(claim) = claim else {
-        return Err(OperationsError::Conflict(
-            "the exact Job Attempt lease is no longer current",
-        ));
-    };
-    if claim.cancel_requested {
-        return Err(OperationsError::Conflict(
-            "Job cancellation was requested before Operations handoff",
         ));
     }
 
@@ -2037,6 +2091,53 @@ async fn start_job_run(
     // Registry check happens only after these locks have been acquired.
     lock_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
     ensure_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+
+    // The initial Policy check above may have preceded a wait on one of the
+    // Resource row locks. Re-check after that wait, while holding a shared
+    // lock on the requester row. Policy/user mutation paths take the matching
+    // exclusive lock, so authority cannot be revoked between this check and
+    // the committed Job-to-Operation handoff.
+    auth::lock_policy_subject_for_execution(
+        &tx,
+        lease.tenant_id,
+        binding.requested_by_principal_id,
+    )
+    .await?;
+    let principal: OperationsJobPrincipal = fetch_one(
+        &tx,
+        "SELECT principal.kind,principal.is_system_admin, \
+                COALESCE(local_user.disabled_at IS NOT NULL,false) AS disabled \
+         FROM principals principal LEFT JOIN local_users local_user \
+           ON local_user.principal_id=principal.id \
+         WHERE principal.tenant_id=$1 AND principal.id=$2",
+        vec![
+            lease.tenant_id.into(),
+            binding.requested_by_principal_id.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::PermissionDenied)?;
+    if principal.disabled {
+        return Err(OperationsError::PermissionDenied);
+    }
+    for resource_id in &details.resource_ids {
+        for required in &required_actions {
+            if !auth::authorize_principal(
+                &tx,
+                lease.tenant_id,
+                binding.requested_by_principal_id,
+                &principal.kind,
+                principal.is_system_admin,
+                required,
+                Some(*resource_id),
+            )
+            .await?
+            {
+                return Err(OperationsError::PermissionDenied);
+            }
+        }
+    }
+
     let expected_owners: Option<JobOperationOwnerSet> = fetch_one(
         &tx,
         "SELECT \
@@ -2091,6 +2192,7 @@ async fn start_job_run(
         &tx,
         lease.tenant_id,
         &details.plan.adapter_id,
+        phase != "verify",
         &details.resource_ids,
         &authorization_ids,
     )
@@ -2136,6 +2238,7 @@ async fn start_job_run(
         preview: adapter_plan,
         backup_references: Vec::new(),
         backup_payloads: None,
+        device_commands: BTreeMap::new(),
     };
 
     let run_id = Uuid::new_v4();
@@ -2241,6 +2344,19 @@ async fn start_job_run(
     .await
     .map_err(|_| OperationsError::Conflict("could not persist the Job Operations handoff event"))?;
     tx.commit().await?;
+    #[cfg(feature = "test-core-harness")]
+    crate::test_support::core_crash_adapter::wait_after_job_operation_handoff(
+        lease.tenant_id,
+        plan_id,
+        run_id,
+        phase,
+        lease.job_id,
+        lease.attempt_number,
+        lease.generation,
+        &details.resource_ids,
+    )
+    .await
+    .map_err(OperationsError::Adapter)?;
     Ok(ActiveRun {
         id: run_id,
         phase: phase.to_owned(),
@@ -2288,13 +2404,110 @@ async fn check_preconditions(
             )
             .await
             .map_err(OperationsError::Adapter)?;
-        if json_digest(expected_state)? != json_digest(&current)? {
+        let expected_digest = precondition_state_digest(expected_state)?;
+        let current_digest = precondition_state_digest(&current)?;
+        if expected_digest != current_digest {
+            let expected_fields = expected_state
+                .as_object()
+                .map(|value| value.keys().cloned().collect::<BTreeSet<_>>())
+                .unwrap_or_default();
+            let current_fields = current
+                .as_object()
+                .map(|value| value.keys().cloned().collect::<BTreeSet<_>>())
+                .unwrap_or_default();
+            let changed_fields = expected_fields
+                .union(&current_fields)
+                .filter(|field| expected_state.get(*field) != current.get(*field))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut changed_paths = Vec::new();
+            collect_changed_json_paths(expected_state, &current, "", &mut changed_paths);
+            tracing::warn!(
+                resource_id = %resource_id,
+                expected_digest = %expected_digest,
+                current_digest = %current_digest,
+                ?changed_fields,
+                ?changed_paths,
+                "Adapter state changed after the saved Preview"
+            );
             return Err(OperationsError::Conflict(
                 "device state changed after preview; create a new preview before applying",
             ));
         }
     }
     Ok(())
+}
+
+fn precondition_state_digest(state: &JsonValue) -> Result<String, OperationsError> {
+    let mut stable_state = state.clone();
+    // Linux bridge link details include runtime countdowns (for example
+    // gc_timer and hello_timer). They naturally change between Preview and
+    // Apply even when no configuration changed, so exclude those fields from
+    // the optimistic precondition while retaining the stable bridge config.
+    for collection in ["interfaces", "bridges"] {
+        let Some(items) = stable_state
+            .get_mut(collection)
+            .and_then(JsonValue::as_array_mut)
+        else {
+            continue;
+        };
+        for item in items {
+            let is_bridge = item.get("kind").and_then(JsonValue::as_str) == Some("bridge");
+            if !is_bridge {
+                continue;
+            }
+            if let Some(info) = item.get_mut("info").and_then(JsonValue::as_object_mut) {
+                for field in [
+                    "gc_timer",
+                    "hello_timer",
+                    "tcn_timer",
+                    "topology_change_timer",
+                ] {
+                    info.remove(field);
+                }
+            }
+        }
+    }
+    json_digest(&stable_state)
+}
+
+fn collect_changed_json_paths(
+    expected: &JsonValue,
+    current: &JsonValue,
+    path: &str,
+    changed: &mut Vec<String>,
+) {
+    match (expected, current) {
+        (JsonValue::Object(expected), JsonValue::Object(current)) => {
+            let keys = expected
+                .keys()
+                .chain(current.keys())
+                .collect::<BTreeSet<_>>();
+            for key in keys {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match (expected.get(key), current.get(key)) {
+                    (Some(expected), Some(current)) => {
+                        collect_changed_json_paths(expected, current, &child_path, changed);
+                    }
+                    _ => changed.push(child_path),
+                }
+            }
+        }
+        (JsonValue::Array(expected), JsonValue::Array(current)) => {
+            if expected.len() != current.len() {
+                changed.push(format!("{path}.length"));
+            }
+            for (index, (expected, current)) in expected.iter().zip(current).enumerate() {
+                collect_changed_json_paths(expected, current, &format!("{path}[{index}]"), changed);
+            }
+        }
+        _ if expected != current => changed.push(path.to_owned()),
+        _ => {}
+    }
 }
 
 fn require_capability(report: &CapabilityReport, capability: &str) -> Result<(), OperationsError> {
@@ -2348,7 +2561,7 @@ async fn persist_step_results(
         };
         let step: Option<StepId> = fetch_one(
             &tx,
-            "SELECT id FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2 AND ordinal = $3",
+            "SELECT id,resource_id FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2 AND ordinal = $3",
             vec![tenant_id.into(), plan_id.into(), (result.ordinal as i32).into()],
         ).await?;
         let Some(step) = step else {
@@ -2380,6 +2593,47 @@ async fn persist_step_results(
              VALUES ($1, $2, $3, $4, $5, $6, now())",
             vec![tenant_id.into(), run_id.into(), step.id.into(), status.into(), result.result.clone().into(), result.error.clone().into()],
         ).await?;
+        if let Some(resource_id) = step.resource_id
+            && matches!(phase, "apply" | "rollback")
+            && active.plan.adapter_id == "linux-native"
+        {
+            let command_status = if status == "succeeded" {
+                "succeeded"
+            } else if result
+                .error
+                .as_deref()
+                .is_some_and(|message| message.to_ascii_lowercase().contains("indeterminate"))
+            {
+                "unknown"
+            } else {
+                "failed"
+            };
+            let command_result_digest = json_digest(&result.result)?;
+            let command_summary: String = result
+                .error
+                .as_deref()
+                .unwrap_or_else(|| {
+                    if status == "succeeded" {
+                        "Device Agent command completed"
+                    } else {
+                        "Device Agent command did not complete"
+                    }
+                })
+                .chars()
+                .take(512)
+                .collect();
+            let updated = execute(
+                &tx,
+                "UPDATE operation_device_commands SET status=$5,result_digest=$6,result_summary=$7,updated_at=clock_timestamp() \
+                 WHERE tenant_id=$1 AND run_id=$2 AND resource_id=$3 AND phase=$4",
+                vec![tenant_id.into(),run_id.into(),resource_id.into(),phase.into(),command_status.into(),command_result_digest.into(),command_summary.into()],
+            ).await?;
+            if updated.rows_affected() != 1 {
+                return Err(OperationsError::Conflict(
+                    "the Resource Device Agent command result could not be matched to its persisted operation identity",
+                ));
+            }
+        }
     }
     tx.commit().await?;
     Ok((aggregate.into(), results.len()))
@@ -2434,6 +2688,7 @@ fn summarize_step_results(
 #[derive(FromQueryResult)]
 struct StepId {
     id: Uuid,
+    resource_id: Option<Uuid>,
 }
 
 #[derive(FromQueryResult)]
@@ -2490,11 +2745,40 @@ async fn load_latest_backup_report(
 async fn mark_external_start(
     db: &DatabaseConnection,
     active: &ActiveRun,
+    request: Option<&mut AdapterExecutionRequest>,
 ) -> Result<(), OperationsError> {
     if let Some(lease) = active.job_lease.as_ref() {
-        return mark_job_external_start(db, active, lease).await;
+        return mark_job_external_start(db, active, lease, request).await;
     }
     let tx = db.begin().await?;
+    lock_resources(&tx, active.plan.tenant_id, &active.resource_ids).await?;
+    let authorization_snapshot = authorization_target_snapshot(
+        &tx,
+        active.plan.tenant_id,
+        &active.plan.adapter_id,
+        active.phase != "verify",
+        &active.resource_ids,
+        &active.request.plan.authorization_ids,
+    )
+    .await?;
+    let expected_fingerprints: BTreeMap<Uuid, String> = active
+        .plan
+        .preconditions
+        .get("authorization_target_fingerprints")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            OperationsError::Conflict("the saved Discovery authorization target binding is invalid")
+        })?
+        .unwrap_or_default();
+    if authorization_snapshot.fingerprints != expected_fingerprints
+        || authorization_snapshot.targets != active.request.plan.authorization_targets
+    {
+        return Err(OperationsError::Conflict(
+            "a Discovery authorization changed before the external operation boundary; generate a new Preview",
+        ));
+    }
     let updated = execute(
         &tx,
         "UPDATE operation_runs SET external_started_at=COALESCE(external_started_at,clock_timestamp()),lease_until=clock_timestamp()+interval '15 minutes' \
@@ -2517,8 +2801,288 @@ async fn mark_external_start(
             "Operation Run Resource ownership was lost before Adapter execution",
         ));
     }
+    if let Some(request) = request {
+        prepare_device_command_set(&tx, active, request).await?;
+    }
     tx.commit().await?;
     Ok(())
+}
+
+#[derive(FromQueryResult)]
+struct DeviceCommandOwnerGeneration {
+    resource_id: Uuid,
+    ownership_generation: i64,
+}
+
+#[derive(FromQueryResult)]
+struct PreviousDeviceApplyCommand {
+    operation_id: Uuid,
+}
+
+async fn prepare_device_command_set(
+    tx: &impl ConnectionTrait,
+    active: &ActiveRun,
+    request: &mut AdapterExecutionRequest,
+) -> Result<(), OperationsError> {
+    if request.plan.adapter_id != "linux-native"
+        || !matches!(active.phase.as_str(), "apply" | "rollback")
+    {
+        return Ok(());
+    }
+
+    let owners: Vec<DeviceCommandOwnerGeneration> = fetch_all(
+        tx,
+        "SELECT resource_id,ownership_generation FROM resource_execution_ownerships \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2 \
+           AND state='active' ORDER BY resource_id",
+        vec![active.plan.tenant_id.into(), active.id.into()],
+    )
+    .await?;
+    if owners.len() != active.resource_ids.len()
+        || owners
+            .iter()
+            .map(|owner| owner.resource_id)
+            .collect::<Vec<_>>()
+            != active.resource_ids
+    {
+        return Err(OperationsError::Conflict(
+            "the complete Resource ownership generation set is required before Device Agent dispatch",
+        ));
+    }
+
+    let mut fences = BTreeMap::new();
+    for owner in owners {
+        let step: Option<StepId> = fetch_one(
+            tx,
+            "SELECT id,resource_id FROM operation_plan_steps WHERE tenant_id=$1 AND plan_id=$2 \
+               AND resource_id=$3 ORDER BY ordinal LIMIT 1",
+            vec![
+                active.plan.tenant_id.into(),
+                active.plan.id.into(),
+                owner.resource_id.into(),
+            ],
+        )
+        .await?;
+        let step = step.ok_or(OperationsError::Conflict(
+            "each Device Agent target must have a Resource-scoped Plan step",
+        ))?;
+        let config = crate::device_agent::DeviceAgentClientConfig::load(
+            active.plan.tenant_id,
+            owner.resource_id,
+        )
+        .map_err(|_| {
+            OperationsError::Conflict(
+                "a matching per-Resource Device Agent enrollment config is required before mutation",
+            )
+        })?;
+        let intent = device_agent_intent_for_phase(request, owner.resource_id, &active.phase)?;
+        let intent_digest = json_digest(&intent)?;
+        let retries_operation_id = if active.phase == "apply" {
+            let previous: Option<PreviousDeviceApplyCommand> = fetch_one(
+                tx,
+                "SELECT operation_id FROM operation_device_commands \
+                 WHERE tenant_id=$1 AND plan_id=$2 AND resource_id=$3 AND phase='apply' \
+                   AND status='failed' AND resolution_decision='confirmed_not_applied' \
+                   AND plan_digest=$4 AND intent_digest=$5 \
+                 ORDER BY created_at DESC LIMIT 1",
+                vec![
+                    active.plan.tenant_id.into(),
+                    active.plan.id.into(),
+                    owner.resource_id.into(),
+                    active.request.plan_digest.clone().into(),
+                    intent_digest.clone().into(),
+                ],
+            )
+            .await?;
+            previous.map(|previous| previous.operation_id)
+        } else {
+            None
+        };
+        let compensates_operation_id = if active.phase == "rollback" {
+            let previous: Option<PreviousDeviceApplyCommand> = fetch_one(
+                tx,
+                "SELECT operation_id FROM operation_device_commands \
+                 WHERE tenant_id=$1 AND plan_id=$2 AND resource_id=$3 AND phase='apply' \
+                   AND status='succeeded' AND plan_digest=$4 \
+                 ORDER BY created_at DESC LIMIT 1",
+                vec![
+                    active.plan.tenant_id.into(),
+                    active.plan.id.into(),
+                    owner.resource_id.into(),
+                    active.request.plan_digest.clone().into(),
+                ],
+            )
+            .await?;
+            Some(previous.ok_or(OperationsError::Conflict(
+                "Rollback requires a successfully completed, fenced Apply command for every Resource",
+            ))?.operation_id)
+        } else {
+            None
+        };
+        let operation_id = Uuid::new_v4();
+        execute(
+            tx,
+            "INSERT INTO operation_device_commands \
+             (tenant_id,plan_id,run_id,resource_id,plan_step_id,operation_id,phase,ownership_generation, \
+              device_identity,device_epoch,plan_digest,intent_digest,compensates_operation_id,retries_operation_id,status) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'dispatching')",
+            vec![
+                active.plan.tenant_id.into(),
+                active.plan.id.into(),
+                active.id.into(),
+                owner.resource_id.into(),
+                step.id.into(),
+                operation_id.into(),
+                active.phase.clone().into(),
+                owner.ownership_generation.into(),
+                config.device_identity.into(),
+                config.device_epoch.into(),
+                active.request.plan_digest.clone().into(),
+                intent_digest.clone().into(),
+                compensates_operation_id.into(),
+                retries_operation_id.into(),
+            ],
+        )
+        .await?;
+        fences.insert(
+            owner.resource_id,
+            DeviceCommandFence {
+                operation_run_id: active.id,
+                operation_id,
+                step_id: step.id,
+                device_identity: config.device_identity,
+                device_epoch: config.device_epoch,
+                ownership_generation: owner.ownership_generation,
+                plan_digest: active.request.plan_digest.clone(),
+                intent_digest,
+                phase: active.phase.clone(),
+                actor_principal_id: request.actor_principal_id,
+                compensates_operation_id,
+                retries_operation_id,
+            },
+        );
+    }
+    request.device_commands = fences;
+    Ok(())
+}
+
+fn device_agent_intent_for_phase(
+    request: &AdapterExecutionRequest,
+    resource_id: Uuid,
+    phase: &str,
+) -> Result<JsonValue, OperationsError> {
+    let target = &request.plan.desired_state;
+    let action =
+        target
+            .get("action")
+            .and_then(JsonValue::as_str)
+            .ok_or(OperationsError::Conflict(
+                "Linux Device Agent requires an explicit supported action",
+            ))?;
+    let authorized_target = request
+        .plan
+        .authorization_targets
+        .get(&resource_id)
+        .and_then(JsonValue::as_object);
+    let interface = authorized_target
+        .and_then(|target| target.get("interface"))
+        .or_else(|| target.get("interface"))
+        .and_then(JsonValue::as_str)
+        .ok_or(OperationsError::Conflict(
+            "Linux Device Agent requires an explicit Resource-scoped interface",
+        ))?;
+    let mut intent = serde_json::Map::new();
+    intent.insert("action".into(), json!(action));
+    intent.insert("interface".into(), json!(interface));
+
+    if phase == "apply" {
+        let field = match action {
+            "set_mtu" => "mtu",
+            "set_link_state" => "state",
+            "set_address" => "address",
+            "add_bridge_vlan" | "remove_bridge_vlan" => "vlan_id",
+            "set_bridge_vlan_filtering" => "enabled",
+            _ => {
+                return Err(OperationsError::Conflict(
+                    "Linux Device Agent does not implement this Apply action",
+                ));
+            }
+        };
+        let value = target.get(field).cloned().ok_or(OperationsError::Conflict(
+            "Linux Device Agent Apply intent is missing a required action value",
+        ))?;
+        intent.insert(field.into(), value);
+        return Ok(JsonValue::Object(intent));
+    }
+
+    let backups = request
+        .backup_payloads
+        .as_ref()
+        .and_then(JsonValue::as_object)
+        .ok_or(OperationsError::Conflict(
+            "Linux Device Agent Rollback requires the stored backup payload set",
+        ))?;
+    let backup = backups
+        .get(&resource_id.to_string())
+        .ok_or(OperationsError::Conflict(
+            "Linux Device Agent Rollback backup is missing for a Resource",
+        ))?;
+    let interfaces = backup
+        .pointer("/state/interfaces")
+        .and_then(JsonValue::as_array)
+        .ok_or(OperationsError::Conflict(
+            "Linux Device Agent Rollback backup has no interface snapshot",
+        ))?;
+    let previous = interfaces
+        .iter()
+        .find(|item| item.get("ifname").and_then(JsonValue::as_str) == Some(interface))
+        .ok_or(OperationsError::Conflict(
+            "Linux Device Agent Rollback snapshot does not contain the target interface",
+        ))?;
+    let (field, value) = match action {
+        "set_mtu" => (
+            "mtu",
+            previous
+                .get("mtu")
+                .cloned()
+                .ok_or(OperationsError::Conflict(
+                    "Linux Device Agent Rollback snapshot has no previous MTU",
+                ))?,
+        ),
+        "set_link_state" => {
+            let flags = previous.get("flags").and_then(JsonValue::as_array).ok_or(
+                OperationsError::Conflict(
+                    "Linux Device Agent Rollback snapshot has no previous link flags",
+                ),
+            )?;
+            let state = if flags.iter().any(|flag| flag.as_str() == Some("UP")) {
+                "up"
+            } else {
+                "down"
+            };
+            ("state", json!(state))
+        }
+        "set_bridge_vlan_filtering" => {
+            let enabled = previous
+                .pointer("/linkinfo/info_data/vlan_filtering")
+                .and_then(|value| {
+                    value
+                        .as_bool()
+                        .or_else(|| value.as_u64().map(|enabled| enabled != 0))
+                })
+                .ok_or(OperationsError::Conflict(
+                    "Linux Device Agent Rollback snapshot has no previous Bridge VLAN filtering state",
+                ))?;
+            ("enabled", json!(enabled))
+        }
+        _ => {
+            return Err(OperationsError::Conflict(
+                "Linux Device Agent Rollback currently supports MTU, link-state, and Bridge VLAN filtering restoration",
+            ));
+        }
+    };
+    intent.insert(field.into(), value);
+    Ok(JsonValue::Object(intent))
 }
 
 #[derive(FromQueryResult)]
@@ -2537,6 +3101,37 @@ async fn lock_current_job_run(
         "SELECT work_plan_id,task_id,requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$2",
         vec![lease.tenant_id.into(), lease.job_id.into()],
     ).await?.ok_or(OperationsError::Conflict("Job Operations binding is missing"))?;
+    // Recovery claims Job / Attempt before touching WorkPlan-linked owners.
+    // Take that lock first in every phase-boundary transaction, including
+    // result persistence and completion, to keep one global lock order.
+    let locked_claim: Option<JobOperationClaim> = fetch_one(
+        tx,
+        "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested,job.lease_until \
+         FROM jobs job JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id \
+           AND attempt.job_id=job.id AND attempt.attempt_number=$3 \
+           AND attempt.lease_owner=$4 AND attempt.generation=$5 \
+         WHERE job.tenant_id=$1 AND job.id=$2 AND job.status='running' \
+           AND job.lease_owner=$4 AND job.generation=$5 AND job.lease_until>clock_timestamp() \
+           AND attempt.status='running' FOR UPDATE OF job,attempt",
+        vec![
+            lease.tenant_id.into(),
+            lease.job_id.into(),
+            lease.attempt_number.into(),
+            lease.lease_owner.into(),
+            lease.generation.into(),
+        ],
+    )
+    .await?;
+    let Some(locked_claim) = locked_claim else {
+        return Err(OperationsError::Conflict(
+            "the current Job Attempt lease was lost",
+        ));
+    };
+    if locked_claim.cancel_requested && !allow_cancel {
+        return Err(OperationsError::Conflict(
+            "Job cancellation was requested before the next Operations phase",
+        ));
+    }
     if fetch_one::<PlanRunGuard>(
         tx,
         "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 AND status IN ('in_progress','verification') FOR UPDATE",
@@ -2558,8 +3153,8 @@ async fn lock_current_job_run(
             "WorkPlan target Resources changed after the Job Operations handoff",
         ));
     }
-    // Keep the D.2-A order: WorkPlan, Maintenance owner roots and their
-    // Requests, Task, Job/Attempt, Operation Plan, sorted Resources, Registry.
+    // After the Job / Attempt lock, serialize WorkPlan, Maintenance roots and
+    // Requests, Task, Operation Plan, sorted Resources, and the Registry.
     for resource_id in &current_target_ids {
         let _maintenance_roots: Vec<ActiveMaintenanceRoot> = fetch_all(
             tx,
@@ -2588,6 +3183,9 @@ async fn lock_current_job_run(
     ).await?.is_none() {
         return Err(OperationsError::Conflict("WorkPlan Task is not eligible for the current Job Run"));
     }
+    // The Job row remains locked by this transaction. Recheck the lease after
+    // waiting on WorkPlan / Maintenance / Task rows so an expired lease cannot
+    // cross a later external-effect boundary.
     let claim: Option<JobOperationClaim> = fetch_one(
         tx,
         "SELECT (job.cancel_requested_at IS NOT NULL) AS cancel_requested,job.lease_until \
@@ -2596,7 +3194,7 @@ async fn lock_current_job_run(
            AND attempt.lease_owner=$4 AND attempt.generation=$5 \
          WHERE job.tenant_id=$1 AND job.id=$2 AND job.status='running' \
            AND job.lease_owner=$4 AND job.generation=$5 AND job.lease_until>clock_timestamp() \
-           AND attempt.status='running' FOR UPDATE OF job,attempt",
+           AND attempt.status='running'",
         vec![
             lease.tenant_id.into(),
             lease.job_id.into(),
@@ -2688,6 +3286,13 @@ async fn revalidate_job_run_authority(
             "immutable Job requester changed after the Operations handoff",
         ));
     }
+
+    // lock_current_job_run has already waited for and acquired every sorted
+    // Resource row. Share the requester lock with Policy mutation paths
+    // before reading authority, and retain it through the external-start
+    // marker transaction commit.
+    auth::lock_policy_subject_for_execution(tx, lease.tenant_id, binding.requested_by_principal_id)
+        .await?;
 
     let principal: OperationsJobPrincipal = fetch_one(
         tx,
@@ -2811,6 +3416,7 @@ async fn revalidate_job_run_authority(
         tx,
         lease.tenant_id,
         &details.plan.adapter_id,
+        active.phase != "verify",
         &details.resource_ids,
         &authorization_ids,
     )
@@ -2885,6 +3491,7 @@ async fn mark_job_external_start(
     db: &DatabaseConnection,
     active: &ActiveRun,
     lease: &crate::jobs::JobLease,
+    request: Option<&mut AdapterExecutionRequest>,
 ) -> Result<(), OperationsError> {
     let tx = db.begin().await?;
     let current_lease_until = lock_current_job_run(&tx, active, lease, false).await?;
@@ -2944,6 +3551,9 @@ async fn mark_job_external_start(
         return Err(OperationsError::Conflict(
             "complete Job-linked Operation ownership fencing metadata could not be verified at the external boundary",
         ));
+    }
+    if let Some(request) = request {
+        prepare_device_command_set(&tx, active, request).await?;
     }
     let payload = json!({
         "job_id": lease.job_id,
@@ -3202,6 +3812,13 @@ async fn finish_run_failure(
                 "Operation Run could not retain its complete Resource ownership set",
             ));
         }
+        execute(
+            &tx,
+            "UPDATE operation_device_commands SET status='indeterminate',updated_at=clock_timestamp() \
+             WHERE tenant_id=$1 AND run_id=$2 AND status NOT IN ('succeeded','failed')",
+            vec![active.plan.tenant_id.into(), active.id.into()],
+        )
+        .await?;
     } else {
         execute(
             &tx,
@@ -3278,6 +3895,13 @@ async fn finish_job_run_failure(
                 "Job-linked Operation could not retain its complete Indeterminate Resource ownership set",
             ));
         }
+        execute(
+            &tx,
+            "UPDATE operation_device_commands SET status='indeterminate',updated_at=clock_timestamp() \
+             WHERE tenant_id=$1 AND run_id=$2 AND status NOT IN ('succeeded','failed')",
+            vec![lease.tenant_id.into(), active.id.into()],
+        )
+        .await?;
         execute(
             &tx,
             "UPDATE operation_plans SET last_error=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
@@ -3509,6 +4133,362 @@ struct RunResolutionGuard {
     lease_generation: Option<i64>,
 }
 
+#[derive(FromQueryResult)]
+struct DeviceCommandResolutionTarget {
+    resource_id: Uuid,
+    operation_id: Uuid,
+    device_identity: Uuid,
+    device_epoch: Uuid,
+    plan_step_id: Uuid,
+    ownership_generation: i64,
+    plan_digest: String,
+    intent_digest: String,
+    phase: String,
+    compensates_operation_id: Option<Uuid>,
+    retries_operation_id: Option<Uuid>,
+    actor_principal_id: Uuid,
+}
+
+/// Reconcile every per-Resource Device Agent command before either a direct
+/// Operation Run or a Job-origin Run can release its shared Resource owners.
+/// The Agent calls intentionally happen before the surrounding Core
+/// transaction commits; a retry is safe because Agent resolution is
+/// idempotent for the same actor, decision, rationale, and evidence digest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_device_agent_commands(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    run_id: Uuid,
+    resource_ids: &[Uuid],
+    actor_principal_id: Uuid,
+    resolution_id: Uuid,
+    decision: &str,
+    rationale: &str,
+    evidence: &JsonValue,
+) -> Result<(), OperationsError> {
+    let device_commands: Vec<DeviceCommandResolutionTarget> = fetch_all(
+        db,
+        "SELECT command.resource_id,command.operation_id,command.device_identity,command.device_epoch, \
+                command.plan_step_id,command.ownership_generation,command.plan_digest,command.intent_digest, \
+                command.phase,command.compensates_operation_id,command.retries_operation_id, \
+                run.started_by_principal_id AS actor_principal_id \
+         FROM operation_device_commands command \
+         JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.plan_id=command.plan_id AND run.id=command.run_id \
+         WHERE command.tenant_id=$1 AND command.run_id=$2 ORDER BY command.resource_id",
+        vec![tenant_id.into(), run_id.into()],
+    )
+    .await?;
+    if device_commands.is_empty() {
+        return Ok(());
+    }
+    if !matches!(
+        decision,
+        "confirmed_succeeded" | "confirmed_failed" | "confirmed_not_applied"
+    ) {
+        return Err(OperationsError::Conflict(
+            "unsupported Operation Run decision for Device Agent reconciliation",
+        ));
+    }
+    if device_commands.len() != resource_ids.len()
+        || device_commands
+            .iter()
+            .map(|command| command.resource_id)
+            .collect::<Vec<_>>()
+            != resource_ids
+    {
+        return Err(OperationsError::Conflict(
+            "the complete per-Resource Device Agent command set could not be verified; resolution is blocked",
+        ));
+    }
+    if rationale.chars().count() > 1000 {
+        return Err(OperationsError::Invalid(
+            "Device Agent reconciliation rationale must be at most 1000 characters",
+        ));
+    }
+
+    let agent_decision = if decision == "confirmed_succeeded" {
+        "confirmed_succeeded"
+    } else {
+        "confirmed_not_applied"
+    };
+    let mut per_resource_decisions = BTreeMap::<Uuid, String>::new();
+    if let Some(entries) = evidence.get("device_operation_resolutions") {
+        let entries = entries.as_array().ok_or(OperationsError::Invalid(
+            "evidence.device_operation_resolutions must be an array",
+        ))?;
+        if entries.len() > resource_ids.len() {
+            return Err(OperationsError::Invalid(
+                "evidence.device_operation_resolutions has too many entries",
+            ));
+        }
+        for entry in entries {
+            let resource_id = entry
+                .get("resource_id")
+                .and_then(JsonValue::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or(OperationsError::Invalid(
+                    "each Device Agent resolution requires a valid resource_id",
+                ))?;
+            let resource_decision = entry
+                .get("decision")
+                .and_then(JsonValue::as_str)
+                .filter(|decision| {
+                    matches!(*decision, "confirmed_succeeded" | "confirmed_not_applied")
+                })
+                .ok_or(OperationsError::Invalid(
+                    "each Device Agent resolution decision must be confirmed_succeeded or confirmed_not_applied",
+                ))?;
+            if per_resource_decisions
+                .insert(resource_id, resource_decision.to_owned())
+                .is_some()
+            {
+                return Err(OperationsError::Invalid(
+                    "evidence.device_operation_resolutions must contain each Resource only once",
+                ));
+            }
+        }
+    }
+    let evidence_digest = json_digest(evidence)?;
+    let mut agent_states = Vec::with_capacity(device_commands.len());
+    let mut consumed_resource_decisions = BTreeSet::new();
+    for command in &device_commands {
+        let config =
+            crate::device_agent::DeviceAgentClientConfig::load(tenant_id, command.resource_id)
+                .map_err(|_| {
+                    OperationsError::Conflict(
+                        "a Device Agent enrollment config is required to reconcile this Resource",
+                    )
+                })?;
+        if config.device_identity != command.device_identity
+            || config.device_epoch != command.device_epoch
+        {
+            return Err(OperationsError::Conflict(
+                "Device Agent enrollment identity changed; Resource reconciliation is blocked",
+            ));
+        }
+        let status = crate::device_agent::lookup_device_operation_status(
+            &config,
+            command.operation_id,
+        )
+        .await
+        .map_err(|_| {
+            OperationsError::Conflict(
+                "Device Agent status could not be confirmed; Resource ownership remains Indeterminate",
+            )
+        })?;
+        if let Some(status) = status.as_ref()
+            && (status.operation_id != command.operation_id
+                || status.operation_run_id != run_id
+                || status.step_id != command.plan_step_id
+                || status.tenant_id != tenant_id
+                || status.resource_id != command.resource_id
+                || status.device_epoch != command.device_epoch
+                || status.ownership_generation != command.ownership_generation
+                || status.plan_digest != command.plan_digest
+                || status.intent_digest != command.intent_digest
+                || status.phase != command.phase
+                || status.compensates_operation_id != command.compensates_operation_id
+                || status.retries_operation_id != command.retries_operation_id
+                || status.actor_principal_id != command.actor_principal_id)
+        {
+            return Err(OperationsError::Conflict(
+                "Device Agent status does not match the persisted Resource command identity and Fencing data",
+            ));
+        }
+        match status.as_ref().map(|status| status.status.as_str()) {
+            Some("succeeded") if decision == "confirmed_not_applied" => {
+                return Err(OperationsError::Conflict(
+                    "Device Agent reports a succeeded Resource; it cannot be resolved as not applied",
+                ));
+            }
+            Some("failed") if decision == "confirmed_succeeded" => {
+                return Err(OperationsError::Conflict(
+                    "Device Agent reports a failed Resource; the Operation Run cannot be confirmed fully succeeded",
+                ));
+            }
+            Some("accepted" | "running") => {
+                return Err(OperationsError::Conflict(
+                    "Device Agent command is still active; wait for a terminal or unknown status before reconciliation",
+                ));
+            }
+            None if decision == "confirmed_succeeded" => {
+                return Err(OperationsError::Conflict(
+                    "Device Agent has no record for this operation; only a not-applied resolution is valid",
+                ));
+            }
+            Some("unknown") => {
+                let resource_decision = if decision == "confirmed_failed" {
+                    let Some(resource_decision) = per_resource_decisions.get(&command.resource_id)
+                    else {
+                        return Err(OperationsError::Conflict(
+                            "a failed partial Run requires an explicit per-Resource Agent decision for every unknown command in evidence.device_operation_resolutions",
+                        ));
+                    };
+                    consumed_resource_decisions.insert(command.resource_id);
+                    resource_decision.clone()
+                } else {
+                    agent_decision.to_owned()
+                };
+                agent_states.push((command, config, status, Some(resource_decision)));
+            }
+            Some("failed") => {
+                // The Agent records `failed` only when validation or runtime
+                // preconditions reject the command before dispatch. Ask it to
+                // persist the human not-applied decision so a later Apply can
+                // carry a verifiable retry link. A prior Core transaction may
+                // also have committed this Agent decision before rolling back
+                // its own Job Resolution. In that case, consume the matching
+                // per-Resource evidence again so the same Resolution can be
+                // retried with identical semantics.
+                if decision == "confirmed_failed"
+                    && per_resource_decisions
+                        .get(&command.resource_id)
+                        .is_some_and(|resource_decision| {
+                            resource_decision == "confirmed_not_applied"
+                        })
+                {
+                    consumed_resource_decisions.insert(command.resource_id);
+                }
+                agent_states.push((
+                    command,
+                    config,
+                    status,
+                    Some("confirmed_not_applied".to_owned()),
+                ));
+            }
+            None | Some("succeeded") => {
+                agent_states.push((command, config, status, None));
+            }
+            Some(_) => {
+                return Err(OperationsError::Conflict(
+                    "Device Agent returned an unsupported operation status; reconciliation is blocked",
+                ));
+            }
+        }
+    }
+    if consumed_resource_decisions.len() != per_resource_decisions.len() {
+        return Err(OperationsError::Invalid(
+            "evidence.device_operation_resolutions must refer only to unknown or already not-applied Resource commands in a ConfirmFailed Resolution",
+        ));
+    }
+
+    for (command, config, status, resource_decision) in agent_states {
+        let needs_agent_resolution = status.as_ref().is_some_and(|status| {
+            status.status == "unknown"
+                || (status.status == "failed"
+                    && resource_decision.as_deref() == Some("confirmed_not_applied"))
+        });
+        let status = if needs_agent_resolution {
+            let resource_decision = resource_decision.as_deref().unwrap_or(agent_decision);
+            let issued_at = Utc::now();
+            let reconciled = crate::device_agent::submit_device_resolution(
+                &config,
+                crate::device_agent::DeviceResolutionRequest {
+                    schema_version: 1,
+                    resolution_id,
+                    operation_id: command.operation_id,
+                    tenant_id,
+                    resource_id: command.resource_id,
+                    device_identity: command.device_identity,
+                    device_epoch: command.device_epoch,
+                    actor_principal_id,
+                    decision: resource_decision.to_owned(),
+                    rationale: rationale.to_owned(),
+                    evidence_digest: evidence_digest.clone(),
+                    issued_at,
+                    expires_at: issued_at + chrono::Duration::minutes(5),
+                    request_signature: String::new(),
+                },
+            )
+            .await
+            .map_err(|_| {
+                OperationsError::Conflict(
+                    "Device Agent did not accept the reconciliation; Resource ownership remains Indeterminate",
+                )
+            })?;
+            let expected_status = if resource_decision == "confirmed_succeeded" {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            if reconciled.status != expected_status {
+                return Err(OperationsError::Conflict(
+                    "Device Agent reconciliation returned a conflicting terminal status",
+                ));
+            }
+            if reconciled.operation_id != command.operation_id
+                || reconciled.operation_run_id != run_id
+                || reconciled.step_id != command.plan_step_id
+                || reconciled.tenant_id != tenant_id
+                || reconciled.resource_id != command.resource_id
+                || reconciled.device_epoch != command.device_epoch
+                || reconciled.actor_principal_id != command.actor_principal_id
+                || reconciled.ownership_generation != command.ownership_generation
+                || reconciled.plan_digest != command.plan_digest
+                || reconciled.intent_digest != command.intent_digest
+                || reconciled.phase != command.phase
+                || reconciled.compensates_operation_id != command.compensates_operation_id
+                || reconciled.retries_operation_id != command.retries_operation_id
+            {
+                return Err(OperationsError::Conflict(
+                    "Device Agent reconciliation response does not match the persisted Resource command identity and Fencing data",
+                ));
+            }
+            Some(reconciled)
+        } else {
+            status
+        };
+        let command_status = status
+            .as_ref()
+            .map(|status| status.status.clone())
+            .unwrap_or_else(|| "failed".to_owned());
+        let result_digest = status
+            .as_ref()
+            .and_then(|status| status.result_digest.clone());
+        let result_summary = status
+            .and_then(|status| status.result_summary)
+            .unwrap_or_else(|| {
+                format!(
+                    "Human reconciliation: {}",
+                    rationale.chars().take(400).collect::<String>()
+                )
+            });
+        let resolution_decision = if needs_agent_resolution {
+            Some(if command_status == "succeeded" {
+                "confirmed_succeeded".to_owned()
+            } else {
+                "confirmed_not_applied".to_owned()
+            })
+        } else if command_status == "succeeded" {
+            Some("confirmed_succeeded".to_owned())
+        } else {
+            None
+        };
+        let updated = execute(
+            db,
+            "UPDATE operation_device_commands SET status=$3,result_digest=COALESCE(result_digest,$4), \
+                result_summary=COALESCE(result_summary,$5),resolution_decision=COALESCE($7,resolution_decision), \
+                updated_at=clock_timestamp() WHERE tenant_id=$1 AND run_id=$2 AND operation_id=$6",
+            vec![
+                tenant_id.into(),
+                run_id.into(),
+                command_status.into(),
+                result_digest.into(),
+                result_summary.into(),
+                command.operation_id.into(),
+                resolution_decision.into(),
+            ],
+        )
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "the resolved Device Agent operation no longer matches its Core command record",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn operation_run_resource_ids(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
@@ -3659,6 +4639,19 @@ pub async fn resolve_indeterminate_run(
     }
 
     let resolution_id = Uuid::new_v4();
+    reconcile_device_agent_commands(
+        &tx,
+        context.tenant_id,
+        run_id,
+        &resource_ids,
+        context.principal_id,
+        resolution_id,
+        &input.decision,
+        &input.rationale,
+        &input.evidence,
+    )
+    .await?;
+
     execute(
         &tx,
         "INSERT INTO operation_run_resolutions (id,tenant_id,run_id,actor_principal_id,decision,rationale,evidence) VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -3800,6 +4793,12 @@ pub async fn recover_expired_runs(db: &DatabaseConnection) -> Result<usize, Oper
                     &tx,
                     "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() \
                      WHERE tenant_id=$1 AND owner_kind='operation' AND operation_run_id=$2",
+                    vec![candidate.tenant_id.into(),candidate.run_id.into()],
+                ).await?;
+            execute(
+                    &tx,
+                    "UPDATE operation_device_commands SET status='indeterminate',result_summary=COALESCE(result_summary,'Core lease expired after external dispatch'),updated_at=clock_timestamp() \
+                     WHERE tenant_id=$1 AND run_id=$2 AND status NOT IN ('succeeded','failed')",
                     vec![candidate.tenant_id.into(),candidate.run_id.into()],
                 ).await?;
             execute(
@@ -4007,33 +5006,16 @@ fn start_lock_heartbeat(
     LockHeartbeat(tokio::spawn(async move {
         loop {
             tokio::time::sleep(StdDuration::from_secs(60)).await;
-            let renewal = async {
-                let tx = db.begin().await?;
-                let run = execute(
-                    &tx,
-                    "UPDATE operation_runs SET lease_until=clock_timestamp()+interval '15 minutes' \
-                     WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
-                       AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp()",
-                    vec![tenant_id.into(),plan_id.into(),run_id.into(),lease_owner.into(),lease_generation.into()],
-                ).await?;
-                if run.rows_affected() != 1 {
-                    tx.rollback().await?;
-                    return Ok::<bool, DbErr>(false);
-                }
-                let ownership = execute(
-                    &tx,
-                    "UPDATE resource_execution_ownerships SET lease_expires_at=clock_timestamp()+interval '15 minutes',heartbeat_at=clock_timestamp() \
-                     WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
-                       AND state='active' AND lease_expires_at>clock_timestamp()",
-                    vec![tenant_id.into(),plan_id.into(),run_id.into()],
-                ).await?;
-                if ownership.rows_affected() as usize != resource_count {
-                    tx.rollback().await?;
-                    return Ok(false);
-                }
-                tx.commit().await?;
-                Ok(true)
-            }.await;
+            let renewal = renew_operation_lease_once(
+                &db,
+                tenant_id,
+                plan_id,
+                run_id,
+                lease_owner,
+                lease_generation,
+                resource_count,
+            )
+            .await;
             match renewal {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -4044,6 +5026,54 @@ fn start_lock_heartbeat(
             }
         }
     }))
+}
+
+/// Renew one direct Operation Run and its complete active Resource owner set
+/// atomically. Recovery may race this transaction on another Core; either
+/// the complete renewal commits before Recovery rechecks the Run, or the
+/// renewal rolls back and Recovery can fence the expired Run and owners.
+pub(crate) async fn renew_operation_lease_once(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    plan_id: Uuid,
+    run_id: Uuid,
+    lease_owner: Uuid,
+    lease_generation: i64,
+    resource_count: usize,
+) -> Result<bool, DbErr> {
+    let tx = db.begin().await?;
+    let run = execute(
+        &tx,
+        "UPDATE operation_runs SET lease_until=clock_timestamp()+interval '15 minutes' \
+         WHERE tenant_id=$1 AND plan_id=$2 AND id=$3 AND status='running' \
+           AND lease_owner=$4 AND lease_generation=$5 AND lease_until>clock_timestamp()",
+        vec![
+            tenant_id.into(),
+            plan_id.into(),
+            run_id.into(),
+            lease_owner.into(),
+            lease_generation.into(),
+        ],
+    )
+    .await?;
+    if run.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let ownership = execute(
+        &tx,
+        "UPDATE resource_execution_ownerships SET lease_expires_at=clock_timestamp()+interval '15 minutes',heartbeat_at=clock_timestamp() \
+         WHERE tenant_id=$1 AND owner_kind='operation' AND operation_plan_id=$2 AND operation_run_id=$3 \
+           AND state='active' AND lease_expires_at>clock_timestamp()",
+        vec![tenant_id.into(), plan_id.into(), run_id.into()],
+    )
+    .await?;
+    if ownership.rows_affected() as usize != resource_count {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn ensure_action_allowed(
@@ -4159,8 +5189,8 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::{
-        CreatePlan, CreateProtection, summarize_step_results, validate_create_plan,
-        validate_protection,
+        CreatePlan, CreateProtection, precondition_state_digest, summarize_step_results,
+        validate_create_plan, validate_protection,
     };
     use crate::operations::adapter::AdapterStepResult;
     use chrono::{Duration, Utc};
@@ -4208,6 +5238,45 @@ mod tests {
                 expires_at: None,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn bridge_runtime_countdowns_do_not_invalidate_preview_preconditions() {
+        let preview = json!({
+            "interfaces":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":300.0,"hello_timer":0.0
+            }}],
+            "bridges":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":300.0,"hello_timer":0.0
+            }}]
+        });
+        let later = json!({
+            "interfaces":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}],
+            "bridges":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":0,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}]
+        });
+        assert_eq!(
+            precondition_state_digest(&preview).unwrap(),
+            precondition_state_digest(&later).unwrap(),
+            "kernel bridge countdowns must not invalidate a configuration Preview"
+        );
+
+        let changed_configuration = json!({
+            "interfaces":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":1,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}],
+            "bridges":[{"name":"br-test","kind":"bridge","info":{
+                "vlan_filtering":1,"vlan_default_pvid":1,"gc_timer":297.0,"hello_timer":42.0
+            }}]
+        });
+        assert_ne!(
+            precondition_state_digest(&preview).unwrap(),
+            precondition_state_digest(&changed_configuration).unwrap(),
+            "a real Bridge VLAN filtering change must still invalidate the Preview"
         );
     }
 
