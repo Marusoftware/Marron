@@ -83,10 +83,17 @@ integration_tests=(
   reconciliation_rejects_stale_desired_state_authorization_and_observation_evidence
   competing_reconciliation_creates_from_independent_connections_keep_one_active_case
   concurrent_desired_state_writes_and_drift_accepts_increment_versions_atomically
+  device_plan_request_is_atomic_and_deduplicated_by_source_fingerprint
+  reconciliation_worker_creates_only_a_domain_record_and_completes_request
+  reconciliation_worker_persists_stale_source_failure_without_creating_case
+  reconciliation_worker_fencing_rejects_expired_owner_after_reclaim
+  reconciliation_worker_competing_connections_claim_a_request_once
   reconciliation_migration_supports_up_down_and_reup
 )
 
-if [[ -n "${MARRON_TEST_FILTER:-}" ]]; then
+if [[ -n "${MARRON_TEST_FILTERS:-}" ]]; then
+  IFS=',' read -r -a integration_tests <<< "$MARRON_TEST_FILTERS"
+elif [[ -n "${MARRON_TEST_FILTER:-}" ]]; then
   integration_tests=("$MARRON_TEST_FILTER")
 fi
 

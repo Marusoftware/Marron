@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, fmt};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -173,6 +173,7 @@ pub enum ReconciliationError {
     Invalid(String),
     NotFound,
     Conflict(String),
+    Unsupported(String),
     StaleRevision,
     AlreadyActive,
     Database(DbErr),
@@ -181,7 +182,9 @@ pub enum ReconciliationError {
 impl fmt::Display for ReconciliationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(message) | Self::Conflict(message) => formatter.write_str(message),
+            Self::Invalid(message) | Self::Conflict(message) | Self::Unsupported(message) => {
+                formatter.write_str(message)
+            }
             Self::NotFound => formatter.write_str("Reconciliation source was not found"),
             Self::StaleRevision => formatter.write_str("Reconciliation state revision is stale"),
             Self::AlreadyActive => {
@@ -239,26 +242,6 @@ struct AuthorizationEvidence<'a> {
     enabled: bool,
 }
 
-#[derive(Serialize)]
-struct RequestFingerprint<'a> {
-    tenant_id: Uuid,
-    resource_id: Uuid,
-    device_plan_request_id: Uuid,
-    drift_candidate_id: Uuid,
-    source_observation_id: Uuid,
-    source_snapshot_id: Uuid,
-    desired_state_id: Uuid,
-    desired_state_version: i64,
-    desired_state_digest: &'a str,
-    source_path: &'a str,
-    desired_value: &'a Value,
-    observed_value: &'a Value,
-    discovery_authorization_id: Uuid,
-    discovery_adapter_id: &'a str,
-    authorization_fingerprint: &'a str,
-    requested_by_principal_id: Uuid,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ReconciliationLinks {
     pub plan: Option<(Uuid, String)>,
@@ -295,13 +278,25 @@ pub async fn create_from_device_plan_request(
         .await?
         .ok_or(ReconciliationError::NotFound)?;
 
+    let model = create_from_device_plan_request_in(&transaction, tenant_id, &request).await?;
+    transaction.commit().await?;
+    Ok(model)
+}
+
+/// Create a Reconciliation inside the caller's transaction. The request row
+/// must already be locked by the caller; the fenced intake Worker uses this
+/// helper so request completion and Reconciliation creation commit atomically.
+pub(crate) async fn create_from_device_plan_request_in(
+    transaction: &DatabaseTransaction,
+    tenant_id: Uuid,
+    request: &device_plan_request::Model,
+) -> Result<resource_reconciliation::Model, ReconciliationError> {
     if let Some(existing) = resource_reconciliation::Entity::find()
         .filter(resource_reconciliation::Column::TenantId.eq(tenant_id))
-        .filter(resource_reconciliation::Column::DevicePlanRequestId.eq(request_id))
-        .one(&transaction)
+        .filter(resource_reconciliation::Column::DevicePlanRequestId.eq(request.id))
+        .one(transaction)
         .await?
     {
-        transaction.commit().await?;
         return Ok(existing);
     }
 
@@ -324,12 +319,24 @@ pub async fn create_from_device_plan_request(
             "Device Plan Request identity does not match its captured source".into(),
         ));
     }
+    if source.path != "/network/mtu" {
+        return Err(ReconciliationError::Unsupported(
+            "Drift source path is outside the Phase 3.3 initial MTU intake contract".into(),
+        ));
+    }
+    if !source.desired_value.as_ref().is_some_and(Value::is_number)
+        || !source.observed_value.as_ref().is_some_and(Value::is_number)
+    {
+        return Err(ReconciliationError::Unsupported(
+            "MTU Drift evidence must contain numeric desired and observed values".into(),
+        ));
+    }
 
     let drift = drift_candidate::Entity::find_by_id(source.drift_candidate_id)
         .filter(drift_candidate::Column::TenantId.eq(tenant_id))
         .filter(drift_candidate::Column::ResourceId.eq(request.resource_id))
         .lock_exclusive()
-        .one(&transaction)
+        .one(transaction)
         .await?
         .ok_or(ReconciliationError::NotFound)?;
     if drift.status != "plan_requested"
@@ -347,7 +354,7 @@ pub async fn create_from_device_plan_request(
     let observation = device_observation::Entity::find_by_id(source.observation_id)
         .filter(device_observation::Column::TenantId.eq(tenant_id))
         .filter(device_observation::Column::ResourceId.eq(request.resource_id))
-        .one(&transaction)
+        .one(transaction)
         .await?
         .ok_or(ReconciliationError::NotFound)?;
     if !observation.success || observation.authorization_id != source.discovery_authorization_id {
@@ -355,10 +362,35 @@ pub async fn create_from_device_plan_request(
             "Captured Observation is not a successful result of the requested Authorization".into(),
         ));
     }
-    let observation_age = Utc::now().signed_duration_since(observation.observed_at);
-    if observation_age < chrono::Duration::zero()
-        || observation_age > chrono::Duration::seconds(SOURCE_OBSERVATION_MAX_AGE_SECONDS)
-    {
+    let latest_observation = device_observation::Entity::find()
+        .filter(device_observation::Column::TenantId.eq(tenant_id))
+        .filter(device_observation::Column::ResourceId.eq(request.resource_id))
+        .filter(device_observation::Column::Success.eq(true))
+        .order_by_desc(device_observation::Column::ObservedAt)
+        .order_by_desc(device_observation::Column::ReceivedAt)
+        .order_by_desc(device_observation::Column::Id)
+        .one(transaction)
+        .await?
+        .ok_or(ReconciliationError::NotFound)?;
+    if latest_observation.id != observation.id {
+        return Err(ReconciliationError::Conflict(
+            "A newer successful Observation has superseded the captured source evidence".into(),
+        ));
+    }
+    let freshness_row = transaction
+        .query_one_raw(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT ($1::timestamptz <= clock_timestamp() AND $1::timestamptz >= clock_timestamp() - make_interval(secs => $2::double precision)) AS fresh",
+            vec![
+                observation.observed_at.into(),
+                (SOURCE_OBSERVATION_MAX_AGE_SECONDS as f64).into(),
+            ],
+        ))
+        .await?;
+    let is_fresh = freshness_row
+        .ok_or_else(|| DbErr::Custom("Observation freshness query returned no row".into()))?
+        .try_get_by::<bool, _>("fresh")?;
+    if !is_fresh {
         return Err(ReconciliationError::Conflict(format!(
             "Source Observation is outside the {}-second freshness window",
             SOURCE_OBSERVATION_MAX_AGE_SECONDS
@@ -368,7 +400,7 @@ pub async fn create_from_device_plan_request(
     let snapshot = device_snapshot::Entity::find_by_id(source.snapshot_id)
         .filter(device_snapshot::Column::TenantId.eq(tenant_id))
         .filter(device_snapshot::Column::ResourceId.eq(request.resource_id))
-        .one(&transaction)
+        .one(transaction)
         .await?
         .ok_or(ReconciliationError::NotFound)?;
     if snapshot.observation_id != observation.id {
@@ -376,12 +408,17 @@ pub async fn create_from_device_plan_request(
             "Captured Snapshot does not belong to the source Observation".into(),
         ));
     }
+    if snapshot.normalized_data != observation.normalized_data {
+        return Err(ReconciliationError::Conflict(
+            "Captured Snapshot content does not match its immutable Observation".into(),
+        ));
+    }
 
     let desired = resource_desired_state::Entity::find_by_id(source.desired_state_id)
         .filter(resource_desired_state::Column::TenantId.eq(tenant_id))
         .filter(resource_desired_state::Column::ResourceId.eq(request.resource_id))
         .lock_exclusive()
-        .one(&transaction)
+        .one(transaction)
         .await?
         .ok_or(ReconciliationError::NotFound)?;
     let desired_state_digest = digest_json(&desired.state)?;
@@ -392,18 +429,27 @@ pub async fn create_from_device_plan_request(
             "Desired State changed after the Drift plan request was created".into(),
         ));
     }
+    if desired.state.pointer(&source.path) != source.desired_value.as_ref()
+        || observation.normalized_data.pointer(&source.path) != source.observed_value.as_ref()
+        || snapshot.normalized_data.pointer(&source.path) != source.observed_value.as_ref()
+    {
+        return Err(ReconciliationError::Conflict(
+            "Captured Drift values do not match the Desired State and immutable Observation snapshots".into(),
+        ));
+    }
 
     let authorization =
         discovery_authorization::Entity::find_by_id(source.discovery_authorization_id)
             .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
             .filter(discovery_authorization::Column::ResourceId.eq(request.resource_id))
             .lock_exclusive()
-            .one(&transaction)
+            .one(transaction)
             .await?
             .ok_or(ReconciliationError::NotFound)?;
-    if !authorization.enabled || !authorization.read_allowed {
+    if !authorization.enabled || !authorization.read_allowed || !authorization.config_change_allowed
+    {
         return Err(ReconciliationError::Conflict(
-            "Discovery Authorization is disabled or no longer permits reads".into(),
+            "Discovery Authorization is disabled or no longer permits the required read and configuration change".into(),
         ));
     }
     let current_authorization_fingerprint = authorization_fingerprint(&authorization)?;
@@ -417,33 +463,32 @@ pub async fn create_from_device_plan_request(
         .filter(resource_reconciliation::Column::TenantId.eq(tenant_id))
         .filter(resource_reconciliation::Column::ResourceId.eq(request.resource_id))
         .filter(resource_reconciliation::Column::Status.is_in(ACTIVE_STATES.to_vec()))
-        .one(&transaction)
+        .one(transaction)
         .await?
         .is_some()
     {
         return Err(ReconciliationError::AlreadyActive);
     }
 
+    let stored_fingerprint = request.request_fingerprint.as_deref().ok_or_else(|| {
+        ReconciliationError::Invalid(
+            "Device Plan Request is missing its stable source fingerprint".into(),
+        )
+    })?;
+    let calculated_fingerprint = request_fingerprint(tenant_id, &request.request_payload)?;
+    if stored_fingerprint.trim() != calculated_fingerprint {
+        return Err(ReconciliationError::Invalid(
+            "Device Plan Request fingerprint does not match its immutable source payload".into(),
+        ));
+    }
+
     let desired_value = source.desired_value.unwrap_or(Value::Null);
     let observed_value = source.observed_value.unwrap_or(Value::Null);
-    let request_fingerprint = digest_serializable(&RequestFingerprint {
-        tenant_id,
-        resource_id: request.resource_id,
-        device_plan_request_id: request.id,
-        drift_candidate_id: drift.id,
-        source_observation_id: observation.id,
-        source_snapshot_id: snapshot.id,
-        desired_state_id: desired.id,
-        desired_state_version: desired.version,
-        desired_state_digest: &desired_state_digest,
-        source_path: &drift.path,
-        desired_value: &desired_value,
-        observed_value: &observed_value,
-        discovery_authorization_id: authorization.id,
-        discovery_adapter_id: &authorization.adapter_id,
-        authorization_fingerprint: &current_authorization_fingerprint,
-        requested_by_principal_id: request.requested_by_principal_id,
-    })?;
+    // The Reconciliation stores the exact stable intake fingerprint. Keeping
+    // the value identical lets the Worker distinguish a true duplicate from
+    // a different request for the same Resource without guessing from Resource
+    // identity or mutable/current source state.
+    let request_fingerprint = stored_fingerprint.to_owned();
 
     let now = Utc::now();
     let model = resource_reconciliation::ActiveModel {
@@ -465,7 +510,7 @@ pub async fn create_from_device_plan_request(
         discovery_adapter_id: Set(authorization.adapter_id),
         authorization_fingerprint: Set(current_authorization_fingerprint),
         requested_by_principal_id: Set(request.requested_by_principal_id),
-        source_request_payload: Set(request.request_payload),
+        source_request_payload: Set(request.request_payload.clone()),
         request_fingerprint: Set(request_fingerprint),
         status: Set(ReconciliationState::Pending.as_str().into()),
         revision: Set(1),
@@ -479,10 +524,9 @@ pub async fn create_from_device_plan_request(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&transaction)
+    .insert(transaction)
     .await?;
 
-    transaction.commit().await?;
     Ok(model)
 }
 
@@ -580,6 +624,34 @@ pub async fn transition(
     let updated = active.update(&transaction).await?;
     transaction.commit().await?;
     Ok(updated)
+}
+
+/// Stable idempotency fingerprint for one immutable Drift / Desired State /
+/// Authorization evidence tuple. The requester is deliberately excluded so
+/// repeat clicks by different authorized Principals still identify one
+/// logical request; the first request's requester remains the audit actor.
+pub fn request_fingerprint(
+    tenant_id: Uuid,
+    request_payload: &Value,
+) -> Result<String, ReconciliationError> {
+    let source: RequestSource = serde_json::from_value(request_payload.clone()).map_err(|_| {
+        ReconciliationError::Invalid("Device Plan Request source evidence is incomplete".into())
+    })?;
+    digest_json(&json!({
+        "tenant_id": tenant_id,
+        "resource_id": source.resource_id,
+        "drift_candidate_id": source.drift_candidate_id,
+        "observation_id": source.observation_id,
+        "snapshot_id": source.snapshot_id,
+        "path": source.path,
+        "desired_value": source.desired_value,
+        "observed_value": source.observed_value,
+        "desired_state_id": source.desired_state_id,
+        "desired_state_version": source.desired_state_version,
+        "desired_state_digest": source.desired_state_digest,
+        "discovery_authorization_id": source.discovery_authorization_id,
+        "authorization_fingerprint": source.authorization_fingerprint,
+    }))
 }
 
 pub fn digest_json(value: &Value) -> Result<String, ReconciliationError> {

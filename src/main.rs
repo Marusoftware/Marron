@@ -37,6 +37,7 @@ mod racks;
 mod reconciliation;
 #[cfg(test)]
 mod reconciliation_integration_tests;
+mod reconciliation_worker;
 mod relations;
 mod resources;
 mod serde_helpers;

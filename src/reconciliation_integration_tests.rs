@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 19886)
+Total output lines: 1761
+
 //! PostgreSQL integration coverage for Phase 3.3-A reconciliation invariants.
 //! Run against a disposable database with MARRON_TEST_DATABASE_URL set.
 
@@ -24,8 +27,10 @@ mod tests {
         reconciliation::{
             ReconciliationError, ReconciliationLinks, ReconciliationState as State,
             ReconciliationTransitionCommand, authorization_fingerprint,
-            create_from_device_plan_request, digest_json, get, history, transition,
+            create_from_device_plan_request, digest_json, get, history, request_fingerprint,
+            transition,
         },
+        reconciliation_worker::{ReconciliationWorkerTick, claim_next_request, process_claim},
     };
 
     async fn connect(database_url: &str, max_connections: u32) -> DatabaseConnection {
@@ -79,6 +84,15 @@ mod tests {
         snapshot_id: Uuid,
         drift_id: Uuid,
         request_id: Option<Uuid>,
+    }
+
+    #[derive(Clone)]
+    struct AdditionalRequest {
+        request_id: Uuid,
+        drift_id: Uuid,
+        observation_id: Uuid,
+        snapshot_id: Uuid,
+        fingerprint: String,
     }
 
     async fn fixture(db: &DatabaseConnection, with_request: bool, drift_status: &str) -> Fixture {
@@ -214,10 +228,12 @@ mod tests {
                 "discovery_authorization_id": authorization_id,
                 "authorization_fingerprint": authorization_fingerprint(&authorization).expect("fingerprint authorization")
             });
+            let fingerprint = request_fingerprint(tenant_id, &payload)
+                .expect("fingerprint captured Device Plan Request");
             db.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO device_plan_requests (id,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,status,created_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,'pending',$7)",
-                vec![request_id.into(), tenant_id.into(), resource_id.into(), drift_id.into(), principal_id.into(), payload.to_string().into(), now.into()],
+                "INSERT INTO device_plan_requests (id,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,request_fingerprint,status,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,'pending',$8,$8)",
+                vec![request_id.into(), tenant_id.into(), resource_id.into(), drift_id.into(), principal_id.into(), payload.to_string().into(), fingerprint.into(), now.into()],
             ))
             .await
             .expect("create captured Device Plan Request");
@@ -233,6 +249,162 @@ mod tests {
             snapshot_id,
             drift_id,
             request_id,
+        }
+    }
+
+    /// Add another valid Drift request for the same Resource. The caller can
+    /// either reuse the current Observation or create a newer immutable
+    /// Observation / Snapshot pair. An optional Desired State value advances
+    /// its version before the request evidence is captured.
+    async fn add_distinct_request(
+        db: &DatabaseConnection,
+        source: &Fixture,
+        new_observation: bool,
+        next_desired_mtu: Option<i64>,
+    ) -> AdditionalRequest {
+        if let Some(mtu) = next_desired_mtu {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE resource_desired_states SET version=version+1,state=jsonb_set(state,'{network,mtu}',$3::jsonb),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+                vec![source.tenant_id.into(), source.desired_state_id.into(), json!(mtu).to_string().into()],
+            ))
+            .await
+            .expect("advance Desired State for a distinct request");
+        }
+
+        let desired = resource_desired_state::Entity::find_by_id(source.desired_state_id)
+            .one(db)
+            .await
+            .expect("read current Desired State")
+            .expect("Desired State exists");
+        let authorization = discovery_authorization::Entity::find_by_id(source.authorization_id)
+            .one(db)
+            .await
+            .expect("read current Discovery Authorization")
+            .expect("Discovery Authorization exists");
+        let desired_value = desired
+            .state
+            .pointer("/network/mtu")
+            .cloned()
+            .expect("Desired State has MTU");
+        let observed_value = json!(9000);
+        let request_id = Uuid::new_v4();
+        let drift_id = Uuid::new_v4();
+        let (observation_id, snapshot_id) = if new_observation {
+            let observation_id = Uuid::new_v4();
+            let snapshot_id = Uuid::new_v4();
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO device_observations (id,tenant_id,authorization_id,resource_id,adapter_id,protocol,observed_at,received_at,success,normalized_data) VALUES ($1,$2,$3,$4,'linux-native','ssh',clock_timestamp(),clock_timestamp(),true,'{\"network\":{\"mtu\":9000}}'::jsonb)",
+                vec![observation_id.into(), source.tenant_id.into(), source.authorization_id.into(), source.resource_id.into()],
+            ))
+            .await
+            .expect("create newer immutable Observation");
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO device_snapshots (id,tenant_id,resource_id,observation_id,normalized_data,created_at) VALUES ($1,$2,$3,$4,'{\"network\":{\"mtu\":9000}}'::jsonb,clock_timestamp())",
+                vec![snapshot_id.into(), source.tenant_id.into(), source.resource_id.into(), observation_id.into()],
+            ))
+            .await
+            .expect("create Snapshot for newer Observation");
+            (observation_id, snapshot_id)
+        } else {
+            let snapshot_id = Uuid::new_v4();
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO device_snapshots (id,tenant_id,resource_id,observation_id,normalized_data,created_at) VALUES ($1,$2,$3,$4,'{\"network\":{\"mtu\":9000}}'::jsonb,clock_timestamp())",
+                vec![snapshot_id.into(), source.tenant_id.into(), source.resource_id.into(), source.observation_id.into()],
+            ))
+            .await
+            .expect("create another immutable Snapshot for the same Observation");
+            (source.observation_id, snapshot_id)
+        };
+
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE drift_candidates SET path='/network/mtu/previous',status='resolved' WHERE tenant_id=$1 AND id=$2",
+            vec![source.tenant_id.into(), source.drift_id.into()],
+        ))
+        .await
+        .expect("retire the prior unique Resource / path Drift candidate without changing its FK identity");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO drift_candidates (id,tenant_id,resource_id,observation_id,snapshot_id,path,desired_value,observed_value,status) VALUES ($1,$2,$3,$4,$5,'/network/mtu',$6::jsonb,$7::jsonb,'plan_requested')",
+            vec![drift_id.into(), source.tenant_id.into(), source.resource_id.into(), observation_id.into(), snapshot_id.into(), desired_value.to_string().into(), observed_value.to_string().into()],
+        ))
+        .await
+        .expect("create distinct Drift source for the same Resource / path");
+
+        let authorization_evidence =
+            authorization_fingerprint(&authorization).expect("fingerprint Discovery Authorization");
+        let desired_digest = digest_json(&desired.state).expect("digest current Desired State");
+        let payload = json!({
+            "drift_candidate_id": drift_id,
+            "resource_id": source.resource_id,
+            "observation_id": observation_id,
+            "snapshot_id": snapshot_id,
+            "path": "/network/mtu",
+            "desired_value": desired_value,
+            "observed_value": observed_value,
+            "requested_by_principal_id": source.principal_id,
+            "desired_state_id": source.desired_state_id,
+            "desired_state_version": desired.version,
+            "desired_state_digest": desired_digest,
+            "discovery_authorization_id": source.authorization_id,
+            "authorization_fingerprint": authorization_evidence
+        });
+        let fingerprint = request_fingerprint(source.tenant_id, &payload)
+            .expect("fingerprint distinct source evidence");
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO device_plan_requests (id,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,request_fingerprint,status,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,'pending',clock_timestamp(),clock_timestamp())",
+            vec![request_id.into(), source.tenant_id.into(), source.resource_id.into(), drift_id.into(), source.principal_id.into(), payload.to_string().into(), fingerprint.clone().into()],
+        ))
+        .await
+        .expect("create distinct Device Plan Request");
+
+        AdditionalRequest {
+            request_id,
+            drift_id,
+            observation_id,
+            snapshot_id,
+            fingerprint,
+        }
+    }
+
+    async fn converge_reconciliation(
+        db: &DatabaseConnection,
+        tenant_id: Uuid,
+        reconciliation_id: Uuid,
+        actor_principal_id: Uuid,
+    ) {
+        let transitions = [
+            (State::Pending, State::Processing),
+            (State::Processing, State::PlanReady),
+            (State::PlanReady, State::AwaitingApproval),
+            (State::AwaitingApproval, State::ReadyToExecute),
+            (State::ReadyToExecute, State::Executing),
+            (State::Executing, State::VerificationPending),
+            (State::VerificationPending, State::Converged),
+        ];
+        let mut revision = 1;
+        for (expected_state, next_state) in transitions {
+            let updated = transition(
+                db,
+                ReconciliationTransitionCommand {
+                    tenant_id,
+                    reconciliation_id,
+                    expected_state,
+                    expected_revision: revision,
+                    next_state,
+                    actor_principal_id,
+                    metadata: json!({"integration_test": true}),
+                    links: ReconciliationLinks::default(),
+                },
+            )
+            .await
+            .expect("advance Reconciliation to terminal state");
+            revision = updated.revision;
         }
     }
 
@@ -263,410 +435,404 @@ mod tests {
         assert_eq!(duplicate.id, created.id);
 
         let mutate_request_source = db
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE device_plan_requests SET request_payload=jsonb_set(request_payload,'{path}','\"/network/mtu/changed\"'::jsonb) WHERE tenant_id=$1 AND id=$2",
-                vec![source.tenant_id.into(), request_id.into()],
-            ))
-            .await;
+            .execute_raw(Statement::from_sql_and_valu…9886 tokens truncated…ct")
+        );
         assert!(
-            mutate_request_source.is_err(),
-            "captured Device Plan Request payload must be immutable"
+            deferred
+                .result_message
+                .as_deref()
+                .unwrap()
+                .contains(&original.id.to_string())
+        );
+        assert!(deferred.resource_reconciliation_id.is_none());
+        assert!(deferred.completed_at.is_none());
+        assert_eq!(
+            deferred.request_fingerprint.as_deref(),
+            Some(different.fingerprint.as_str())
         );
 
-        db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE device_plan_requests SET status='claimed' WHERE tenant_id=$1 AND id=$2",
-            vec![source.tenant_id.into(), request_id.into()],
-        ))
-        .await
-        .expect("request status may advance without changing captured evidence");
-
-        let mutate_reconciliation_source = db
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE resource_reconciliations SET desired_state_version=desired_state_version+1 WHERE tenant_id=$1 AND id=$2",
-                vec![source.tenant_id.into(), created.id.into()],
-            ))
-            .await;
-        assert!(
-            mutate_reconciliation_source.is_err(),
-            "captured Reconciliation source must be immutable"
+        let unchanged = get(&db, source.tenant_id, original.id)
+            .await
+            .expect("read original Reconciliation after conflict");
+        assert_eq!(unchanged.request_fingerprint, original.request_fingerprint);
+        assert_eq!(
+            unchanged.device_plan_request_id,
+            original.device_plan_request_id
         );
-
-        let other_tenant = fixture(&db, false, "pending").await;
-        assert!(matches!(
-            get(&db, other_tenant.tenant_id, created.id).await,
-            Err(ReconciliationError::NotFound)
-        ));
-
-        let initial_history = history(&db, source.tenant_id, created.id)
-            .await
-            .expect("read initial state history");
-        assert_eq!(initial_history.len(), 1);
-        assert_eq!(initial_history[0].from_state, None);
-        assert_eq!(initial_history[0].to_state, "pending");
-
-        let second_request_id = Uuid::new_v4();
-        db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "INSERT INTO device_plan_requests (id,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,status) SELECT $1,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,'pending' FROM device_plan_requests WHERE tenant_id=$2 AND id=$3",
-            vec![second_request_id.into(), source.tenant_id.into(), request_id.into()],
-        ))
-        .await
-        .expect("create distinct duplicate-source request");
-        assert!(matches!(
-            create_from_device_plan_request(&db, source.tenant_id, second_request_id).await,
-            Err(ReconciliationError::AlreadyActive)
-        ));
-
-        // Bypass the application pre-check and prove the partial unique index
-        // remains the authority when two workers race on the active slot.
-        let duplicate_insert = db
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "INSERT INTO resource_reconciliations (id,tenant_id,resource_id,device_plan_request_id,drift_candidate_id,source_observation_id,source_snapshot_id,desired_state_id,desired_state_version,desired_state_digest,desired_state_snapshot,source_path,desired_value,observed_value,discovery_authorization_id,authorization_fingerprint,requested_by_principal_id,source_request_payload,request_fingerprint,status,revision,last_transition_principal_id) SELECT $1,tenant_id,resource_id,$2,drift_candidate_id,source_observation_id,source_snapshot_id,desired_state_id,desired_state_version,desired_state_digest,desired_state_snapshot,source_path,desired_value,observed_value,discovery_authorization_id,authorization_fingerprint,requested_by_principal_id,source_request_payload,request_fingerprint,'pending',1,requested_by_principal_id FROM resource_reconciliations WHERE tenant_id=$3 AND id=$4",
-                vec![Uuid::new_v4().into(), second_request_id.into(), source.tenant_id.into(), created.id.into()],
-            ))
-            .await;
-        assert!(
-            duplicate_insert.is_err(),
-            "database active-slot constraint must reject a second active case"
-        );
-
-        let processing = transition(
-            &db,
-            ReconciliationTransitionCommand {
-                tenant_id: source.tenant_id,
-                reconciliation_id: created.id,
-                expected_state: State::Pending,
-                expected_revision: 1,
-                next_state: State::Processing,
-                actor_principal_id: source.principal_id,
-                metadata: json!({"worker": "integration"}),
-                links: ReconciliationLinks::default(),
-            },
-        )
-        .await
-        .expect("valid Pending -> Processing CAS transition");
-        assert_eq!(processing.status, "processing");
-        assert_eq!(processing.revision, 2);
-        assert!(matches!(
-            transition(
-                &db,
-                ReconciliationTransitionCommand {
-                    tenant_id: source.tenant_id,
-                    reconciliation_id: created.id,
-                    expected_state: State::Processing,
-                    expected_revision: 2,
-                    next_state: State::Converged,
-                    actor_principal_id: source.principal_id,
-                    metadata: json!({}),
-                    links: ReconciliationLinks::default(),
-                },
-            )
-            .await,
-            Err(ReconciliationError::Invalid(_))
-        ));
-        assert!(matches!(
-            transition(
-                &db,
-                ReconciliationTransitionCommand {
-                    tenant_id: source.tenant_id,
-                    reconciliation_id: created.id,
-                    expected_state: State::Pending,
-                    expected_revision: 1,
-                    next_state: State::Processing,
-                    actor_principal_id: source.principal_id,
-                    metadata: json!({}),
-                    links: ReconciliationLinks::default(),
-                },
-            )
-            .await,
-            Err(ReconciliationError::StaleRevision)
-        ));
-
-        let bypass_state_machine = db
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE resource_reconciliations SET status='converged',revision=3,last_transition_principal_id=$1,transition_metadata='{}'::jsonb,updated_at=clock_timestamp() WHERE tenant_id=$2 AND id=$3",
-                vec![source.principal_id.into(), source.tenant_id.into(), created.id.into()],
-            ))
-            .await;
-        assert!(
-            bypass_state_machine.is_err(),
-            "database trigger must reject an unverified Converged transition"
-        );
-
-        let mutate_history = db
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE reconciliation_state_transitions SET metadata='{}'::jsonb WHERE tenant_id=$1 AND reconciliation_id=$2 AND revision=1",
-                vec![source.tenant_id.into(), created.id.into()],
-            ))
-            .await;
-        assert!(
-            mutate_history.is_err(),
-            "Reconciliation state history must be append-only"
-        );
-
-        let before_history = history(&db, source.tenant_id, created.id)
-            .await
-            .expect("read history after committed transition");
-        assert_eq!(before_history.len(), 2);
-
-        // The trigger writes all three append-only records in the caller's
-        // transaction. A rollback must remove all of them and the row update.
-        let rollback_tx = db
-            .begin()
-            .await
-            .expect("begin simulated interrupted transition");
-        rollback_tx
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE resource_reconciliations SET status='plan_ready',revision=3,last_transition_principal_id=$1,transition_metadata='{}'::jsonb,updated_at=clock_timestamp() WHERE tenant_id=$2 AND id=$3 AND status='processing' AND revision=2",
-                vec![source.principal_id.into(), source.tenant_id.into(), created.id.into()],
-            ))
-            .await
-            .expect("trigger writes provisional Audit, history and Outbox");
-        rollback_tx
-            .rollback()
-            .await
-            .expect("abort interrupted transition transaction");
-
-        let persisted = get(&db, source.tenant_id, created.id)
-            .await
-            .expect("read row after rollback");
-        assert_eq!(persisted.status, "processing");
-        assert_eq!(persisted.revision, 2);
-        let after_history = history(&db, source.tenant_id, created.id)
-            .await
-            .expect("read history after rollback");
-        assert_eq!(after_history.len(), 2);
-
-        let audit_count: i64 = db
+        assert_eq!(unchanged.drift_candidate_id, original.drift_candidate_id);
+        let case_count: i64 = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type IN ('reconciliation.created','reconciliation.state_changed') AND resource_id=$2",
+                "SELECT count(*)::bigint AS count FROM resource_reconciliations WHERE tenant_id=$1 AND resource_id=$2",
                 vec![source.tenant_id.into(), source.resource_id.into()],
             ))
             .await
-            .expect("query Audit count")
-            .expect("Audit count row")
+            .expect("count unchanged Reconciliation records")
+            .expect("Reconciliation count row")
             .try_get_by("count")
-            .expect("decode Audit count");
-        let outbox_count: i64 = db
-            .query_one_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND aggregate_type='reconciliation' AND aggregate_id=$2",
-                vec![source.tenant_id.into(), created.id.into()],
-            ))
-            .await
-            .expect("query Outbox count")
-            .expect("Outbox count row")
-            .try_get_by("count")
-            .expect("decode Outbox count");
-        assert_eq!(
-            audit_count, 2,
-            "create and committed transition are audited once each"
-        );
-        assert_eq!(
-            outbox_count, 2,
-            "create and committed transition are emitted once each"
-        );
+            .expect("decode Reconciliation count");
+        assert_eq!(case_count, 1);
     }
 
     #[tokio::test]
     #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
-    async fn reconciliation_rejects_stale_desired_state_authorization_and_observation_evidence() {
+    async fn reconciliation_worker_different_desired_state_version_is_not_deduplicated() {
         let (_url, _schema, db) = test_database().await;
+        let source = fixture(&db, true, "plan_requested").await;
+        let first_claim = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim first request")
+            .expect("first request is claimable");
+        process_claim(&db, &first_claim)
+            .await
+            .expect("create first Reconciliation");
+        let original = resource_reconciliation::Entity::find()
+            .filter(resource_reconciliation::Column::TenantId.eq(source.tenant_id))
+            .filter(resource_reconciliation::Column::ResourceId.eq(source.resource_id))
+            .one(&db)
+            .await
+            .expect("read original Reconciliation")
+            .expect("original Reconciliation exists");
 
-        let changed_desired = fixture(&db, true, "plan_requested").await;
-        let request_id = changed_desired
-            .request_id
-            .expect("fixture includes a request");
-        db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE resource_desired_states SET version=version+1,state=jsonb_set(state,'{network,mtu}','1600'::jsonb),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
-            vec![changed_desired.tenant_id.into(), changed_desired.desired_state_id.into()],
-        ))
-        .await
-        .expect("simulate Desired State revision after request");
-        assert!(matches!(
-            create_from_device_plan_request(&db, changed_desired.tenant_id, request_id).await,
-            Err(ReconciliationError::Conflict(_))
-        ));
+        let different = add_distinct_request(&db, &source, true, Some(1600)).await;
+        let payload = device_plan_request::Entity::find_by_id(different.request_id)
+            .one(&db)
+            .await
+            .expect("read distinct-version Request")
+            .expect("request exists")
+            .request_payload;
+        assert_eq!(payload["desired_state_version"], 2);
+        assert_ne!(different.fingerprint, original.request_fingerprint);
+        let claim = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim distinct-version request")
+            .expect("distinct-version request is claimable");
+        assert_eq!(claim.request_id, different.request_id);
+        process_claim(&db, &claim)
+            .await
+            .expect("defer different-version request");
 
-        let changed_authorization = fixture(&db, true, "plan_requested").await;
-        let request_id = changed_authorization
-            .request_id
-            .expect("fixture includes a request");
-        db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE discovery_authorizations SET config_change_allowed=false,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
-            vec![changed_authorization.tenant_id.into(), changed_authorization.authorization_id.into()],
-        ))
-        .await
-        .expect("simulate Authorization permission reduction after request");
-        assert!(matches!(
-            create_from_device_plan_request(&db, changed_authorization.tenant_id, request_id).await,
-            Err(ReconciliationError::Conflict(_))
-        ));
-
-        let stale_observation =
-            fixture_with_observation_age(&db, true, "plan_requested", 600).await;
-        let request_id = stale_observation
-            .request_id
-            .expect("fixture includes a request");
-        assert!(matches!(
-            create_from_device_plan_request(&db, stale_observation.tenant_id, request_id).await,
-            Err(ReconciliationError::Conflict(_))
-        ));
+        let deferred = device_plan_request::Entity::find_by_id(different.request_id)
+            .one(&db)
+            .await
+            .expect("read deferred request")
+            .expect("request exists");
+        assert_eq!(deferred.status, "deferred");
+        assert_eq!(
+            deferred.result_code.as_deref(),
+            Some("active_reconciliation_conflict")
+        );
+        assert!(deferred.resource_reconciliation_id.is_none());
+        let unchanged = get(&db, source.tenant_id, original.id)
+            .await
+            .expect("read original Reconciliation");
+        assert_eq!(unchanged.desired_state_version, 1);
+        assert_eq!(unchanged.desired_state_snapshot["network"]["mtu"], 1500);
     }
 
     #[tokio::test]
     #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
-    async fn competing_reconciliation_creates_from_independent_connections_keep_one_active_case() {
+    async fn reconciliation_worker_different_observation_and_drift_preserve_both_requests() {
+        let (_url, _schema, db) = test_database().await;
+        let source = fixture(&db, true, "plan_requested").await;
+        let first_claim = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim first request")
+            .expect("first request is claimable");
+        process_claim(&db, &first_claim)
+            .await
+            .expect("create first Reconciliation");
+        let original = resource_reconciliation::Entity::find()
+            .filter(resource_reconciliation::Column::TenantId.eq(source.tenant_id))
+            .filter(resource_reconciliation::Column::ResourceId.eq(source.resource_id))
+            .one(&db)
+            .await
+            .expect("read original Reconciliation")
+            .expect("original Reconciliation exists");
+
+        let different = add_distinct_request(&db, &source, true, None).await;
+        assert_ne!(different.observation_id, original.source_observation_id);
+        assert_ne!(different.snapshot_id, original.source_snapshot_id);
+        assert_ne!(different.drift_id, original.drift_candidate_id);
+        let claim = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim newer Observation request")
+            .expect("new request is claimable");
+        assert_eq!(claim.request_id, different.request_id);
+        process_claim(&db, &claim)
+            .await
+            .expect("defer request with different source Observation");
+
+        let deferred = device_plan_request::Entity::find_by_id(different.request_id)
+            .one(&db)
+            .await
+            .expect("read deferred source request")
+            .expect("request exists");
+        assert_eq!(deferred.status, "deferred");
+        assert_eq!(deferred.drift_candidate_id, different.drift_id);
+        assert_eq!(
+            deferred.request_fingerprint.as_deref(),
+            Some(different.fingerprint.as_str())
+        );
+        assert_eq!(
+            deferred.request_payload["observation_id"],
+            different.observation_id.to_string()
+        );
+        assert_eq!(
+            deferred.request_payload["snapshot_id"],
+            different.snapshot_id.to_string()
+        );
+        assert!(deferred.resource_reconciliation_id.is_none());
+
+        let unchanged = get(&db, source.tenant_id, original.id)
+            .await
+            .expect("original Reconciliation remains immutable");
+        assert_eq!(unchanged.drift_candidate_id, source.drift_id);
+        assert_eq!(unchanged.source_observation_id, source.observation_id);
+        assert_eq!(unchanged.source_snapshot_id, source.snapshot_id);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_worker_parallel_distinct_requests_preserve_source_evidence() {
         let (url, schema, db) = test_database().await;
         let source = fixture(&db, true, "plan_requested").await;
-        let first_request_id = source.request_id.expect("fixture includes a request");
-        let second_request_id = Uuid::new_v4();
-        db.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "INSERT INTO device_plan_requests (id,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,status,created_at) SELECT $1,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,status,clock_timestamp() FROM device_plan_requests WHERE tenant_id=$2 AND id=$3",
-            vec![second_request_id.into(), source.tenant_id.into(), first_request_id.into()],
-        ))
-        .await
-        .expect("create independent request pointing at the same source Resource");
-
-        let url_a = url.clone();
-        let schema_a = schema.clone();
-        let tenant_a = source.tenant_id;
-        let url_b = url.clone();
-        let schema_b = schema.clone();
-        let tenant_b = source.tenant_id;
-        let task_a = tokio::spawn(async move {
-            let connection = connect_in_schema(&url_a, &schema_a, 1).await;
-            create_from_device_plan_request(&connection, tenant_a, first_request_id)
-                .await
-                .map(|model| model.id)
-                .map_err(|error| error.to_string())
-        });
-        let task_b = tokio::spawn(async move {
-            let connection = connect_in_schema(&url_b, &schema_b, 1).await;
-            create_from_device_plan_request(&connection, tenant_b, second_request_id)
-                .await
-                .map(|model| model.id)
-                .map_err(|error| error.to_string())
-        });
-        let (result_a, result_b) = tokio::join!(task_a, task_b);
-        let outcomes = [
-            result_a.expect("join first Reconciliation creator"),
-            result_b.expect("join second Reconciliation creator"),
+        let different = add_distinct_request(&db, &source, false, None).await;
+        let first_db = connect_in_schema(&url, &schema, 1).await;
+        let second_db = connect_in_schema(&url, &schema, 1).await;
+        let (first_claim, second_claim) = tokio::join!(
+            claim_next_request(&first_db, Duration::from_secs(30)),
+            claim_next_request(&second_db, Duration::from_secs(30)),
+        );
+        let claims = [
+            first_claim.expect("first Worker claim query"),
+            second_claim.expect("second Worker claim query"),
         ];
-        assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(claims.iter().all(Option::is_some));
+        let first_claim = claims[0].as_ref().unwrap().clone();
+        let second_claim = claims[1].as_ref().unwrap().clone();
+        assert_ne!(first_claim.request_id, second_claim.request_id);
+        assert_eq!(
+            [first_claim.request_id, second_claim.request_id]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            2
+        );
+
+        let (first_result, second_result) = tokio::join!(
+            process_claim(&first_db, &first_claim),
+            process_claim(&second_db, &second_claim),
+        );
+        let outcomes = [
+            first_result.expect("first Worker commits an outcome"),
+            second_result.expect("second Worker commits an outcome"),
+        ];
         assert_eq!(
             outcomes
                 .iter()
-                .filter(|result| result
-                    .as_ref()
-                    .is_err_and(|error| error.contains("active Reconciliation")))
+                .filter(|outcome| matches!(
+                    outcome,
+                    ReconciliationWorkerTick::Processed {
+                        result: "completed",
+                        ..
+                    }
+                ))
                 .count(),
             1,
-            "the competing request must report the active Resource case"
+            "only one distinct request may create the active Reconciliation"
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(
+                    outcome,
+                    ReconciliationWorkerTick::Processed {
+                        result: "failed",
+                        ..
+                    }
+                ))
+                .count(),
+            1,
+            "the superseded source request is recorded as stale, not deduplicated"
         );
 
-        let rows = resource_reconciliation::Entity::find()
+        let first = device_plan_request::Entity::find_by_id(first_claim.request_id)
+            .one(&db)
+            .await
+            .expect("read first request")
+            .expect("first request exists");
+        let second = device_plan_request::Entity::find_by_id(second_claim.request_id)
+            .one(&db)
+            .await
+            .expect("read second request")
+            .expect("second request exists");
+        let requests = [&first, &second];
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.status == "completed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.status == "failed")
+                .count(),
+            1
+        );
+        let stale_request = requests
+            .iter()
+            .find(|request| request.status == "failed")
+            .expect("the earlier source request is explicitly failed");
+        assert_eq!(
+            stale_request.result_code.as_deref(),
+            Some("stale_source_evidence")
+        );
+        assert!(stale_request.result_message.is_some());
+        assert!(stale_request.resource_reconciliation_id.is_none());
+        assert_eq!(
+            stale_request.request_payload["snapshot_id"],
+            source.snapshot_id.to_string()
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.request_payload.is_null())
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.resource_reconciliation_id.is_some())
+                .count(),
+            1,
+            "only the winning request receives the active Reconciliation link"
+        );
+        let cases = resource_reconciliation::Entity::find()
             .filter(resource_reconciliation::Column::TenantId.eq(source.tenant_id))
             .filter(resource_reconciliation::Column::ResourceId.eq(source.resource_id))
             .all(&db)
             .await
-            .expect("read concurrent Reconciliation results");
-        assert_eq!(
-            rows.len(),
-            1,
-            "only one active Reconciliation may be created"
+            .expect("read serialized Reconciliation set");
+        assert_eq!(cases.len(), 1);
+        assert!(
+            cases[0].request_fingerprint
+                == first.request_fingerprint.as_deref().unwrap_or_default()
+                || cases[0].request_fingerprint
+                    == second.request_fingerprint.as_deref().unwrap_or_default()
         );
+        assert_ne!(different.request_id, source.request_id.unwrap());
     }
 
     #[tokio::test]
     #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
-    async fn concurrent_desired_state_writes_and_drift_accepts_increment_versions_atomically() {
-        let (url, schema, db) = test_database().await;
-        let source = fixture(&db, false, "pending").await;
-        let mut tasks = Vec::new();
-        for index in 0..8 {
-            let url = url.clone();
-            let schema = schema.clone();
-            let tenant_id = source.tenant_id;
-            let resource_id = source.resource_id;
-            let principal_id = source.principal_id;
-            tasks.push(tokio::spawn(async move {
-                let connection = connect_in_schema(&url, &schema, 1).await;
-                set_desired_state(
-                    &connection,
-                    tenant_id,
-                    resource_id,
-                    principal_id,
-                    json!({"network":{"mtu":1500 + index as i64}}),
-                )
-                .await
-                .expect("concurrent atomic Desired State update")
-            }));
-        }
-        for task in tasks {
-            task.await.expect("join Desired State writer");
-        }
-        let state = resource_desired_state::Entity::find()
-            .filter(resource_desired_state::Column::TenantId.eq(source.tenant_id))
-            .filter(resource_desired_state::Column::ResourceId.eq(source.resource_id))
+    async fn reconciliation_worker_lease_reclaim_defers_then_retries_after_active_case_closes() {
+        let (_url, _schema, db) = test_database().await;
+        let source = fixture(&db, true, "plan_requested").await;
+        let first_claim = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim initial source request")
+            .expect("initial request is claimable");
+        process_claim(&db, &first_claim)
+            .await
+            .expect("create first active Reconciliation");
+        let original = device_plan_request::Entity::find_by_id(source.request_id.unwrap())
             .one(&db)
             .await
-            .expect("read Desired State after concurrent writes")
-            .expect("Desired State row exists");
+            .expect("read original Request")
+            .expect("original Request exists");
+        let active_id = original
+            .resource_reconciliation_id
+            .expect("original Request has active link");
+        let different = add_distinct_request(&db, &source, false, None).await;
+        let old_owner = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim competing request")
+            .expect("second request is claimable");
+        assert_eq!(old_owner.request_id, different.request_id);
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE device_plan_requests SET lease_until=clock_timestamp()-interval '1 second' WHERE tenant_id=$1 AND id=$2 AND claim_owner=$3 AND claim_generation=$4",
+            vec![source.tenant_id.into(), different.request_id.into(), old_owner.lease_owner.into(), old_owner.generation.into()],
+        ))
+        .await
+        .expect("expire first claim lease");
+        let replacement = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("reclaim expired distinct request")
+            .expect("expired request can be reclaimed");
+        assert_eq!(replacement.request_id, different.request_id);
+        assert!(replacement.generation > old_owner.generation);
+        assert_ne!(replacement.lease_owner, old_owner.lease_owner);
         assert_eq!(
-            state.version, 9,
-            "eight concurrent updates increment the initial version exactly eight times"
+            process_claim(&db, &old_owner)
+                .await
+                .expect("stale owner cannot record a result"),
+            ReconciliationWorkerTick::LeaseLost {
+                request_id: different.request_id
+            }
         );
+        assert_eq!(
+            process_claim(&db, &replacement)
+                .await
+                .expect("replacement owner records active conflict"),
+            ReconciliationWorkerTick::Processed {
+                request_id: different.request_id,
+                result: "deferred",
+            }
+        );
+        let deferred = device_plan_request::Entity::find_by_id(different.request_id)
+            .one(&db)
+            .await
+            .expect("read deferred Request")
+            .expect("request exists");
+        assert_eq!(deferred.status, "deferred");
+        assert_eq!(deferred.claim_generation, replacement.generation);
+        assert!(deferred.resource_reconciliation_id.is_none());
+        assert!(deferred.completed_at.is_none());
 
-        let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let url = url.clone();
-            let schema = schema.clone();
-            let tenant_id = source.tenant_id;
-            let principal_id = source.principal_id;
-            let drift_id = source.drift_id;
-            tasks.push(tokio::spawn(async move {
-                let connection = connect_in_schema(&url, &schema, 1).await;
-                decide_drift(
-                    &connection,
-                    tenant_id,
-                    principal_id,
-                    drift_id,
-                    DriftDecision {
-                        action: "accept".into(),
-                        note: None,
-                    },
-                )
+        converge_reconciliation(&db, source.tenant_id, active_id, source.principal_id).await;
+        let retry = claim_next_request(&db, Duration::from_secs(30))
+            .await
+            .expect("claim deferred request after active Reconciliation terminates")
+            .expect("deferred request is eligible once active slot is free");
+        assert_eq!(retry.request_id, different.request_id);
+        assert!(retry.generation > replacement.generation);
+        assert_eq!(
+            process_claim(&db, &retry)
                 .await
-                .expect("concurrent Drift accept");
-            }));
-        }
-        for task in tasks {
-            task.await.expect("join Drift accept");
-        }
-        let state = resource_desired_state::Entity::find()
-            .filter(resource_desired_state::Column::TenantId.eq(source.tenant_id))
-            .filter(resource_desired_state::Column::ResourceId.eq(source.resource_id))
+                .expect("retry deferred request against current evidence"),
+            ReconciliationWorkerTick::Processed {
+                request_id: different.request_id,
+                result: "completed",
+            }
+        );
+        let completed = device_plan_request::Entity::find_by_id(different.request_id)
             .one(&db)
             .await
-            .expect("read Desired State after Drift accepts")
-            .expect("Desired State row exists");
-        assert_eq!(
-            state.version, 17,
-            "eight Drift accepts increment the latest version exactly eight times"
+            .expect("read retried request")
+            .expect("request exists");
+        assert_eq!(completed.status, "completed");
+        assert!(completed.resource_reconciliation_id.is_some());
+        assert!(completed.completed_at.is_some());
+        let cases = resource_reconciliation::Entity::find()
+            .filter(resource_reconciliation::Column::TenantId.eq(source.tenant_id))
+            .filter(resource_reconciliation::Column::ResourceId.eq(source.resource_id))
+            .all(&db)
+            .await
+            .expect("read terminal and replacement Reconciliations");
+        assert_eq!(cases.len(), 2);
+        assert!(
+            cases
+                .iter()
+                .any(|case| case.id == active_id && case.status == "converged")
         );
-        assert_eq!(state.state.pointer("/network/mtu"), Some(&json!(9000)));
+        assert!(
+            cases
+                .iter()
+                .any(|case| case.device_plan_request_id == different.request_id)
+        );
     }
 
     #[tokio::test]
@@ -687,9 +853,9 @@ mod tests {
         Migrator::up(&db, None)
             .await
             .expect("initial migration Up including reconciliation");
-        Migrator::down(&db, Some(1))
+        Migrator::down(&db, Some(2))
             .await
-            .expect("reconciliation migration Down");
+            .expect("Phase 3.3-B and 3.3-A migrations Down");
         let absent = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
