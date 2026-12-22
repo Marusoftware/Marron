@@ -14,7 +14,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     DatabaseTransaction, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
     Set, Statement, TransactionTrait,
 };
@@ -1389,33 +1389,35 @@ pub async fn set_desired_state(
     {
         return Err(DeviceDiscoveryError::NotFound);
     }
-    let existing = resource_desired_state::Entity::find()
+    let now = Utc::now();
+    // One PostgreSQL statement serializes first-write and update races. The
+    // version increment is performed by the database, never by a stale model.
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resource_desired_states \
+             (id,tenant_id,resource_id,state,version,updated_by_principal_id,created_at,updated_at) \
+         VALUES ($1,$2,$3,$4::jsonb,1,$5,$6,$6) \
+         ON CONFLICT (tenant_id,resource_id) DO UPDATE SET \
+             state=EXCLUDED.state, \
+             version=resource_desired_states.version + 1, \
+             updated_by_principal_id=EXCLUDED.updated_by_principal_id, \
+             updated_at=EXCLUDED.updated_at",
+        vec![
+            Uuid::new_v4().into(),
+            tenant_id.into(),
+            resource_id.into(),
+            state.to_string().into(),
+            principal_id.into(),
+            now.into(),
+        ],
+    ))
+    .await?;
+    let model = resource_desired_state::Entity::find()
         .filter(resource_desired_state::Column::TenantId.eq(tenant_id))
         .filter(resource_desired_state::Column::ResourceId.eq(resource_id))
         .one(db)
-        .await?;
-    let now = Utc::now();
-    let model = if let Some(existing) = existing {
-        let mut active: resource_desired_state::ActiveModel = existing.into();
-        active.state = Set(state);
-        active.version = Set((*active.version.as_ref()).saturating_add(1));
-        active.updated_by_principal_id = Set(principal_id);
-        active.updated_at = Set(now);
-        active.update(db).await?
-    } else {
-        resource_desired_state::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            tenant_id: Set(tenant_id),
-            resource_id: Set(resource_id),
-            state: Set(state),
-            version: Set(1),
-            updated_by_principal_id: Set(principal_id),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(db)
         .await?
-    };
+        .ok_or(DeviceDiscoveryError::NotFound)?;
     Ok(
         json!({"resource_id": model.resource_id, "state": model.state, "version": model.version, "updated_at": model.updated_at}),
     )
@@ -1558,9 +1560,111 @@ pub async fn decide_drift(
             "note must be at most 500 characters".into(),
         ));
     }
+
+    // Phase 3.3-A adds immutable evidence needed by Reconciliation intake.
+    // Atomic request/Drift updates, deduplication, and worker claiming remain
+    // a separate Phase 3.3-B increment.
+    if action == "plan" {
+        let existing = drift_candidate::Entity::find_by_id(drift_id)
+            .filter(drift_candidate::Column::TenantId.eq(tenant_id))
+            .one(db)
+            .await?
+            .ok_or(DeviceDiscoveryError::NotFound)?;
+        if existing.status == "resolved" {
+            return Err(DeviceDiscoveryError::Invalid(
+                "resolved drift cannot receive a decision".into(),
+            ));
+        }
+        let desired = resource_desired_state::Entity::find()
+            .filter(resource_desired_state::Column::TenantId.eq(tenant_id))
+            .filter(resource_desired_state::Column::ResourceId.eq(existing.resource_id))
+            .one(db)
+            .await?
+            .ok_or_else(|| {
+                DeviceDiscoveryError::Invalid(
+                    "resource has no Desired State to plan against".into(),
+                )
+            })?;
+        let observation = device_observation::Entity::find_by_id(existing.observation_id)
+            .filter(device_observation::Column::TenantId.eq(tenant_id))
+            .filter(device_observation::Column::ResourceId.eq(existing.resource_id))
+            .one(db)
+            .await?
+            .ok_or(DeviceDiscoveryError::NotFound)?;
+        if !observation.success {
+            return Err(DeviceDiscoveryError::Invalid(
+                "plan requests require a successful source Observation".into(),
+            ));
+        }
+        let snapshot = device_snapshot::Entity::find_by_id(existing.snapshot_id)
+            .filter(device_snapshot::Column::TenantId.eq(tenant_id))
+            .filter(device_snapshot::Column::ResourceId.eq(existing.resource_id))
+            .one(db)
+            .await?
+            .ok_or(DeviceDiscoveryError::NotFound)?;
+        if snapshot.observation_id != observation.id {
+            return Err(DeviceDiscoveryError::Invalid(
+                "Drift Snapshot no longer matches its source Observation".into(),
+            ));
+        }
+        let authorization =
+            discovery_authorization::Entity::find_by_id(observation.authorization_id)
+                .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
+                .filter(discovery_authorization::Column::ResourceId.eq(existing.resource_id))
+                .one(db)
+                .await?
+                .ok_or(DeviceDiscoveryError::NotFound)?;
+        let authorization_fingerprint =
+            crate::reconciliation::authorization_fingerprint(&authorization)
+                .map_err(|error| DeviceDiscoveryError::Invalid(error.to_string()))?;
+        let desired_state_digest = crate::reconciliation::digest_json(&desired.state)
+            .map_err(|error| DeviceDiscoveryError::Invalid(error.to_string()))?;
+        let now = Utc::now();
+        let request_payload = json!({
+            "drift_candidate_id": existing.id,
+            "resource_id": existing.resource_id,
+            "observation_id": observation.id,
+            "snapshot_id": snapshot.id,
+            "path": existing.path,
+            "desired_value": existing.desired_value,
+            "observed_value": existing.observed_value,
+            "requested_by_principal_id": principal_id,
+            "desired_state_id": desired.id,
+            "desired_state_version": desired.version,
+            "desired_state_digest": desired_state_digest,
+            "discovery_authorization_id": authorization.id,
+            "authorization_fingerprint": authorization_fingerprint,
+        });
+        let request = device_plan_request::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            tenant_id: Set(tenant_id),
+            resource_id: Set(existing.resource_id),
+            drift_candidate_id: Set(existing.id),
+            requested_by_principal_id: Set(principal_id),
+            request_payload: Set(request_payload),
+            status: Set("pending".into()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await?;
+        let mut active: drift_candidate::ActiveModel = existing.into();
+        active.status = Set("plan_requested".into());
+        active.decision_by_principal_id = Set(Some(principal_id));
+        active.decided_at = Set(Some(now));
+        active.note = Set(note);
+        let updated = active.update(db).await?;
+        return Ok(json!({
+            "drift": DriftCandidate::from(updated),
+            "action": action,
+            "request_id": request.id
+        }));
+    }
+
+    let transaction = db.begin().await?;
     let existing = drift_candidate::Entity::find_by_id(drift_id)
         .filter(drift_candidate::Column::TenantId.eq(tenant_id))
-        .one(db)
+        .lock_exclusive()
+        .one(&transaction)
         .await?
         .ok_or(DeviceDiscoveryError::NotFound)?;
     if existing.status == "resolved" {
@@ -1568,13 +1672,15 @@ pub async fn decide_drift(
             "resolved drift cannot receive a decision".into(),
         ));
     }
+
     let now = Utc::now();
     let new_status = match action.as_str() {
         "accept" => {
             let desired = resource_desired_state::Entity::find()
                 .filter(resource_desired_state::Column::TenantId.eq(tenant_id))
                 .filter(resource_desired_state::Column::ResourceId.eq(existing.resource_id))
-                .one(db)
+                .lock_exclusive()
+                .one(&transaction)
                 .await?
                 .ok_or_else(|| {
                     DeviceDiscoveryError::Invalid(
@@ -1592,48 +1698,28 @@ pub async fn decide_drift(
                     "drift path cannot be applied to the Desired State".into(),
                 )
             })?;
+            let next_version = desired.version.checked_add(1).ok_or_else(|| {
+                DeviceDiscoveryError::Invalid("Desired State version overflow".into())
+            })?;
             let mut active: resource_desired_state::ActiveModel = desired.into();
             active.state = Set(updated);
-            active.version = Set((*active.version.as_ref()).saturating_add(1));
+            active.version = Set(next_version);
             active.updated_by_principal_id = Set(principal_id);
             active.updated_at = Set(now);
-            active.update(db).await?;
+            active.update(&transaction).await?;
             "accepted"
         }
         "ignore" => "ignored",
         "investigate" => "investigating",
-        _ => {
-            let request_payload = json!({
-                "drift_candidate_id": existing.id,
-                "resource_id": existing.resource_id,
-                "observation_id": existing.observation_id,
-                "snapshot_id": existing.snapshot_id,
-                "path": existing.path,
-                "desired_value": existing.desired_value,
-                "observed_value": existing.observed_value,
-                "requested_by_principal_id": principal_id,
-            });
-            device_plan_request::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                tenant_id: Set(tenant_id),
-                resource_id: Set(existing.resource_id),
-                drift_candidate_id: Set(existing.id),
-                requested_by_principal_id: Set(principal_id),
-                request_payload: Set(request_payload.clone()),
-                status: Set("pending".into()),
-                created_at: Set(now),
-            }
-            .insert(db)
-            .await?;
-            "plan_requested"
-        }
+        _ => unreachable!("action was validated before the transactional decision path"),
     };
     let mut active: drift_candidate::ActiveModel = existing.into();
     active.status = Set(new_status.into());
     active.decision_by_principal_id = Set(Some(principal_id));
     active.decided_at = Set(Some(now));
     active.note = Set(note);
-    let updated = active.update(db).await?;
+    let updated = active.update(&transaction).await?;
+    transaction.commit().await?;
     Ok(json!({"drift": DriftCandidate::from(updated), "action": action}))
 }
 

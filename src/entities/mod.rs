@@ -25,7 +25,11 @@ pub mod local_user;
 pub mod observed_state;
 pub mod policy_rule;
 pub mod principal;
+#[allow(dead_code)]
+pub mod reconciliation_state_transition;
 pub mod relation;
 pub mod resource;
 pub mod resource_desired_state;
+#[allow(dead_code)]
+pub mod resource_reconciliation;
 pub mod tenant;

@@ -62,6 +62,7 @@ mod tests {
                 "m20261207_000022_resource_execution_ownership",
                 "m20261207_000023_job_operations_handoff",
                 "m20261213_000024_operation_device_commands",
+                "m20261221_000025_phase3_3_a_reconciliation",
             ]
         );
     }

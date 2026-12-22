@@ -33,6 +33,10 @@ mod operations;
 mod operations_integration_tests;
 mod protection;
 mod racks;
+#[allow(dead_code)]
+mod reconciliation;
+#[cfg(test)]
+mod reconciliation_integration_tests;
 mod relations;
 mod resources;
 mod serde_helpers;
