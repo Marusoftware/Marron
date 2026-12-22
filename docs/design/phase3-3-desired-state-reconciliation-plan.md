@@ -1,32 +1,30 @@
-Warning: truncated output (original token count: 11856)
-Total output lines: 489
-
 # Phase 3.3 — Desired State Reconciliation Foundation
 
 **Status:** Phase 3.3-A and Phase 3.3-B are implemented. Phase 3.3-C onward remains planned.
 **Prepared:** 2026-12-21
-**Implementation branch:** `codex/phase3-3-b-device-plan-intake-worker`
-**Latest verified `origin/main`:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` (PR #16 merge, 2026-12-22)
-**PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`
-**Push status:** Draft PR #17 remains open on `codex/phase3-3-b-device-plan-intake-worker`; review update commit `e4388e7daf96671c0e24155aab733c40214c3ce1` is published at https://github.com/Marusoftware/Marron/pull/17.
-**Updated:** 2026-12-22
+**Implementation branch:** `codex/phase3-3-b-test-coverage` (post-merge verification and test coverage)
+**Latest verified `origin/main`:** `3c16aeb6bb6dfba35321461793c4c24518c7f646` (PR #17 merge, 2026-12-22)
+**PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`; **PR #17 merge commit:** `3c16aeb6bb6dfba35321461793c4c24518c7f646`
+**Push status:** PR #17 was merged into `main` by merge commit `3c16aeb6bb6dfba35321461793c4c24518c7f646`. This branch contains post-merge PostgreSQL test coverage and internal-design corrections for review in a separate Draft PR.
+**Updated:** 2026-12-22 (post-merge verification)
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
 ## 1. Repository status and evidence boundary
 
-The initial repository review was performed on 2026-12-21. The Phase 3.3-B implementation was restarted only after PR #16 was confirmed merged on 2026-12-22. Its remote base is the PR #16 merge commit shown below.
+The initial repository review was performed on 2026-12-21. PR #16 was confirmed merged before the Phase 3.3-B implementation began. PR #17 subsequently merged Phase 3.3-B into `main` on 2026-12-22. The current verification baseline is that PR #17 merge commit.
 
 | Item | Observed state |
 |---|---|
-| `origin/main` | `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`, dated 2026-12-22. This is the PR #16 merge commit and includes the Phase 3.3-A implementation on top of the prior PR #14 / Migration 0024 / PR #15 baseline. |
-| Implementation branch | `codex/phase3-3-b-device-plan-intake-worker`, created from the verified `main` branch after PR #16 merged. The local implementation tree began at PR #16 head `3176cc24dd6995d09fb6db1520c63021b4f9b521`, the second parent of the merge commit and the same content tree; the published branch is based directly on `main`. |
+| `origin/main` | `3c16aeb6bb6dfba35321461793c4c24518c7f646`, dated 2026-12-22. This is the PR #17 merge commit and includes Phase 3.3-A and Phase 3.3-B on top of the prior PR #14 / Migration 0024 / PR #15 baseline. |
+| Implementation branch | `codex/phase3-3-b-test-coverage`, created from the current `origin/main` after PR #17 was already merged. It adds missing PostgreSQL coverage and corrects the internal design record. |
 | PR #14 | Merged into `main` by merge commit `37b4ff6`. Phase 3.3-A / B preserve its Handler and Device Agent contracts and do not enable mutation. |
 | PR #16 | Merged into `main` by merge commit `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` before B work began. |
+| PR #17 | Phase 3.3-B merged into `main` by merge commit `3c16aeb6bb6dfba35321461793c4c24518c7f646`. |
 | Phase 3.3-A | Merged through PR #16, including Reconciliation model/API, migration 0025, atomic Desired State version increments, Drift Accept locking, and PostgreSQL regression tests. |
-| Phase 3.3-B | Implemented locally on `codex/phase3-3-b-device-plan-intake-worker`; migration 0026, atomic request intake, fingerprint deduplication, fenced Worker, startup/shutdown integration, and PostgreSQL integration tests. Published as Draft PR #17: https://github.com/Marusoftware/Marron/pull/17. |
+| Phase 3.3-B | Implemented and merged through PR #17. Migration 0026, atomic request intake, fingerprint deduplication, fenced Worker, startup/shutdown integration, and source-evidence revalidation are present on `main`. This branch adds test-coverage and design-record follow-up only. |
 | `docs/README.md` | Already contains a link to this plan. The link is retained. |
 
-The Phase 3.3-B branch is based on the verified PR #16 merge on `main`. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
+The original Phase 3.3-B implementation branch was based on the verified PR #16 merge. Its runtime implementation is now in `main` through PR #17. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
 
 ## 2. Recommendation and goal
 
@@ -47,7 +45,7 @@ Automatic Approval, unattended Apply, multiple Resources, multiple mutation acti
 
 ## 3. Current implementation review
 
-This section records the behavior observed in the checked-out branch and identifies which parts are available on the last cached `origin/main`.
+This section records the behavior present on the verified `origin/main` baseline at PR #17 merge.
 
 ### 3.1 Discovery, Desired State, and Drift
 
@@ -206,11 +204,65 @@ The Reconciliation state machine should distinguish at least:
 | `superseded` | A newer Desired State revision replaced this request before further execution can safely proceed. |
 | `cancelled` | Explicitly cancelled before external execution started. |
 
-The exact persisted labels may be refined during 3.3-A, but the observable distinctions above are required. `indeterminate` must never be used merely because a read-only Observation could …1856 tokens truncated…e-PostgreSQL repository integration matrix has not been run. Mutation release gates and their default-off settings were not changed. Published as Draft PR #17: https://github.com/Marusoftware/Marron/pull/17.
+Phase 3.3-A fixes the persisted labels and enforces legal transitions in both the application state machine and database trigger. `indeterminate` is reserved for an unknown outcome of an external Apply or Rollback. A failed read-only Observation remains a verification condition and may retry read-back without repeating mutation.
+
+## 6. Implementation increments
+
+The requested A–H split is appropriate with the following ordering and boundaries. Each increment should be independently reviewable and leave the system fail-closed when the next increment is absent.
+
+### 3.3-A — Desired State / Reconciliation Domain Model
+
+**Dependencies:** Existing Desired State, Drift, Tenant / Resource, Audit, and Outbox foundations. No PR #14 MTU Handler dependency.
+
+**Scope:** Define the Reconciliation aggregate, state transition rules, source-evidence binding, revision / optimistic concurrency contract, and database-level one-active-case-per-Resource invariant. Add the minimal migration and internal domain API needed to create and transition a Reconciliation record. Make Desired State revision updates atomic under the shared locking contract, including the Drift `accept` path. Define how a request is bound to at most one Reconciliation.
+
+The model should keep immutable source identity and values separate from mutable workflow state. State transitions should be version-checked and paired with Audit / Outbox records. Do not add Plan generation, Job creation, or mutation execution in this increment.
+
+**Completion conditions:**
+
+- Reconciliation records preserve all source evidence listed in Section 4.2.
+- Cross-Tenant foreign keys and Resource identity constraints prevent evidence from crossing Tenant boundaries.
+- State transitions reject invalid or stale-version updates.
+- A database constraint prevents two active Reconciliations for one Resource.
+- Desired State updates cannot lose a concurrent version increment.
+- One request ID can be associated with at most one Reconciliation.
+- No Operation Plan, WorkPlan Task, Job, or mutation is created by this increment.
+
+**Test approach:** Disposable PostgreSQL migration Up / Down / re-Up. Constraint and cross-Tenant tests. Concurrent Desired State update tests. Competing Reconciliation insert tests using independent database connections. State-transition and immutable-evidence tests. Confirm that the existing Discovery and Operations workflows remain unchanged.
+
+**Implementation status (2026-12-22):** Completed and merged through PR #16. Migration 0025 and its Down migration are registered. The implementation includes immutable source snapshots, tenant-scoped composite foreign keys, one active Reconciliation per Resource, revision-checked transitions, and transactional state history / Audit / Outbox records. PostgreSQL integration tests cover the new domain and migration Up / Down / re-Up. `scripts/test-integration.sh` registers these cases.
+
+### 3.3-B — Safe `device_plan_requests` Intake, Deduplication, and Worker
+
+**Dependencies:** 3.3-A.
+
+**Scope:** Make `decide_drift(action = plan)` atomic with request creation and Drift status update. Add a stable request fingerprint / idempotency rule, claim owner, claim expiry, and fencing generation. Implement the Worker intake loop using database-coordinated claims. Validate the immutable source evidence against the current Desired State revision, Drift values, latest successful Observation, and current Authorization before creating or advancing a Reconciliation. Enforce the single-active-Resource rule across Workers and Cores.
+
+Use the existing Job / Outbox conventions where appropriate. Do not enqueue a mutation Job in this increment. Duplicate requests must attach to or report the already active Reconciliation and must never create another active Plan / Task chain.
+
+**Completion conditions:**
+
+- Request insertion and Drift `plan_requested` transition commit or roll back together.
+- Repeated `plan` decisions with the same source fingerprint create one logical request.
+- Two or more Worker processes cannot claim the same request generation.
+- An expired claim can be recovered by a newer generation, and the old Worker cannot commit afterwards.
+- Repeated delivery or Worker restart creates no duplicate Reconciliation.
+- Stale, revoked, cross-Tenant, failed, or unsupported source evidence fails closed with a durable reason.
+- Worker recovery resumes from committed stage data instead of blindly recreating records.
+
+**Test approach:** Duplicate API request tests. Parallel claim races with separate DB connections and separate Core processes. Lease expiry / stale-generation tests. Stop-and-restart tests before and after each durable transaction. Outbox redelivery tests. Verify no Operation Plan, Task, Job, or Agent command is created.
+
+**Implementation status (2026-12-22):** Implemented and merged through PR #17. Migration 0026 and its Down migration are registered. `decide_drift(action = plan)` commits request insertion, Drift transition, Audit, and Outbox together. Request fingerprints are unique per Tenant and exclude the requester identity so repeated submissions for identical captured evidence resolve to one canonical request. The Core Worker claims through PostgreSQL `SKIP LOCKED`, database-clock leases, and monotonic fencing generations, then revalidates Desired State / Drift / Observation / Snapshot / Authorization evidence before atomically creating the Reconciliation and completing the request.
+
+The `AlreadyActive` path now deduplicates only when the existing active Reconciliation carries the exact same immutable Device Plan Request fingerprint. A different fingerprint for the same Tenant / Resource is recorded as `deferred` with `active_reconciliation_conflict`; its original payload and fingerprint remain intact, its Reconciliation link and completion timestamp remain null, and the active Reconciliation is not modified. `deferred` is retried only after the active Reconciliation slot becomes empty. On retry, all source evidence is revalidated; a superseded or stale request becomes a durable `failed` result rather than being applied to changed evidence. The Reconciliation stores the same validated fingerprint as its originating request, making the comparison stable and unambiguous.
+
+The supported intake source remains the initial `/network/mtu` numeric Drift path. This increment creates no Operation Plan, WorkPlan Task, Job, or Agent command; all such links remain null on the resulting Reconciliation. The Core Worker participates in graceful shutdown. The post-merge focused suite registers 19 Phase 3.3-A/B disposable-PostgreSQL tests. Coverage includes immutable request evidence, cross-Tenant access, atomic Drift / Request / Audit / Outbox behavior, duplicate fingerprints, same-Resource conflicts, Desired State version / digest changes, Authorization permission revocation, disablement, target and Adapter changes, stale Observation rejection, independent-connection and separate-process claim races, fencing after lease expiry, idempotent replay, recovery after a committed Reconciliation is found before Request acknowledgement, deferred-request retry, and migration Up / Down / re-Up.
+
+Verification on 2026-12-22: all 19 focused Phase 3.3-A/B PostgreSQL tests passed against a fresh disposable PostgreSQL 18 container. `cargo fmt --all -- --check`, `git diff --check`, `bash -n scripts/test-integration.sh`, `cargo check --locked`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` also passed. The non-ignored Rust suite reported 71 passed and 69 ignored. The full repository-wide disposable-PostgreSQL integration matrix was not run. The production Mutation Release Gate and both default-off environment settings remain unchanged. The runtime implementation is merged in PR #17. This branch contains the test and documentation follow-up for Draft PR #18.
 
 ### 3.3-C — Drift to Typed Operations Plan Mapping
 
-**Dependencies:** 3.3-A and 3.3-B. Uses the existing Operations Plan creation API available on the cached main baseline.
+**Dependencies:** 3.3-A and 3.3-B. Uses the existing Operations Plan creation API available on `main`.
 
 **Scope:** Add a server-side allow-list mapping from one supported Drift path to one Linux interface MTU Plan. Resolve the exact normalized Observation JSON Pointer and stable Interface / Authorization target binding from the current Adapter contract and fixtures. Do not derive an interface from a user-supplied path or accept arbitrary operation JSON. Construct typed `CreatePlan` values from the immutable Reconciliation evidence and the current Authorization.
 
@@ -349,7 +401,7 @@ Every state transition from earlier increments must already write its Audit / Ou
 
 The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. Frontend work for the durable states may proceed in parallel after their API contracts stabilize. The final end-to-end UI and 3.3-H acceptance depend on the full state model.
 
-3.3-A established the shared evidence and state invariants; 3.3-B now provides atomic request intake and a fenced, non-mutating Reconciliation Worker. Continue with 3.3-C only after this Draft PR has been reviewed and merged. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
+3.3-A established the shared evidence and state invariants; 3.3-B now provides atomic request intake and a fenced, non-mutating Reconciliation Worker, merged through PR #17. The current follow-up PR records the additional focused test coverage and repairs the design history. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
 
 ## 8. PR #14 dependency and integration requirements
 
