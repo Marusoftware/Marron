@@ -24,6 +24,7 @@ pub mod m20261207_000023_job_operations_handoff;
 pub mod m20261213_000024_operation_device_commands;
 pub mod m20261221_000025_phase3_3_a_reconciliation;
 pub mod m20261222_000026_phase3_3_b_request_intake_worker;
+pub mod m20261222_000027_phase3_3_c_typed_mtu_plan;
 
 use sea_orm_migration::prelude::*;
 
@@ -59,6 +60,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261213_000024_operation_device_commands::Migration),
             Box::new(m20261221_000025_phase3_3_a_reconciliation::Migration),
             Box::new(m20261222_000026_phase3_3_b_request_intake_worker::Migration),
+            Box::new(m20261222_000027_phase3_3_c_typed_mtu_plan::Migration),
         ]
     }
 }

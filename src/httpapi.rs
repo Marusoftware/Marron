@@ -6,6 +6,7 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{Path, Query, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
@@ -478,6 +479,10 @@ pub fn router_with_components_and_job_registry(
         .route(
             "/api/v1/drift/{drift_id}/decision",
             post(decide_resource_drift),
+        )
+        .route(
+            "/api/v1/reconciliations/{reconciliation_id}/plan",
+            post(create_reconciliation_operation_plan),
         )
         .route(
             "/api/v1/resources/{resource_id}/adapters/{adapter_id}/plan",
@@ -3771,6 +3776,39 @@ async fn decide_resource_drift(
     Ok(Json(result))
 }
 
+async fn create_reconciliation_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(reconciliation_id): Path<Uuid>,
+    body: Bytes,
+) -> Result<Json<operations::PlanDetails>, ApiError> {
+    ensure_empty_reconciliation_plan_request_body(&body)?;
+    let plan = crate::reconciliation_plan::create_typed_mtu_plan(
+        &state.db,
+        &state.adapters,
+        state.credential_vault.as_deref(),
+        context.tenant_id,
+        context.principal_id,
+        &context.kind,
+        context.is_system_admin,
+        reconciliation_id,
+    )
+    .await
+    .map_err(reconciliation_plan_api_error)?;
+    Ok(Json(plan))
+}
+
+fn ensure_empty_reconciliation_plan_request_body(body: &[u8]) -> Result<(), ApiError> {
+    if body.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "this endpoint does not accept a request body. Plan contents are derived from the immutable Reconciliation evidence".into(),
+        ))
+    }
+}
+
 async fn plan_device_change(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -3969,6 +4007,25 @@ fn device_discovery_api_error(error: DeviceDiscoveryError) -> ApiError {
         DeviceDiscoveryError::Adapter(error) => adapter_api_error(error),
         DeviceDiscoveryError::Database(error) => {
             database_api_error(error, "device discovery operation failed")
+        }
+    }
+}
+
+fn reconciliation_plan_api_error(
+    error: crate::reconciliation_plan::ReconciliationPlanError,
+) -> ApiError {
+    use crate::reconciliation_plan::ReconciliationPlanError as Error;
+    match error {
+        Error::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),
+        Error::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "Reconciliation or bound Interface not found".into(),
+        ),
+        Error::PermissionDenied => ApiError(StatusCode::FORBIDDEN, "permission denied".into()),
+        Error::Unsupported(message) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, message),
+        Error::Conflict(message) => ApiError(StatusCode::CONFLICT, message),
+        Error::Database(error) => {
+            database_api_error(error, "create Reconciliation Operations Plan failed")
         }
     }
 }
@@ -4211,7 +4268,7 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase};
     use tower::ServiceExt;
 
-    use super::{LoginRateLimiter, router};
+    use super::{LoginRateLimiter, ensure_empty_reconciliation_plan_request_body, router};
 
     fn test_router() -> axum::Router {
         let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
@@ -4273,5 +4330,15 @@ mod tests {
         assert!(!limiter.reserve("operator").await);
         limiter.clear("operator").await;
         assert!(limiter.reserve("operator").await);
+    }
+
+    #[test]
+    fn reconciliation_plan_endpoint_rejects_caller_supplied_json_fields() {
+        assert!(ensure_empty_reconciliation_plan_request_body(&[]).is_ok());
+        let error = ensure_empty_reconciliation_plan_request_body(
+            br#"{"operation":"arbitrary-command","mtu":9000}"#,
+        )
+        .expect_err("caller-supplied fields must be rejected");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
     }
 }

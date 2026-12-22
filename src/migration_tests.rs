@@ -64,6 +64,7 @@ mod tests {
                 "m20261213_000024_operation_device_commands",
                 "m20261221_000025_phase3_3_a_reconciliation",
                 "m20261222_000026_phase3_3_b_request_intake_worker",
+                "m20261222_000027_phase3_3_c_typed_mtu_plan",
             ]
         );
     }
