@@ -14,7 +14,7 @@ importers:
     devDependencies:
       '@sveltejs/vite-plugin-svelte':
         specifier: 3.1.1
-        version: 3.1.1(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1))
+        version: 3.1.1(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1))
       postcss:
         specifier: 8.5.23
         version: 8.5.23
@@ -22,8 +22,8 @@ importers:
         specifier: 3.4.4
         version: 3.4.4
       vite:
-        specifier: 6.4.5
-        version: 6.4.5(jiti@1.21.7)(yaml@2.9.1)
+        specifier: 6.4.6
+        version: 6.4.6(jiti@1.21.7)(yaml@2.9.1)
 
 packages:
 
@@ -727,8 +727,8 @@ packages:
   util-deprecate@1.0.2:
     resolution: {integrity: sha512-EPD5q1uXyFxJpCrLnCc1nHnq3gOa6DZBocAIiI2TaSCA7VCJ1UJDMagCzIkXNsUYfD1daK//LTEQ8xiIbrHtcw==}
 
-  vite@6.4.5:
-    resolution: {integrity: sha512-4enwjFfi4IwtEh0w+jPzpLVOFQiPHmmzPxcHXQOyEur47o6u0jE573DmGpjA+7irXoMLYRZD5ZaFUEneS3abPg==}
+  vite@6.4.6:
+    resolution: {integrity: sha512-RtsraAwEG68idOA6iUOoIpOlcSKROnf815aIq9qHTSrDNpLoBrBa12suyfcEd8qn0xwOVQI1Yhm1GbmTjF600A==}
     engines: {node: ^18.0.0 || ^20.0.0 || >=22.0.0}
     hasBin: true
     peerDependencies:
@@ -978,26 +978,26 @@ snapshots:
     dependencies:
       acorn: 8.19.0
 
-  '@sveltejs/vite-plugin-svelte-inspector@2.1.0(@sveltejs/vite-plugin-svelte@3.1.1(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1)))(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1))':
+  '@sveltejs/vite-plugin-svelte-inspector@2.1.0(@sveltejs/vite-plugin-svelte@3.1.1(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1)))(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1))':
     dependencies:
-      '@sveltejs/vite-plugin-svelte': 3.1.1(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1))
+      '@sveltejs/vite-plugin-svelte': 3.1.1(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1))
       debug: 4.4.3
       svelte: 5.55.7
-      vite: 6.4.5(jiti@1.21.7)(yaml@2.9.1)
+      vite: 6.4.6(jiti@1.21.7)(yaml@2.9.1)
     transitivePeerDependencies:
       - supports-color
 
-  '@sveltejs/vite-plugin-svelte@3.1.1(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1))':
+  '@sveltejs/vite-plugin-svelte@3.1.1(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1))':
     dependencies:
-      '@sveltejs/vite-plugin-svelte-inspector': 2.1.0(@sveltejs/vite-plugin-svelte@3.1.1(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1)))(svelte@5.55.7)(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1))
+      '@sveltejs/vite-plugin-svelte-inspector': 2.1.0(@sveltejs/vite-plugin-svelte@3.1.1(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1)))(svelte@5.55.7)(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1))
       debug: 4.4.3
       deepmerge: 4.3.1
       kleur: 4.1.5
       magic-string: 0.30.21
       svelte: 5.55.7
       svelte-hmr: 0.16.0(svelte@5.55.7)
-      vite: 6.4.5(jiti@1.21.7)(yaml@2.9.1)
-      vitefu: 0.2.5(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1))
+      vite: 6.4.6(jiti@1.21.7)(yaml@2.9.1)
+      vitefu: 0.2.5(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1))
     transitivePeerDependencies:
       - supports-color
 
@@ -1375,7 +1375,7 @@ snapshots:
 
   util-deprecate@1.0.2: {}
 
-  vite@6.4.5(jiti@1.21.7)(yaml@2.9.1):
+  vite@6.4.6(jiti@1.21.7)(yaml@2.9.1):
     dependencies:
       esbuild: 0.25.12
       fdir: 6.5.0(picomatch@4.0.7)
@@ -1388,9 +1388,9 @@ snapshots:
       jiti: 1.21.7
       yaml: 2.9.1
 
-  vitefu@0.2.5(vite@6.4.5(jiti@1.21.7)(yaml@2.9.1)):
+  vitefu@0.2.5(vite@6.4.6(jiti@1.21.7)(yaml@2.9.1)):
     optionalDependencies:
-      vite: 6.4.5(jiti@1.21.7)(yaml@2.9.1)
+      vite: 6.4.6(jiti@1.21.7)(yaml@2.9.1)
 
   yaml@2.9.1: {}
 
