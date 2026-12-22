@@ -5,6 +5,7 @@
 **Implementation branch:** `codex/phase3-3-b-device-plan-intake-worker`
 **Latest verified `origin/main`:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` (PR #16 merge, 2026-12-22)
 **PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`
+**Push status:** Draft PR #17 is open at https://github.com/Marusoftware/Marron/pull/17 (`eb1538c8b89debdac7408016c0863e24e6bec0ad`).
 **Updated:** 2026-12-22
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
@@ -19,7 +20,7 @@ The initial repository review was performed on 2026-12-21. The Phase 3.3-B imple
 | PR #14 | Merged into `main` by merge commit `37b4ff6`. Phase 3.3-A / B preserve its Handler and Device Agent contracts and do not enable mutation. |
 | PR #16 | Merged into `main` by merge commit `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` before B work began. |
 | Phase 3.3-A | Merged through PR #16, including Reconciliation model/API, migration 0025, atomic Desired State version increments, Drift Accept locking, and PostgreSQL regression tests. |
-| Phase 3.3-B | Implemented locally on `codex/phase3-3-b-device-plan-intake-worker`; migration 0026, atomic request intake, fingerprint deduplication, fenced Worker, startup/shutdown integration, and PostgreSQL integration tests. Draft PR publication is pending. |
+| Phase 3.3-B | Implemented locally on `codex/phase3-3-b-device-plan-intake-worker`; migration 0026, atomic request intake, fingerprint deduplication, fenced Worker, startup/shutdown integration, and PostgreSQL integration tests. Published as Draft PR #17: https://github.com/Marusoftware/Marron/pull/17. |
 | `docs/README.md` | Already contains a link to this plan. The link is retained. |
 
 The Phase 3.3-B branch is based on the verified PR #16 merge on `main`. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
@@ -252,7 +253,7 @@ Use the existing Job / Outbox conventions where appropriate. Do not enqueue a mu
 
 **Implementation status (2026-12-22):** Implemented locally on `codex/phase3-3-b-device-plan-intake-worker`. Migration 0026 and its Down migration are registered. `decide_drift(action = plan)` now commits request insertion, Drift transition, Audit, and Outbox together. Request fingerprints are unique per Tenant and exclude the requester identity so repeated clicks for the same captured evidence resolve to one request. The Core-started Worker claims through PostgreSQL `SKIP LOCKED`, uses database-clock leases and monotonic fencing generations, validates the current Desired State / Drift / Observation / Snapshot / Authorization evidence, and atomically creates or links the Reconciliation with its terminal request outcome. Expired claims can be reclaimed; a stale generation cannot commit. Invalid, stale, revoked, or unsupported evidence is recorded as a durable failure.
 
-The supported intake source remains the initial `/network/mtu` numeric Drift path. This increment creates no Operation Plan, WorkPlan Task, Job, or Agent command; all such links remain null on the resulting Reconciliation. The Core worker participates in graceful shutdown. The integration suite covers cross-Principal request deduplication, successful intake and zero execution side effects, stale-source failure, expired-lease recovery / stale-owner fencing, competing connections, and migration Up / Down / re-Up. All ten focused PostgreSQL integration tests (five new B tests plus five A / migration regression tests) passed. The complete non-ignored Rust test suite passed (71 passed, 59 ignored). `cargo check --locked`, `cargo test --locked --no-run`, `cargo clippy --all-targets --locked -- -D warnings`, shell syntax validation, and `git diff --check` passed. The full disposable-PostgreSQL repository integration matrix has not been run. Draft PR publication remains pending.
+The supported intake source remains the initial `/network/mtu` numeric Drift path. This increment creates no Operation Plan, WorkPlan Task, Job, or Agent command; all such links remain null on the resulting Reconciliation. The Core worker participates in graceful shutdown. The integration suite covers cross-Principal request deduplication, successful intake and zero execution side effects, stale-source failure, expired-lease recovery / stale-owner fencing, competing connections, and migration Up / Down / re-Up. All ten focused PostgreSQL integration tests (five new B tests plus five A / migration regression tests) passed. The complete non-ignored Rust test suite passed (71 passed, 59 ignored). `cargo check --locked`, `cargo test --locked --no-run`, `cargo clippy --all-targets --locked -- -D warnings`, shell syntax validation, and `git diff --check` passed. The full disposable-PostgreSQL repository integration matrix has not been run. Published as Draft PR #17: https://github.com/Marusoftware/Marron/pull/17. The branch has one commit ahead of `main` and no commits behind.
 
 ### 3.3-C — Drift to Typed Operations Plan Mapping
 
@@ -481,4 +482,3 @@ None of these items is part of the initial Phase 3.3 implementation scope.
 - [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
 - [IPAM Provider and External Synchronization Design](./ipam-provider.md)
 - [Plugin System Design](../plugin-system.md)
-- [Core HA and Jam P2P Design](./core-ha-and-jam-p2p.md)
