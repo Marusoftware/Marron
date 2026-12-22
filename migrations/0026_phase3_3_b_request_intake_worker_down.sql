@@ -1,6 +1,10 @@
 DROP TRIGGER device_plan_requests_guard_lifecycle ON device_plan_requests;
 DROP FUNCTION device_plan_requests_guard_lifecycle();
+UPDATE device_plan_requests
+   SET status='pending', result_code=NULL, result_message=NULL, completed_at=NULL
+ WHERE status='deferred';
 DROP INDEX device_plan_requests_reconciliation_idx;
+DROP INDEX device_plan_requests_deferred_claim_idx;
 DROP INDEX device_plan_requests_expired_claim_idx;
 DROP INDEX device_plan_requests_pending_claim_idx;
 DROP INDEX device_plan_requests_fingerprint_unique;
@@ -9,6 +13,7 @@ UPDATE device_plan_requests SET status='completed' WHERE status='deduplicated';
 ALTER TABLE device_plan_requests
     DROP CONSTRAINT device_plan_requests_reconciliation_same_tenant_fk,
     DROP CONSTRAINT device_plan_requests_reconciliation_result,
+    DROP CONSTRAINT device_plan_requests_deferred_has_reason,
     DROP CONSTRAINT device_plan_requests_failed_has_reason,
     DROP CONSTRAINT device_plan_requests_result_pair,
     DROP CONSTRAINT device_plan_requests_claim_consistent,

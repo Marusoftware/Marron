@@ -172,8 +172,9 @@ impl ReconciliationWorker {
     }
 }
 
-/// Atomically claim one pending request or reclaim one expired claim. A fresh
-/// owner UUID and strictly increasing generation fence all later writes.
+/// Atomically claim one pending request, a deferred request whose Resource no
+/// longer has an active Reconciliation, or one expired claim. A fresh owner
+/// UUID and strictly increasing generation fence all later writes.
 pub(crate) async fn claim_next_request(
     db: &DatabaseConnection,
     lease_duration: Duration,
@@ -183,10 +184,16 @@ pub(crate) async fn claim_next_request(
     let statement = Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
         "WITH candidate AS ( \
-             SELECT id FROM device_plan_requests \
-             WHERE status = 'pending' \
-                OR (status = 'claimed' AND lease_until <= clock_timestamp()) \
-             ORDER BY created_at ASC, id ASC \
+             SELECT request.id FROM device_plan_requests request \
+             WHERE request.status = 'pending' \
+                OR (request.status = 'deferred' AND NOT EXISTS ( \
+                    SELECT 1 FROM resource_reconciliations active \
+                    WHERE active.tenant_id = request.tenant_id \
+                      AND active.resource_id = request.resource_id \
+                      AND active.status IN ('pending','processing','plan_ready','awaiting_approval','ready_to_execute','executing','verification_pending','indeterminate') \
+                )) \
+                OR (request.status = 'claimed' AND request.lease_until <= clock_timestamp()) \
+             ORDER BY request.created_at ASC, request.id ASC \
              LIMIT 1 FOR UPDATE SKIP LOCKED \
          ) \
          UPDATE device_plan_requests request SET \
@@ -195,6 +202,7 @@ pub(crate) async fn claim_next_request(
              lease_until = clock_timestamp() + ($2::bigint * interval '1 millisecond'), \
              claim_generation = request.claim_generation + 1, \
              claimed_at = clock_timestamp(), \
+             completed_at = NULL, result_code = NULL, result_message = NULL, \
              updated_at = clock_timestamp() \
          FROM candidate WHERE request.id = candidate.id \
          RETURNING request.tenant_id, request.id, request.claim_generation",
@@ -314,15 +322,32 @@ pub(crate) async fn process_claim(
                 .one(&transaction)
                 .await?;
             match active {
-                Some(active) => finish_terminal(
-                    transaction,
-                    claim,
-                    "deduplicated",
-                    active.id,
-                    "active_reconciliation_exists",
-                    "Attached this request to the already active Reconciliation for the Resource.",
-                )
-                .await,
+                Some(active)
+                    if request.request_fingerprint.is_some()
+                        && active.request_fingerprint == request.request_fingerprint.as_deref().unwrap_or_default() =>
+                {
+                    finish_terminal(
+                        transaction,
+                        claim,
+                        "deduplicated",
+                        active.id,
+                        "duplicate_request_fingerprint",
+                        "The active Reconciliation has the same immutable Request Fingerprint.",
+                    )
+                    .await
+                }
+                Some(active) => {
+                    finish_deferred(
+                        transaction,
+                        claim,
+                        "active_reconciliation_conflict",
+                        &format!(
+                            "A different Request Fingerprint is already active for this Resource (Reconciliation {}). The request evidence is retained and will be retried after that Reconciliation becomes terminal.",
+                            active.id
+                        ),
+                    )
+                    .await
+                }
                 None => {
                     transaction.rollback().await?;
                     Ok(ReconciliationWorkerTick::LeaseLost {
@@ -379,6 +404,23 @@ async fn finish_failed(
     .await
 }
 
+async fn finish_deferred(
+    transaction: sea_orm::DatabaseTransaction,
+    claim: &RequestClaim,
+    result_code: &str,
+    result_message: &str,
+) -> Result<ReconciliationWorkerTick, ReconciliationWorkerError> {
+    finish_request(
+        transaction,
+        claim,
+        "deferred",
+        None,
+        result_code,
+        result_message,
+    )
+    .await
+}
+
 async fn finish_terminal(
     transaction: sea_orm::DatabaseTransaction,
     claim: &RequestClaim,
@@ -412,7 +454,8 @@ async fn finish_request(
             "UPDATE device_plan_requests SET \
                  status = $5, claim_owner = NULL, lease_until = NULL, \
                  resource_reconciliation_id = $6, result_code = $7, result_message = $8, \
-                 completed_at = clock_timestamp(), updated_at = clock_timestamp() \
+                 completed_at = CASE WHEN $5 = 'deferred' THEN NULL ELSE clock_timestamp() END, \
+                 updated_at = clock_timestamp() \
              WHERE tenant_id = $1 AND id = $2 AND status = 'claimed' \
                AND claim_owner = $3 AND claim_generation = $4 \
                AND lease_until > clock_timestamp()",
@@ -440,6 +483,7 @@ async fn finish_request(
         result: match status {
             "completed" => "completed",
             "deduplicated" => "deduplicated",
+            "deferred" => "deferred",
             _ => "failed",
         },
     })

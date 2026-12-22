@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 11839)
+Total output lines: 489
+
 # Phase 3.3 — Desired State Reconciliation Foundation
 
 **Status:** Phase 3.3-A and Phase 3.3-B are implemented. Phase 3.3-C onward remains planned.
@@ -5,7 +8,7 @@
 **Implementation branch:** `codex/phase3-3-b-device-plan-intake-worker`
 **Latest verified `origin/main`:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` (PR #16 merge, 2026-12-22)
 **PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`
-**Push status:** Draft PR #17 is open at https://github.com/Marusoftware/Marron/pull/17 (`eb1538c8b89debdac7408016c0863e24e6bec0ad`).
+**Push status:** Draft PR #17 is open at https://github.com/Marusoftware/Marron/pull/17; the active review update is being published on the same branch.
 **Updated:** 2026-12-22
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
@@ -207,53 +210,7 @@ The exact persisted labels may be refined during 3.3-A, but the observable disti
 
 ## 6. Implementation increments
 
-The requested A–H split is appropriate with the following ordering and boundaries. Each increment should be independently reviewable and leave the system fail-closed when the next increment is absent.
-
-### 3.3-A — Desired State / Reconciliation Domain Model
-
-**Dependencies:** Existing Desired State, Drift, Tenant / Resource, Audit, and Outbox foundations. No PR #14 MTU Handler dependency.
-
-**Scope:** Define the Reconciliation aggregate, state transition rules, source-evidence binding, revision / optimistic concurrency contract, and database-level one-active-case-per-Resource invariant. Add the minimal migration and internal domain API needed to create and transition a Reconciliation record. Make Desired State revision updates atomic under the shared locking contract, including the Drift `accept` path. Define how a request is bound to at most one Reconciliation.
-
-The model should keep immutable source identity and values separate from mutable workflow state. State transitions should be version-checked and paired with Audit / Outbox records. Do not add Plan generation, Job creation, or mutation execution in this increment.
-
-**Completion conditions:**
-
-- Reconciliation records preserve all source evidence listed in Section 4.2.
-- Cross-Tenant foreign keys and Resource identity constraints prevent evidence from crossing Tenant boundaries.
-- State transitions reject invalid or stale-version updates.
-- A database constraint prevents two active Reconciliations for one Resource.
-- Desired State updates cannot lose a concurrent version increment.
-- One request ID can be associated with at most one Reconciliation.
-- No Operation Plan, WorkPlan Task, Job, or mutation is created by this increment.
-
-**Test approach:** Disposable PostgreSQL migration Up / Down / re-Up. Constraint and cross-Tenant tests. Concurrent Desired State update tests. Competing Reconciliation insert tests using independent database connections. State-transition and immutable-evidence tests. Confirm that the existing Discovery and Operations workflows remain unchanged.
-
-**Implementation status (2026-12-22):** Completed and merged through PR #16. Migration 0025 and its Down migration are registered. The implementation includes immutable source snapshots, tenant-scoped composite foreign keys, one active Reconciliation per Resource, revision-checked transitions, and transactional state history / Audit / Outbox records. PostgreSQL integration tests cover the new domain and migration Up / Down / re-Up. `scripts/test-integration.sh` registers these cases.
-
-### 3.3-B — Safe `device_plan_requests` Intake, Deduplication, and Worker
-
-**Dependencies:** 3.3-A.
-
-**Scope:** Make `decide_drift(action = plan)` atomic with request creation and Drift status update. Add a stable request fingerprint / idempotency rule, claim owner, claim expiry, and fencing generation. Implement the Worker intake loop using database-coordinated claims. Validate the immutable source evidence against the current Desired State revision, Drift values, latest successful Observation, and current Authorization before creating or advancing a Reconciliation. Enforce the single-active-Resource rule across Workers and Cores.
-
-Use the existing Job / Outbox conventions where appropriate. Do not enqueue a mutation Job in this increment. Duplicate requests must attach to or report the already active Reconciliation and must never create another active Plan / Task chain.
-
-**Completion conditions:**
-
-- Request insertion and Drift `plan_requested` transition commit or roll back together.
-- Repeated `plan` decisions with the same source fingerprint create one logical request.
-- Two or more Worker processes cannot claim the same request generation.
-- An expired claim can be recovered by a newer generation, and the old Worker cannot commit afterwards.
-- Repeated delivery or Worker restart creates no duplicate Reconciliation.
-- Stale, revoked, cross-Tenant, failed, or unsupported source evidence fails closed with a durable reason.
-- Worker recovery resumes from committed stage data instead of blindly recreating records.
-
-**Test approach:** Duplicate API request tests. Parallel claim races with separate DB connections and separate Core processes. Lease expiry / stale-generation tests. Stop-and-restart tests before and after each durable transaction. Outbox redelivery tests. Verify no Operation Plan, Task, Job, or Agent command is created.
-
-**Implementation status (2026-12-22):** Implemented locally on `codex/phase3-3-b-device-plan-intake-worker`. Migration 0026 and its Down migration are registered. `decide_drift(action = plan)` now commits request insertion, Drift transition, Audit, and Outbox together. Request fingerprints are unique per Tenant and exclude the requester identity so repeated clicks for the same captured evidence resolve to one request. The Core-started Worker claims through PostgreSQL `SKIP LOCKED`, uses database-clock leases and monotonic fencing generations, validates the current Desired State / Drift / Observation / Snapshot / Authorization evidence, and atomically creates or links the Reconciliation with its terminal request outcome. Expired claims can be reclaimed; a stale generation cannot commit. Invalid, stale, revoked, or unsupported evidence is recorded as a durable failure.
-
-The supported intake source remains the initial `/network/mtu` numeric Drift path. This increment creates no Operation Plan, WorkPlan Task, Job, or Agent command; all such links remain null on the resulting Reconciliation. The Core worker participates in graceful shutdown. The integration suite covers cross-Principal request deduplication, successful intake and zero execution side effects, stale-source failure, expired-lease recovery / stale-owner fencing, competing connections, and migration Up / Down / re-Up. All ten focused PostgreSQL integration tests (five new B tests plus five A / migration regression tests) passed. The complete non-ignored Rust test suite passed (71 passed, 59 ignored). `cargo check --locked`, `cargo test --locked --no-run`, `cargo clippy --all-targets --locked -- -D warnings`, shell syntax validation, and `git diff --check` passed. The full disposable-PostgreSQL repository integration matrix has not been run. Published as Draft PR #17: https://github.com/Marusoftware/Marron/pull/17. The branch has one commit ahead of `main` and no commits behind.
+The requested A…1839 tokens truncated…e-PostgreSQL repository integration matrix has not been run. Mutation release gates and their default-off settings were not changed. Published as Draft PR #17: https://github.com/Marusoftware/Marron/pull/17.
 
 ### 3.3-C — Drift to Typed Operations Plan Mapping
 
@@ -482,3 +439,4 @@ None of these items is part of the initial Phase 3.3 implementation scope.
 - [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
 - [IPAM Provider and External Synchronization Design](./ipam-provider.md)
 - [Plugin System Design](../plugin-system.md)
+- [Core HA and Jam P2P Design](./core-ha-and-jam-p2p.md)

@@ -38,7 +38,7 @@ UPDATE device_plan_requests
 ALTER TABLE device_plan_requests
     DROP CONSTRAINT device_plan_requests_status_valid,
     ADD CONSTRAINT device_plan_requests_status_valid
-        CHECK (status IN ('pending', 'claimed', 'completed', 'deduplicated', 'failed')),
+        CHECK (status IN ('pending', 'claimed', 'completed', 'deduplicated', 'deferred', 'failed')),
     ADD CONSTRAINT device_plan_requests_fingerprint_valid
         CHECK (request_fingerprint IS NULL OR request_fingerprint ~ '^[0-9a-f]{64}$'),
     ADD CONSTRAINT device_plan_requests_claim_generation_nonnegative
@@ -53,6 +53,8 @@ ALTER TABLE device_plan_requests
         CHECK ((result_code IS NULL) = (result_message IS NULL)),
     ADD CONSTRAINT device_plan_requests_failed_has_reason
         CHECK (status <> 'failed' OR (result_code IS NOT NULL AND result_message IS NOT NULL)),
+    ADD CONSTRAINT device_plan_requests_deferred_has_reason
+        CHECK (status <> 'deferred' OR (result_code IS NOT NULL AND result_message IS NOT NULL AND completed_at IS NULL)),
     ADD CONSTRAINT device_plan_requests_reconciliation_result
         CHECK (
             (status IN ('completed', 'deduplicated') AND resource_reconciliation_id IS NOT NULL)
@@ -72,6 +74,9 @@ CREATE INDEX device_plan_requests_pending_claim_idx
 CREATE INDEX device_plan_requests_expired_claim_idx
     ON device_plan_requests (lease_until, created_at, id)
     WHERE status = 'claimed';
+CREATE INDEX device_plan_requests_deferred_claim_idx
+    ON device_plan_requests (created_at, id, tenant_id, resource_id)
+    WHERE status = 'deferred';
 CREATE INDEX device_plan_requests_reconciliation_idx
     ON device_plan_requests (tenant_id, resource_reconciliation_id)
     WHERE resource_reconciliation_id IS NOT NULL;
@@ -145,8 +150,12 @@ BEGIN
         RAISE EXCEPTION 'invalid Device Plan Request transition from pending to %', NEW.status
             USING ERRCODE = '23514';
     END IF;
-    IF OLD.status = 'claimed' AND NEW.status NOT IN ('claimed', 'completed', 'deduplicated', 'failed') THEN
+    IF OLD.status = 'claimed' AND NEW.status NOT IN ('claimed', 'completed', 'deduplicated', 'deferred', 'failed') THEN
         RAISE EXCEPTION 'invalid Device Plan Request transition from claimed to %', NEW.status
+            USING ERRCODE = '23514';
+    END IF;
+    IF OLD.status = 'deferred' AND NEW.status NOT IN ('deferred', 'claimed', 'failed') THEN
+        RAISE EXCEPTION 'invalid Device Plan Request transition from deferred to %', NEW.status
             USING ERRCODE = '23514';
     END IF;
     IF NEW.status <> 'claimed' AND (NEW.claim_owner IS NOT NULL OR NEW.lease_until IS NOT NULL) THEN
@@ -163,6 +172,12 @@ BEGIN
     END IF;
     IF NEW.status = 'failed' AND (NEW.result_code IS NULL OR NEW.result_message IS NULL) THEN
         RAISE EXCEPTION 'failed Device Plan Request requires a durable reason'
+            USING ERRCODE = '23514';
+    END IF;
+    IF NEW.status = 'deferred'
+       AND (NEW.result_code IS NULL OR NEW.result_message IS NULL
+            OR NEW.completed_at IS NOT NULL OR NEW.resource_reconciliation_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'deferred Device Plan Request requires a durable conflict reason and no completion link'
             USING ERRCODE = '23514';
     END IF;
     IF (NEW.result_code IS NULL) <> (NEW.result_message IS NULL) THEN

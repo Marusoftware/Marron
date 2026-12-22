@@ -242,26 +242,6 @@ struct AuthorizationEvidence<'a> {
     enabled: bool,
 }
 
-#[derive(Serialize)]
-struct RequestFingerprint<'a> {
-    tenant_id: Uuid,
-    resource_id: Uuid,
-    device_plan_request_id: Uuid,
-    drift_candidate_id: Uuid,
-    source_observation_id: Uuid,
-    source_snapshot_id: Uuid,
-    desired_state_id: Uuid,
-    desired_state_version: i64,
-    desired_state_digest: &'a str,
-    source_path: &'a str,
-    desired_value: &'a Value,
-    observed_value: &'a Value,
-    discovery_authorization_id: Uuid,
-    discovery_adapter_id: &'a str,
-    authorization_fingerprint: &'a str,
-    requested_by_principal_id: Uuid,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ReconciliationLinks {
     pub plan: Option<(Uuid, String)>,
@@ -339,16 +319,6 @@ pub(crate) async fn create_from_device_plan_request_in(
             "Device Plan Request identity does not match its captured source".into(),
         ));
     }
-    if let Some(stored_fingerprint) = request.request_fingerprint.as_deref() {
-        let calculated_fingerprint = request_fingerprint(tenant_id, &request.request_payload)?;
-        if stored_fingerprint.trim() != calculated_fingerprint {
-            return Err(ReconciliationError::Invalid(
-                "Device Plan Request fingerprint does not match its immutable source payload"
-                    .into(),
-            ));
-        }
-    }
-
     if source.path != "/network/mtu" {
         return Err(ReconciliationError::Unsupported(
             "Drift source path is outside the Phase 3.3 initial MTU intake contract".into(),
@@ -500,26 +470,25 @@ pub(crate) async fn create_from_device_plan_request_in(
         return Err(ReconciliationError::AlreadyActive);
     }
 
+    let stored_fingerprint = request.request_fingerprint.as_deref().ok_or_else(|| {
+        ReconciliationError::Invalid(
+            "Device Plan Request is missing its stable source fingerprint".into(),
+        )
+    })?;
+    let calculated_fingerprint = request_fingerprint(tenant_id, &request.request_payload)?;
+    if stored_fingerprint.trim() != calculated_fingerprint {
+        return Err(ReconciliationError::Invalid(
+            "Device Plan Request fingerprint does not match its immutable source payload".into(),
+        ));
+    }
+
     let desired_value = source.desired_value.unwrap_or(Value::Null);
     let observed_value = source.observed_value.unwrap_or(Value::Null);
-    let request_fingerprint = digest_serializable(&RequestFingerprint {
-        tenant_id,
-        resource_id: request.resource_id,
-        device_plan_request_id: request.id,
-        drift_candidate_id: drift.id,
-        source_observation_id: observation.id,
-        source_snapshot_id: snapshot.id,
-        desired_state_id: desired.id,
-        desired_state_version: desired.version,
-        desired_state_digest: &desired_state_digest,
-        source_path: &drift.path,
-        desired_value: &desired_value,
-        observed_value: &observed_value,
-        discovery_authorization_id: authorization.id,
-        discovery_adapter_id: &authorization.adapter_id,
-        authorization_fingerprint: &current_authorization_fingerprint,
-        requested_by_principal_id: request.requested_by_principal_id,
-    })?;
+    // The Reconciliation stores the exact stable intake fingerprint. Keeping
+    // the value identical lets the Worker distinguish a true duplicate from
+    // a different request for the same Resource without guessing from Resource
+    // identity or mutable/current source state.
+    let request_fingerprint = stored_fingerprint.to_owned();
 
     let now = Utc::now();
     let model = resource_reconciliation::ActiveModel {
