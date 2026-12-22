@@ -57,7 +57,7 @@ The Plan's desired_state is exactly:
       "mtu": 1500
     }
 
-Only the server constructs this shape. The configure-interface operation is fixed in code. The MTU is an integer in the supported range 576..65535. Unknown keys, arbitrary operation IDs, commands, scripts, and adapter payloads are not accepted from the caller.
+Only the server constructs this shape. The configure-interface operation is fixed in code. The MTU is an integer in the supported range 576..65535. The Plan endpoint accepts no request body and rejects caller-supplied fields, arbitrary operation IDs, commands, scripts, and adapter payloads.
 
 ## 3. Immutable Plan provenance
 
@@ -118,6 +118,6 @@ The Production Mutation Release Gate is unchanged. MARRON_ENABLE_DEVICE_AGENT_MU
 
 ## 6. Test evidence
 
-Unit fixtures pin the normalized field names, dynamic JSON Pointer, exact interface selection, missing / duplicated interface rejection, malformed MTU rejection, and MTU bounds. PostgreSQL integration tests use a fresh schema in a disposable database and cover Plan generation, concurrent idempotency, immutable provenance, source pointer mismatch, Desired State change, Authorization disablement, out-of-range MTU, and Tenant isolation.
+Unit fixtures pin the normalized field names, dynamic JSON Pointer, exact interface selection, missing / duplicated interface rejection, malformed MTU rejection, MTU bounds, and rejection of caller-supplied Plan request bodies. PostgreSQL integration tests use a fresh schema in a disposable database and cover Plan generation, concurrent idempotency, immutable provenance, source pointer mismatch, Desired State change, Authorization disablement, out-of-range MTU, and Tenant isolation.
 
 The repository's existing Phase 3.3-B integration test source on main contains a pre-existing truncated Rust expression. Draft PR #18 separately contains the B test-coverage repair. That unrelated source issue must be resolved before the complete cargo test suite can compile from current main.

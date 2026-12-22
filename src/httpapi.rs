@@ -6,6 +6,7 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{Path, Query, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
@@ -3779,7 +3780,9 @@ async fn create_reconciliation_operation_plan(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
     Path(reconciliation_id): Path<Uuid>,
+    body: Bytes,
 ) -> Result<Json<operations::PlanDetails>, ApiError> {
+    ensure_empty_reconciliation_plan_request_body(&body)?;
     let plan = crate::reconciliation_plan::create_typed_mtu_plan(
         &state.db,
         &state.adapters,
@@ -3793,6 +3796,17 @@ async fn create_reconciliation_operation_plan(
     .await
     .map_err(reconciliation_plan_api_error)?;
     Ok(Json(plan))
+}
+
+fn ensure_empty_reconciliation_plan_request_body(body: &[u8]) -> Result<(), ApiError> {
+    if body.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "this endpoint does not accept a request body. Plan contents are derived from the immutable Reconciliation evidence".into(),
+        ))
+    }
 }
 
 async fn plan_device_change(
@@ -4254,7 +4268,7 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase};
     use tower::ServiceExt;
 
-    use super::{LoginRateLimiter, router};
+    use super::{LoginRateLimiter, ensure_empty_reconciliation_plan_request_body, router};
 
     fn test_router() -> axum::Router {
         let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
@@ -4316,5 +4330,15 @@ mod tests {
         assert!(!limiter.reserve("operator").await);
         limiter.clear("operator").await;
         assert!(limiter.reserve("operator").await);
+    }
+
+    #[test]
+    fn reconciliation_plan_endpoint_rejects_caller_supplied_json_fields() {
+        assert!(ensure_empty_reconciliation_plan_request_body(&[]).is_ok());
+        let error = ensure_empty_reconciliation_plan_request_body(
+            br#"{"operation":"arbitrary-command","mtu":9000}"#,
+        )
+        .expect_err("caller-supplied fields must be rejected");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
     }
 }
