@@ -1,0 +1,31 @@
+DROP TRIGGER resource_reconciliations_record_state_change ON resource_reconciliations;
+DROP TRIGGER resource_reconciliations_record_insert ON resource_reconciliations;
+DROP FUNCTION reconciliation_record_transition();
+DROP TRIGGER reconciliation_state_transitions_reject_truncate ON reconciliation_state_transitions;
+DROP TRIGGER reconciliation_state_transitions_reject_mutation ON reconciliation_state_transitions;
+DROP FUNCTION reconciliation_append_only_history();
+DROP TRIGGER resource_reconciliations_guard_write ON resource_reconciliations;
+DROP FUNCTION reconciliation_guard_write();
+DROP FUNCTION reconciliation_transition_allowed(text, text);
+DROP TABLE reconciliation_state_transitions;
+DROP TABLE resource_reconciliations;
+
+ALTER TABLE discovery_authorizations
+    DROP CONSTRAINT discovery_authorizations_tenant_resource_identity_unique;
+DROP TRIGGER device_plan_requests_reject_truncate ON device_plan_requests;
+DROP TRIGGER device_plan_requests_guard_source ON device_plan_requests;
+DROP FUNCTION device_plan_requests_guard_source();
+ALTER TABLE resource_desired_states
+    DROP CONSTRAINT resource_desired_states_tenant_resource_identity_unique;
+ALTER TABLE device_snapshots
+    DROP CONSTRAINT device_snapshots_tenant_resource_observation_unique;
+ALTER TABLE device_observations
+    DROP CONSTRAINT device_observations_tenant_resource_authorization_unique;
+ALTER TABLE device_plan_requests
+    DROP CONSTRAINT device_plan_requests_tenant_resource_request_drift_requester_unique,
+    DROP CONSTRAINT device_plan_requests_resource_drift_same_tenant_fk;
+ALTER TABLE drift_candidates
+    DROP CONSTRAINT drift_candidates_tenant_resource_id_unique,
+    DROP CONSTRAINT drift_candidates_tenant_resource_source_unique;
+ALTER TABLE resource_desired_states
+    ALTER COLUMN version TYPE integer USING version::integer;

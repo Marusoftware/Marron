@@ -1,0 +1,478 @@
+# Phase 3.3 — Desired State Reconciliation Foundation
+
+**Status:** Phase 3.3-A is implemented. Phase 3.3-B and later increments remain planned.
+**Prepared:** 2026-12-21
+**Implementation branch:** `codex/phase3-3-a-reconciliation-domain`
+**Latest verified `origin/main`:** `3bccb251773d214532854e6393c62633c85982f6` (2026-12-22)
+**PR #14 merge commit:** `37b4ff6` (included in the implementation base)
+**Updated:** 2026-12-22
+**Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
+
+## 1. Repository status and evidence boundary
+
+The initial repository review was performed on 2026-12-21. The implementation baseline was refreshed from `origin/main` on 2026-12-22.
+
+| Item | Observed state |
+|---|---|
+| `origin/main` | `3bccb251773d214532854e6393c62633c85982f6`, dated 2026-12-22. It includes the PR #14 merge (`37b4ff6`), Migration 0024, and the PR #15 dependency update. |
+| Implementation branch | `codex/phase3-3-a-reconciliation-domain`, created directly from the verified `origin/main` SHA above. The previous `codex/phase3-2-d2-release-gate` HEAD was an ancestor of this main revision. |
+| PR #14 | Merged into `main` by merge commit `37b4ff6`. Phase 3.3-A did not modify PR #14 or its review state. |
+| Phase 3.3-A | Implemented on this branch, including the Reconciliation model/API, migration 0025, atomic Desired State version increments, Drift Accept locking, and PostgreSQL regression tests. |
+| `docs/README.md` | Already contains a link to this plan. The link is retained. |
+
+The Phase 3.3-A implementation base is verified against the current `origin/main`. Later work that depends on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with any subsequent migration changes.
+
+## 2. Recommendation and goal
+
+Proceed with **Phase 3.3 — Desired State Reconciliation Foundation**. Build an auditable lifecycle from an explicitly requested Drift item to a typed Operations Plan, human review, existing WorkPlan / Job execution, a new persisted Discovery Observation, and evidence-backed convergence.
+
+The initial vertical slice is deliberately limited to:
+
+- One Tenant and one Resource per reconciliation.
+- One explicitly supported Linux interface MTU change.
+- One typed Operations Plan and one WorkPlan automated Task.
+- Human Approval required for every Apply.
+- A Plan Digest bound to the exact source and execution evidence.
+- An approver Principal different from the Plan requester.
+- Existing Operations, WorkPlan, Job, Device Agent, and Recovery contracts.
+- A new successful Discovery Observation and Snapshot after execution before the reconciliation can become `converged`.
+
+Automatic Approval, unattended Apply, multiple Resources, multiple mutation actions, arbitrary Adapter payloads, shell commands, scripts, and general Playbook execution remain outside the initial implementation.
+
+## 3. Current implementation review
+
+This section records the behavior observed in the checked-out branch and identifies which parts are available on the last cached `origin/main`.
+
+### 3.1 Discovery, Desired State, and Drift
+
+The existing Discovery model stores immutable `device_observations` and `device_snapshots`. A `drift_candidates` row points to an Observation and Snapshot, but a later discovery can update that row's `observation_id`, `snapshot_id`, values, and `last_seen_at`. A reconciliation request therefore must preserve its own source evidence and must not later treat the mutable Drift row as the original evidence.
+
+`resource_desired_states` has a monotonically increasing `version`. Phase 3.3-A changes the setter to one PostgreSQL upsert whose conflict update increments the stored version in the database. Drift `accept` locks both the Drift candidate and Desired State row in one transaction, then increments the checked version without a stale in-memory write. The request intake and Worker in Phase 3.3-B must use this revision as an immutable dispatch precondition.
+
+The `plan` Drift decision currently inserts a `device_plan_requests` row whose JSON payload captures the Drift ID, Resource ID, Observation ID, Snapshot ID, path, values, and requester. It then updates the Drift status. These operations are not one transaction. `device_plan_requests` currently has only `pending`, `claimed`, `completed`, and `failed` statuses. It has no claim owner, lease, fencing generation, or request fingerprint, and no unique key prevents duplicate requests. There is no consumer that turns those rows into an Operations Plan and a WorkPlan Task.
+
+The first durable request migration must preserve the evidence currently copied into `request_payload`, normalize the fields needed for relational integrity, and make request creation plus the Drift decision atomic.
+
+### 3.2 Discovery Authorization and fresh Observation
+
+A Discovery Authorization has an `enabled` flag, `read_allowed`, `config_change_allowed`, target, Adapter identity, and `updated_at`. There is no separate authorization `expires_at` field. Revocation and change detection therefore use the current enabled / permission values and an exact authorization fingerprint or revision. A target, Adapter, capability, or permission change must invalidate pending reconciliation evidence.
+
+`device_discovery::run_authorization` is the existing authorized collection path. It rechecks that the Authorization is enabled and permits reads, takes its own Discovery lease, and persists a new Observation and Snapshot. It also recalculates Drift in the same successful Observation transaction. Its failed-read path persists a failed Observation. This is the existing path that Phase 3.3 should reuse for durable post-Apply read-back.
+
+The current `resource.state.collect` Job Handler calls the Adapter read path and returns the result as Job evidence. It does not persist that result as a Discovery Observation / Snapshot and does not run the Discovery Drift reconciliation transaction. It cannot by itself satisfy the Phase 3.3 convergence condition.
+
+### 3.3 Operations Plan and Approval
+
+The existing Operations API creates a Tenant-scoped Plan, runs the registered Adapter Preview, persists the Adapter output, preconditions and capabilities, and calculates a SHA-256 Plan Digest. The Digest currently covers the Plan identity and contents, Resource set, Adapter authorization mapping, Preview, capabilities, and preconditions.
+
+Preview currently expires after 30 minutes. Apply checks the digest and expiry. The existing approval API requires a different Principal from the Plan requester and records the exact digest. However, the current `approve_plan` path does not check Preview expiry before recording the approval. Phase 3.3 must close this gap and make approval validity explicitly bounded by the Preview instance and its evidence revision.
+
+The Operations Job execution boundary already rechecks Plan identity and digest, expiry, requester authority, current Approval, Discovery authorization target fingerprints, Protection, and other execution controls. Phase 3.3 must extend those checks with the reconciliation source revision and Desired State version.
+
+### 3.4 WorkPlan, Job, Outbox, and Device Agent
+
+The existing WorkPlan Task / Job integration has immutable Task-to-Job links, Task versions, Job idempotency keys, Job claim generations, NonReplayable Job support, and Indeterminate Resolution. The Outbox has a unique `(tenant_id, event_key)` key and fenced delivery leases. These mechanisms should remain the authorities for their respective concerns.
+
+The merged main baseline contains `resource.interface.mtu.set` in `src/job_handlers/mutations.rs`. The typed Task payload accepts only `operation_plan_id` and `plan_digest`. The Handler validates one Resource, one Linux interface, MTU bounds, current Approval by a different Principal, the exact Plan Digest, and rollback support. It delegates Apply / Verify / Rollback to Operations and the enrolled Device Agent. It is registered only when `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS=1` and uses `NonReplayable` retry safety. The Linux Native Adapter mutation path separately requires `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS=1`.
+
+PR #14 merged this MTU Handler and Device Agent path into `main`. The current Handler does not carry a Desired State version or reconciliation revision. Phase 3.3 must add a trusted binding for that evidence before it can safely serve reconciliation-originated work. Phase 3.3-A does not invoke the Handler or perform any mutation.
+
+## 4. Required invariants and design decisions
+
+### 4.1 Desired State and Observed State remain separate
+
+Desired State is operator-authored intent, versioned per Resource. Observed State is immutable evidence collected through an authorized Discovery run. A reconciliation reads both and records the exact versions used. A successful Apply never writes to Desired State. Only a new Observation may prove that the Resource currently matches the relevant Desired State revision.
+
+Every Desired State update, including a Drift `accept` decision, must increment its revision atomically under the same locking convention used by reconciliation dispatch. A concurrent update must not silently overwrite a newer revision.
+
+### 4.2 Immutable source evidence and freshness
+
+A reconciliation must preserve at least:
+
+- Tenant ID and Resource ID.
+- Original `device_plan_request` ID and requesting Principal.
+- Drift Candidate ID and its path.
+- Source Observation ID and Snapshot ID.
+- Desired State ID, version, and canonical content digest.
+- Exact desired and observed values used for the decision.
+- Discovery Authorization ID, Adapter identity, and authorization fingerprint / revision.
+- A reconciliation revision and request fingerprint.
+
+Plan generation must fail closed when the Drift row no longer points to the captured source Observation / Snapshot, the Desired State version has changed, the Authorization has been disabled or changed, or a newer successful Observation has superseded the source evidence. The initial slice should use a bounded Observation freshness policy. A five-minute maximum age is the recommended starting value. If evidence is older, run a new authorized Discovery before Plan generation. The final threshold must be a named policy and covered by tests.
+
+### 4.3 Discovery Authorization revalidation
+
+Revalidate the same Authorization and target at Plan generation, Preview commit, Approval, Job enqueue, immediately before the external Apply boundary, and post-Apply read-back. Mutation requires the Authorization to remain enabled, readable, and explicitly permitted for configuration change. Read-back requires the Authorization to remain enabled and readable. An authorization update, disablement, target change, Adapter change, or permission reduction invalidates any pending Plan / Approval. Do not substitute a different Authorization automatically.
+
+### 4.4 Plan Digest and Approval validity
+
+The reconciliation binding must be part of the canonical Plan evidence covered by the digest. It must include at least the reconciliation ID and revision, Desired State version and digest, source Observation / Snapshot IDs, source Drift identity and values, and Authorization fingerprint. The digest must change when any of these values change, even when the final MTU number happens to be identical.
+
+Each Preview instance must have a distinct revision or identity included in its digest. Approval is valid only for that exact Preview instance, source revision, and digest. Its validity ends no later than the Preview expiry. A Preview refresh, source Observation change, Desired State version change, Authorization change, Plan content change, requester disablement, or Policy / Protection precondition change invalidates the pending approval. `approve_plan` must reject an expired Preview, and Apply must recheck the Approval validity at the existing external-operation boundary.
+
+The initial slice must always require Approval, even if an Adapter Preview would otherwise classify the operation as low risk. The approver must differ from the requester. No old Approval may be reused after a new Desired State revision or Preview instance.
+
+### 4.5 Single active reconciliation per Resource
+
+The database must enforce at most one active reconciliation for a `(tenant_id, resource_id)`, including processing, approval, execution, read-back pending, and Indeterminate states. Concurrent requests from multiple Workers or Cores must converge on the same active reconciliation or be recorded as duplicate / deferred requests. Application-level checks alone are insufficient.
+
+Use the existing Resource execution ownership and Job / Operations fencing for external mutation. Do not create a second independent mutation lock that can disagree with the existing ownership Registry. A reconciliation-level active-case constraint coordinates the workflow. Operations ownership remains the authority that fences actual Resource mutation.
+
+### 4.6 Multiple Workers and multiple Cores
+
+Request claiming must use PostgreSQL transactions with `FOR UPDATE SKIP LOCKED` or an equivalent atomic claim, a database-clock lease, a unique lease owner, and a monotonically increasing fencing generation. Every state-changing write must verify the current generation. A stale Worker must not create a Plan, Task, Job, or Outbox transition after losing its claim.
+
+Expired claims are recoverable only after inspecting the durable stage. A request whose Plan / Task / Job creation committed must resume from that persisted stage. A non-replayable external operation must never be repeated because a Worker lease expired.
+
+### 4.7 Desired State changes during a reconciliation
+
+The Desired State row and reconciliation source revision must be checked under a consistent database lock at the irreversible Apply boundary.
+
+- Before external Apply starts, a Desired State revision change makes the pending Plan and Approval stale. Cancel or supersede the unstarted workflow and require a new Preview and Approval for the current revision.
+- Once the external operation has started, do not assume cancellation can undo it. Preserve the original Job / Operations / Agent recovery path through a known completion, compensation, or human Indeterminate Resolution. Do not mark the old reconciliation converged against a newer Desired State revision.
+- After a known execution outcome, obtain a new Observation. If the current Desired State has changed, close the old workflow as superseded and require an explicit new Drift decision / request and a new Approval for any further mutation.
+- If the external outcome is unknown, retain Indeterminate state and Resource ownership until the existing authenticated human Resolution process completes. A Desired State edit must not release that owner.
+
+### 4.8 Job, WorkPlan, and Operations state consistency
+
+The Reconciliation record owns the high-level workflow and source revision. WorkPlan Task, Job Attempt, Operation Plan, and Operation Run remain the authorities for their own execution state and recovery history. The Reconciliation record stores their IDs and projects their latest durable outcomes. It must not independently retry an operation or rewrite their state.
+
+A known successful MTU Handler result means the existing Operations Apply / Verify sequence completed. It does not mean the Resource has converged to the current Desired State. Convergence requires the separate fresh Observation step.
+
+An unknown Apply / Rollback outcome remains Indeterminate and follows existing human Resolution. A successful known Apply followed by an unavailable read-back is `verification_pending` (or an equivalent explicit state). Retry only the read-back. Never rerun Apply because Observation collection failed. Do not misclassify a read-only failure as an unknown mutation outcome.
+
+### 4.9 Outbox and Audit idempotency
+
+Each durable Reconciliation transition must be committed with its Audit record and Outbox event in the same database transaction. Event keys must be deterministic from the Reconciliation ID, revision, and transition identity. Duplicate delivery must be safe and must not create a second Plan, Task, Job, Approval, or UI projection. Keep the Outbox's unique event key and lease-generation behavior.
+
+## 5. Proposed workflow and states
+
+```text
+Discovery Observation / Snapshot
+              |
+       Desired State compare
+              |
+        Drift Candidate
+              |
+  explicit `plan` decision
+              |
+  device_plan_request (immutable source)
+              |
+    Reconciliation intake / claim
+              |
+  source + authorization validation
+              |
+  typed MTU Operations Plan creation
+              |
+     Adapter Preview / Digest
+              |
+  distinct human Approval
+              |
+     WorkPlan Task / Job enqueue
+              |
+ Operations + MTU Handler + Device Agent
+              |
+     Operations Verify / Rollback
+              |
+ fresh authorized Discovery run
+              |
+ persisted Observation / Snapshot
+              |
+       convergence decision
+```
+
+The Reconciliation state machine should distinguish at least:
+
+| State | Meaning |
+|---|---|
+| `pending` | Durable request is accepted and awaits a Worker. |
+| `processing` | A fenced Worker owns the current intake / planning stage. |
+| `plan_ready` | Typed Operation Plan and Preview exist and passed source validation. |
+| `awaiting_approval` | Human Approval is required for the current digest and Preview instance. |
+| `ready_to_execute` | Current distinct Approval exists and the Task can be queued. |
+| `executing` | WorkPlan / Job / Operations execution is active. |
+| `verification_pending` | The known execution outcome requires a fresh persisted Observation, or read-back must be retried. |
+| `converged` | A new successful Observation confirms the current Desired State revision. |
+| `conflict` | Source evidence, authorization, Policy, Protection, or Plan preconditions changed before execution. |
+| `unsupported` | The Drift path or Adapter mapping is outside the initial MTU contract. |
+| `failed` | A known terminal failure occurred and no external outcome is uncertain. |
+| `indeterminate` | Apply / Rollback outcome is unknown and existing human Resolution is required. |
+| `superseded` | A newer Desired State revision replaced this request before further execution can safely proceed. |
+| `cancelled` | Explicitly cancelled before external execution started. |
+
+The exact persisted labels may be refined during 3.3-A, but the observable distinctions above are required. `indeterminate` must never be used merely because a read-only Observation could not be collected.
+
+## 6. Implementation increments
+
+The requested A–H split is appropriate with the following ordering and boundaries. Each increment should be independently reviewable and leave the system fail-closed when the next increment is absent.
+
+### 3.3-A — Desired State / Reconciliation Domain Model
+
+**Dependencies:** Existing Desired State, Drift, Tenant / Resource, Audit, and Outbox foundations. No PR #14 MTU Handler dependency.
+
+**Scope:** Define the Reconciliation aggregate, state transition rules, source-evidence binding, revision / optimistic concurrency contract, and database-level one-active-case-per-Resource invariant. Add the minimal migration and internal domain API needed to create and transition a Reconciliation record. Make Desired State revision updates atomic under the shared locking contract, including the Drift `accept` path. Define how a request is bound to at most one Reconciliation.
+
+The model should keep immutable source identity and values separate from mutable workflow state. State transitions should be version-checked and paired with Audit / Outbox records. Do not add Plan generation, Job creation, or mutation execution in this increment.
+
+**Completion conditions:**
+
+- Reconciliation records preserve all source evidence listed in Section 4.2.
+- Cross-Tenant foreign keys and Resource identity constraints prevent evidence from crossing Tenant boundaries.
+- State transitions reject invalid or stale-version updates.
+- A database constraint prevents two active Reconciliations for one Resource.
+- Desired State updates cannot lose a concurrent version increment.
+- One request ID can be associated with at most one Reconciliation.
+- No Operation Plan, WorkPlan Task, Job, or mutation is created by this increment.
+
+**Test approach:** Disposable PostgreSQL migration Up / Down / re-Up. Constraint and cross-Tenant tests. Concurrent Desired State update tests. Competing Reconciliation insert tests using independent database connections. State-transition and immutable-evidence tests. Confirm that the existing Discovery and Operations workflows remain unchanged.
+
+**Implementation status (2026-12-22):** Completed on `codex/phase3-3-a-reconciliation-domain`. Migration 0025 and its Down migration are registered. The implementation includes immutable source snapshots, tenant-scoped composite foreign keys, one active Reconciliation per Resource, revision-checked transitions, and transactional state history / Audit / Outbox records. Five PostgreSQL integration tests cover the new domain and migration Up / Down / re-Up. `scripts/test-integration.sh` registers these cases.
+
+### 3.3-B — Safe `device_plan_requests` Intake, Deduplication, and Worker
+
+**Dependencies:** 3.3-A.
+
+**Scope:** Make `decide_drift(action = plan)` atomic with request creation and Drift status update. Add a stable request fingerprint / idempotency rule, claim owner, claim expiry, and fencing generation. Implement the Worker intake loop using database-coordinated claims. Validate the immutable source evidence against the current Desired State revision, Drift values, latest successful Observation, and current Authorization before creating or advancing a Reconciliation. Enforce the single-active-Resource rule across Workers and Cores.
+
+Use the existing Job / Outbox conventions where appropriate. Do not enqueue a mutation Job in this increment. Duplicate requests must attach to or report the already active Reconciliation and must never create another active Plan / Task chain.
+
+**Completion conditions:**
+
+- Request insertion and Drift `plan_requested` transition commit or roll back together.
+- Repeated `plan` decisions with the same source fingerprint create one logical request.
+- Two or more Worker processes cannot claim the same request generation.
+- An expired claim can be recovered by a newer generation, and the old Worker cannot commit afterwards.
+- Repeated delivery or Worker restart creates no duplicate Reconciliation.
+- Stale, revoked, cross-Tenant, failed, or unsupported source evidence fails closed with a durable reason.
+- Worker recovery resumes from committed stage data instead of blindly recreating records.
+
+**Test approach:** Duplicate API request tests. Parallel claim races with separate DB connections and separate Core processes. Lease expiry / stale-generation tests. Stop-and-restart tests before and after each durable transaction. Outbox redelivery tests. Verify no Operation Plan, Task, Job, or Agent command is created.
+
+### 3.3-C — Drift to Typed Operations Plan Mapping
+
+**Dependencies:** 3.3-A and 3.3-B. Uses the existing Operations Plan creation API available on the cached main baseline.
+
+**Scope:** Add a server-side allow-list mapping from one supported Drift path to one Linux interface MTU Plan. Resolve the exact normalized Observation JSON Pointer and stable Interface / Authorization target binding from the current Adapter contract and fixtures. Do not derive an interface from a user-supplied path or accept arbitrary operation JSON. Construct typed `CreatePlan` values from the immutable Reconciliation evidence and the current Authorization.
+
+A stale source Observation must cause a new authorized Discovery run before Plan creation. The implementation must not use a mutable Drift row as a substitute for the captured source values. Unsupported paths remain `unsupported` and produce no Operation Plan.
+
+**Completion conditions:**
+
+- Exactly one reviewed Drift path maps to MTU for exactly one Resource and one authorized interface.
+- The exact JSON Pointer and normalized Adapter field are recorded in the implementation design and fixture tests.
+- Interface identity is derived from the validated Authorization / Inventory binding.
+- MTU values are typed and range-checked before Plan creation.
+- Caller-provided command text, arbitrary Adapter payloads, arbitrary Resource IDs, and unknown JSON fields are rejected.
+- Unsupported or ambiguous paths create no Operation Plan, Task, Job, or mutation.
+- The created Plan is linked to the Reconciliation and includes its immutable source binding.
+
+**Test approach:** Positive mapping fixtures from persisted Discovery Observations. Missing / malformed MTU, unexpected JSON shape, path spoofing, wrong interface, changed Observation, changed Desired State revision, changed Authorization, and cross-Tenant cases. Verify Plan creation uses the one Resource and the current authorization ID.
+
+### 3.3-D — Preview, Digest, Approval, and Invalidation
+
+**Dependencies:** 3.3-C and existing Operations Preview / Approval services.
+
+**Scope:** Run the existing Adapter Preview and include the Reconciliation binding, Desired State revision, source evidence IDs, and Authorization fingerprint in the canonical digest. Give each Preview a distinct revision / identity. Require Approval for every initial-scope MTU reconciliation, even if Adapter risk classification would not otherwise require it. Require a different Principal from the requester.
+
+Close the current expired-Preview approval gap. Approval must be rejected after expiry and must be bounded by the specific Preview instance's expiry. A Desired State revision, source Observation, Authorization, requester authority, Policy, Protection, Plan content, or Preview change invalidates the pending Approval. Apply must recheck those bindings at the external-operation boundary.
+
+**Completion conditions:**
+
+- Digest changes when any source evidence or Desired State revision changes, even if the desired MTU value is unchanged.
+- A Preview refresh gets a new revision / identity and cannot reuse Approval from an older Preview.
+- An expired Preview cannot receive Approval or proceed to Apply.
+- Only a different Principal can approve the current digest.
+- Every Apply path requires a current Approval for the exact digest and Preview revision.
+- Changes to Authorization, Policy, Protection, requester state, or Desired State prevent Apply.
+- There is no automatic Approval or automatic Apply path.
+
+**Test approach:** Digest determinism and invalidation tests. Desired State changes that change the MTU and changes that preserve the MTU value but increment its version. Observation / Snapshot replacement. Authorization disablement and target change. Principal disablement and Policy revocation. Preview expiry before Approval and before Apply. Preview refresh with an identical Adapter preview. Same-Principal Approval rejection.
+
+### 3.3-E — WorkPlan Task, Job, and MTU Handler Integration
+
+**Dependencies:** 3.3-D and PR #14 integration. This increment must not begin execution integration against a `main` branch that lacks the MTU Handler contract.
+
+**Scope:** Create one automated WorkPlan Task linked to the approved Operation Plan and the Reconciliation revision. Enqueue one Job through the existing `workplan_task_jobs` flow and deterministic Job idempotency key. Reuse `resource.interface.mtu.set`, the existing Operations Job handoff, and the enrolled Device Agent. Extend the trusted Task / database binding so the Handler can verify the current Reconciliation revision and Desired State version immediately before the external Apply boundary. The current PR #14 Task payload only carries Operation Plan ID and Plan Digest, so this evidence binding is an explicit compatibility item.
+
+Keep the Handler NonReplayable and preserve existing Apply / Verify / Rollback and Indeterminate recovery behavior. Both mutation gates remain default-off.
+
+**Completion conditions:**
+
+- One Reconciliation creates at most one WorkPlan Task and one logical Job execution.
+- The Task is linked to one Resource and the exact Plan ID, digest, and Reconciliation revision.
+- The Handler rejects a stale Desired State revision or source binding before external execution.
+- Existing Operations Resource ownership remains the only mutation ownership authority.
+- Agent identity, epoch, generation, command ledger, and human Resolution guarantees remain intact.
+- Job / Task / Operation state transitions are consistent after normal completion, known failure, cancellation, lease loss, and Indeterminate outcome.
+- There is no automatic retry of an uncertain external MTU operation.
+
+**Test approach:** Existing PR #14 real-Agent and isolated namespace suites, plus Reconciliation-specific binding tests. Duplicate enqueue and repeated Worker delivery. Desired State change before enqueue, before Job claim, and immediately before the external boundary. Two-Core Resource contention. Lost Agent response, Core stop, Apply result persistence failure, Verify mismatch / compensation, and Indeterminate Resolution. Run mutation tests only with disposable PostgreSQL and dummy interfaces in a temporary namespace, with explicit test-process opt-in.
+
+### 3.3-F — Fresh Observation and Convergence Decision
+
+**Dependencies:** 3.3-E and the existing `device_discovery::run_authorization` persistence path.
+
+**Scope:** After the MTU Handler has a known successful outcome, schedule a read-only verification step that invokes the same current Discovery Authorization through `run_authorization`. Persist a new Observation and Snapshot and let the existing Drift reconciliation update run. Compare the exact MTU field from this new successful Observation to the current Desired State version and the Reconciliation's source revision.
+
+The `resource.state.collect` Handler is not sufficient because it only returns Job result evidence. Use a typed verification Task / Worker integration that persists a Discovery Observation. If the read-back fails, keep the Reconciliation in `verification_pending` and retry only the read. If the Desired State changed while the mutation was executing, do not call the old Reconciliation converged.
+
+**Completion conditions:**
+
+- Post-Apply verification creates a new persisted Observation and Snapshot using the same current Authorization.
+- The Observation is newer than the source Observation and is successful.
+- Convergence checks the exact MTU field against the latest Desired State version.
+- Only matching fresh evidence transitions to `converged`.
+- A known successful Apply with a failed read-back remains `verification_pending`; it never reruns Apply.
+- A Desired State change during execution prevents the old revision from being marked converged.
+- A disabled or revoked read Authorization prevents read-back and leaves a visible unresolved state.
+- An unknown mutation outcome remains Indeterminate and follows human Resolution before further work.
+
+**Test approach:** Fresh Observation success / mismatch. Failed Discovery read and retry. Authorization disabled or target changed between Apply and read-back. A newer Observation superseding the original. Desired State changed while the Job is executing. Worker restart after Apply success but before read-back. Verify no second mutation Job is created by a read-back retry.
+
+### 3.3-G — UI, Audit, and Outbox Integration
+
+**Dependencies:** 3.3-A and 3.3-B for durable lifecycle events. Complete the end-to-end UI after the stable API and states from 3.3-C through 3.3-F are available. UI work may proceed in parallel once these response contracts are agreed.
+
+**Scope:** Expose the Reconciliation list and detail view, source evidence, current Desired State revision, Preview / Digest, requester and approver identities, WorkPlan Task / Job progress, fresh Observation, convergence result, and conflict / unsupported / Indeterminate reason. Provide explicit human actions for approval, cancellation before execution, and supported Resolution flows. Preserve existing Operations / WorkPlan / Job screens as the underlying detail views.
+
+Every state transition from earlier increments must already write its Audit / Outbox record in the same transaction. This increment completes the API projection, event delivery, frontend views, and redelivery-safe UI projection. No UI action may bypass server-side policy, digest, freshness, or approval checks.
+
+**Completion conditions:**
+
+- Users can trace one request from Drift through Reconciliation, Plan, Approval, Task, Job, Operation Run, Observation, and final state.
+- Current and stale evidence are clearly distinguishable.
+- Approval displays the exact digest / Preview revision and requires a different Principal.
+- Conflict, unsupported, verification-pending, and Indeterminate states have distinct explanations and safe actions.
+- Audit history and Outbox events are tenant-scoped and idempotent under duplicate delivery.
+- UI cannot submit arbitrary command or mutation payloads.
+
+**Test approach:** API permission and Tenant-isolation tests. Frontend route / component tests for each state. Audit / Outbox transaction rollback tests. Duplicate delivery and projection replay tests. Verify no client-provided state can bypass server-side validation.
+
+### 3.3-H — Integration, Multiple-Core, and Recovery Verification
+
+**Dependencies:** 3.3-A through 3.3-G.
+
+**Scope:** Verify the full single-Resource MTU workflow under duplicate requests, multiple Workers, multiple Core processes, process stops, lease loss, stale evidence, Desired State changes, Authorization revocation, Outbox redelivery, and recovery. Record the exact tested boundary and remaining limitations. Do not expand Resource count or mutation action scope.
+
+**Completion conditions:**
+
+- The end-to-end workflow passes from explicit Drift `plan` decision to persisted convergence evidence.
+- No duplicate active Reconciliation, Plan, Task, Job, or Device Agent command is created.
+- All claim / execution state transitions remain fenced across two or more Core processes.
+- Every crash point resumes safely or remains in a visible conflict / Indeterminate state.
+- Desired State changes cannot reuse old Plan Approval.
+- Apply success followed by unavailable Observation never repeats Apply.
+- Unknown Agent outcomes retain Resource ownership until human Resolution.
+- Release Gate status and both default-off settings are unchanged.
+
+**Test approach:** Disposable PostgreSQL migrations and integration suite. Independent-Core process tests. Isolated Device Agent namespace tests using dummy interfaces only. Fault injection around every transaction boundary between request claim, Plan creation, Preview, Approval, Task / Job creation, Apply, Verify / Rollback, Observation persistence, convergence, and Outbox delivery. Include clock / lease-boundary tests using database time. No production database, host interface, or physical device.
+
+## 7. Dependency order and parallelism
+
+```text
+3.3-A Domain Model
+       |
+3.3-B Request Intake / Worker
+       |
+3.3-C Typed Drift-to-Plan mapping
+       |
+3.3-D Preview / Digest / Approval
+       |
+3.3-E WorkPlan / Job / MTU Handler  <--- PR #14 integration required
+       |
+3.3-F Fresh Observation / Convergence
+       |
+3.3-G UI completion
+       |
+3.3-H End-to-end / multi-Core verification
+```
+
+The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. Frontend work for the durable states may proceed in parallel after their API contracts stabilize. The final end-to-end UI and 3.3-H acceptance depend on the full state model.
+
+3.3-A is the best first implementation unit. It can be built against the existing Desired State, Drift, Operations, and Outbox foundations on `main` without depending on PR #14's mutating Handler. It establishes the evidence and state invariants that every later increment must share. It also gives the subsequent Worker and Plan generator a stable domain contract. Do not start B before A's uniqueness, revision, and source-provenance rules are fixed.
+
+## 8. PR #14 dependency and integration requirements
+
+### 8.1 Features merged through PR #14
+
+The following capabilities required by 3.3-E were merged into `main` through PR #14 (`37b4ff6`) and are included in the Phase 3.3-A base revision:
+
+- `src/job_handlers/mutations.rs` and the registered `resource.interface.mtu.set` WorkPlan Job Handler.
+- `src/device_agent.rs` and the Device Agent process / command protocol.
+- Migration `0024_operation_device_commands.sql` and the corresponding migration runner module.
+- Linux Native MTU mutation implementation and the Device Agent command ledger / identity / epoch / generation checks.
+- Real-Agent, temporary namespace, and two-Core verification harnesses related to this Handler.
+
+The latest `origin/main` contains the foundational Operations, WorkPlan, Job, Outbox, atomic Job-to-Operations handoff, MTU Handler, and Device Agent implementation used by this design. The Handler and Agent remain an execution dependency for 3.3-E. They are not a dependency for 3.3-A or 3.3-B.
+
+### 8.2 Integration requirements for 3.3-E
+
+Before implementing 3.3-E, verify the merged implementation and its current mainline evolution:
+
+1. The PR remains based on the intended current `main` and its migration sequence is compatible with the latest merged migrations.
+2. Migration 0024 and the `operation_device_commands` contract are stable and covered by Up / Down / re-Up tests.
+3. The MTU Handler remains exactly one Resource, one Linux interface, and one MTU action, with typed payload validation and no arbitrary command surface.
+4. The WorkPlan Task payload remains explicitly typed. Its present fields are only `operation_plan_id` and `plan_digest`.
+5. The Handler can validate a trusted Reconciliation ID / revision and current Desired State version at the external Apply boundary. This is not currently carried by its Task payload and must be designed as an additive, server-controlled binding.
+6. Handler registration and Adapter mutation execution remain independently gated and exact-value opt-in.
+7. NonReplayable recovery, Agent identity / epoch / generation fencing, and human Indeterminate Resolution are preserved.
+
+Do not assume that the merged Handler alone provides Desired State revision fencing or post-Apply persisted Observation. Those are Phase 3.3 additions. PR #14 is already merged and this workstream does not change its history.
+
+## 9. Production Mutation Release Gate remains separate
+
+The production Mutation Release Gate remains **Blocked** regardless of Phase 3.3 implementation progress or PR #14 merge status.
+
+Both production settings must remain exact-value opt-ins and default-off:
+
+- `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS`
+- `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS`
+
+Phase 3.3 must not enable either setting in production, change their defaults, or imply permission to deploy mutation. Isolated automated tests may opt in only inside their disposable test process and temporary namespace, against disposable PostgreSQL and dummy interfaces.
+
+The D.2-D Release Gate work remains an independent workstream. Outstanding Agent ledger recovery procedures, remaining interruption boundaries, Operations / Maintenance recovery cases, sustained infrastructure stress, backup / restore evidence, external-writer threat model, and explicit scope decisions remain governed by the D.2 release verification records. Phase 3.3 must consume the safety guarantees already implemented and must not relax them to make integration easier.
+
+## 10. Phase 3.3 completion criteria
+
+Phase 3.3 is complete when all of the following have passing implementation and test evidence:
+
+1. One explicit `plan` decision creates one durable, tenant-scoped request with immutable source provenance.
+2. Duplicate decisions, Worker restarts, lease loss, and multiple Core processes cannot create duplicate active Reconciliations or duplicate execution chains.
+3. Only one allow-listed, single-Resource MTU Drift mapping can create an Operations Plan.
+4. Plan generation and Approval bind to the exact Desired State version, Observation / Snapshot, Drift values, Authorization fingerprint, Preview revision, and Plan Digest.
+5. Expired or stale Preview / Approval cannot be used. A Desired State revision change always invalidates the previous Approval, even if the MTU value is unchanged.
+6. Every Apply requires explicit human Approval by a Principal different from the requester.
+7. WorkPlan Task, Job, Operations, and Device Agent remain the only execution chain. There is no second mutation engine.
+8. Agent interruption and uncertain external outcomes preserve NonReplayable / Indeterminate recovery and Resource ownership.
+9. Successful execution is followed by a new authorized, persisted Observation / Snapshot. Only a fresh matching Observation marks the current Desired State revision converged.
+10. Observation failure after a known successful Apply retries only read-back. It never replays Apply.
+11. Desired State changes during execution cannot make the old workflow appear converged or permit stale Approval reuse.
+12. Audit, Outbox, API, and UI expose an idempotent history from request through final resolution.
+13. Migration Up / Down / re-Up, service / API tests, multi-Core request races, process-stop tests, and isolated real-Agent namespace tests pass without using production infrastructure.
+14. The production Mutation Release Gate remains Blocked and both production mutation settings remain default-off.
+
+## 11. Deferred roadmap
+
+After the initial single-Resource MTU workflow is stable, consider the following work in separate design and release decisions:
+
+1. Broader typed mutation actions and additional Adapter contracts.
+2. Multiple Resources and partial Apply / Rollback semantics.
+3. Shared cross-domain coordination and broader Core HA guarantees.
+4. IPAM Provider service boundary and external synchronization.
+5. Internal Plugin / Extension lifecycle and isolated runtime.
+6. Jam durable runtime and authenticated P2P.
+7. Supported Core / database HA and Limited Autonomous operations.
+
+None of these items is part of the initial Phase 3.3 implementation scope.
+
+## 12. References
+
+- [Phase 3.1 Job / Worker / Event Foundation](./phase3-execution-foundation.md)
+- [Phase 3.2 WorkPlan / Maintenance / Protection Design](./phase3-workplan-maintenance.md)
+- [Phase 3.2-D.2-D First Mutating Job Handler](./phase3-2-d2-d-first-mutating-job-handler.md)
+- [D.2 Release Gate Verification](./phase3-2-d2-release-gate-verification.md)
+- [Device Agent unresolved-command handover](./phase3-2-d2-device-agent-unresolved-command-handover.md)
+- [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
+- [IPAM Provider and External Synchronization Design](./ipam-provider.md)
+- [Plugin System Design](../plugin-system.md)
+- [Core HA and Jam P2P Design](./core-ha-and-jam-p2p.md)

@@ -8,7 +8,7 @@ pub struct Model {
     pub tenant_id: Uuid,
     pub resource_id: Uuid,
     pub state: Json,
-    pub version: i32,
+    pub version: i64,
     pub updated_by_principal_id: Uuid,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

@@ -3426,9 +3426,9 @@ async fn phase3_job_operations_atomic_handoff_integration() {
         .map(|row| row.try_get_by("status").expect("read Task status"));
     assert_eq!(task_state.as_deref(), Some("failed"));
 
-    // Migration 0024 is now the latest schema step. Roll it back first, then
-    // let Migration 0023's history guard reject the second rollback step.
-    let guarded_down = Migrator::down(&db, Some(2)).await;
+    // Roll back the Phase 3.3-A and 0024 schema steps first, then let
+    // Migration 0023's history guard reject the third rollback step.
+    let guarded_down = Migrator::down(&db, Some(3)).await;
     assert!(
         guarded_down.is_err(),
         "Migration 0023 Down must refuse to remove Job-to-Run binding after Job-origin Run history exists"
