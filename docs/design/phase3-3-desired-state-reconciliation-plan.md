@@ -11,7 +11,7 @@
 
 ## 1. Repository status and evidence boundary
 
-The initial repository review was performed on 2026-12-21. PR #16 was confirmed merged before the Phase 3.3-B implementation began. PR #17 subsequently merged Phase 3.3-B into `main` on 2026-12-22. The current verification baseline is that PR #17 merge commit.
+The initial repository review was performed on 2026-12-21. PR #16 was confirmed merged before the Phase 3.3-B implementation began. PR #17 subsequently merged the Phase 3.3-B runtime implementation on 2026-12-22, and PR #18 merged the additional Phase 3.3-B PostgreSQL recovery coverage later that day. The current verification baseline is PR #18 merge commit `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`.
 
 | Item | Observed state |
 |---|---|
@@ -45,7 +45,7 @@ Automatic Approval, unattended Apply, multiple Resources, multiple mutation acti
 
 ## 3. Current implementation review
 
-This section records the behavior present on the verified `origin/main` baseline at PR #17 merge.
+This section records the behavior present on the verified `origin/main` baseline at PR #17 merge. PR #18 subsequently adds PostgreSQL recovery / concurrency tests and test-runner registration without changing the Phase 3.3-B runtime contract.
 
 ### 3.1 Discovery, Desired State, and Drift
 

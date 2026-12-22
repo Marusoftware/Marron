@@ -201,12 +201,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection(
             db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Unsupported,
-            "invalid_desired_mtu",
-            "The captured Desired MTU is missing, malformed, or outside 576..65535.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Unsupported,
+                reason_code: "invalid_desired_mtu",
+                reason: "The captured Desired MTU is missing, malformed, or outside 576..65535.",
+            },
             error,
         )
         .await?);
@@ -217,12 +219,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection(
             db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Unsupported,
-            "invalid_source_observed_mtu",
-            "The captured Observed MTU is missing, malformed, or outside 576..65535.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Unsupported,
+                reason_code: "invalid_source_observed_mtu",
+                reason: "The captured Observed MTU is missing, malformed, or outside 576..65535.",
+            },
             error,
         )
         .await?);
@@ -233,12 +237,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection(
             db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "mtu_drift_no_longer_exists",
-            "Captured Desired and Observed MTU values are equal.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "mtu_drift_no_longer_exists",
+                reason: "Captured Desired and Observed MTU values are equal.",
+            },
             error,
         )
         .await?);
@@ -292,15 +298,17 @@ pub async fn create_typed_mtu_plan(
     if let Err(error) = validate_authorization(&current, &source_authorization) {
         return Err(
             terminal_rejection(
-                db,
+            db,
+            TerminalRejectionContext {
                 tenant_id,
                 principal_id,
-                &current,
-                ReconciliationState::Conflict,
-                "authorization_not_usable",
-                "The captured Discovery Authorization is disabled, revoked, read-only, or bound to another Resource or Adapter.",
-                error,
-            )
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "authorization_not_usable",
+                reason: "The captured Discovery Authorization is disabled, revoked, read-only, or bound to another Resource or Adapter.",
+            },
+            error,
+        )
             .await?,
         );
     }
@@ -332,12 +340,14 @@ pub async fn create_typed_mtu_plan(
     if let Err(error) = validate_desired_state(&current, &desired) {
         return Err(terminal_rejection(
             db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "desired_state_changed",
-            "Desired State version, digest, or captured path value changed after intake.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "desired_state_changed",
+                reason: "Desired State version, digest, or captured path value changed after intake.",
+            },
             error,
         )
         .await?);
@@ -354,28 +364,32 @@ pub async fn create_typed_mtu_plan(
         Ok(mapping) => mapping,
         Err(error @ ReconciliationPlanError::Unsupported(_)) => {
             return Err(terminal_rejection(
-                db,
+            db,
+            TerminalRejectionContext {
                 tenant_id,
                 principal_id,
-                &current,
-                ReconciliationState::Unsupported,
-                "unsupported_inventory_interface_mapping",
-                "The Authorization interface name does not map to one Inventory Interface.",
-                error,
-            )
+                current: &current,
+                next_state: ReconciliationState::Unsupported,
+                reason_code: "unsupported_inventory_interface_mapping",
+                reason: "The Authorization interface name does not map to one Inventory Interface.",
+            },
+            error,
+        )
             .await?);
         }
         Err(error @ ReconciliationPlanError::Conflict(_)) => {
             return Err(terminal_rejection(
-                db,
+            db,
+            TerminalRejectionContext {
                 tenant_id,
                 principal_id,
-                &current,
-                ReconciliationState::Conflict,
-                "ambiguous_inventory_interface_mapping",
-                "The Authorization interface mapping conflicts with Inventory identity.",
-                error,
-            )
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "ambiguous_inventory_interface_mapping",
+                reason: "The Authorization interface mapping conflicts with Inventory identity.",
+            },
+            error,
+        )
             .await?);
         }
         Err(error) => return Err(error),
@@ -459,12 +473,14 @@ pub async fn create_typed_mtu_plan(
                 let mapped = map_discovery_error(error);
                 return Err(terminal_rejection(
                     db,
-                    tenant_id,
-                    principal_id,
-                    &current,
-                    state,
-                    code,
-                    message,
+                    TerminalRejectionContext {
+                        tenant_id,
+                        principal_id,
+                        current: &current,
+                        next_state: state,
+                        reason_code: code,
+                        reason: message,
+                    },
                     mapped,
                 )
                 .await?);
@@ -476,12 +492,14 @@ pub async fn create_typed_mtu_plan(
             );
             return Err(terminal_rejection(
                 db,
-                tenant_id,
-                principal_id,
-                &current,
-                ReconciliationState::Failed,
-                "fresh_discovery_observation_failed",
-                "Fresh Discovery returned an unsuccessful Observation.",
+                TerminalRejectionContext {
+                    tenant_id,
+                    principal_id,
+                    current: &current,
+                    next_state: ReconciliationState::Failed,
+                    reason_code: "fresh_discovery_observation_failed",
+                    reason: "Fresh Discovery returned an unsuccessful Observation.",
+                },
                 error,
             )
             .await?);
@@ -505,15 +523,17 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(
             terminal_rejection(
-                db,
+            db,
+            TerminalRejectionContext {
                 tenant_id,
                 principal_id,
-                &current,
-                ReconciliationState::Conflict,
-                "current_observation_not_usable",
-                "The selected Observation is stale, unsuccessful, or belongs to a different Authorization or Adapter.",
-                error,
-            )
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "current_observation_not_usable",
+                reason: "The selected Observation is stale, unsuccessful, or belongs to a different Authorization or Adapter.",
+            },
+            error,
+        )
             .await?,
         );
     }
@@ -530,12 +550,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection(
             db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "current_snapshot_mismatch",
-            "The current Snapshot does not match its immutable Observation.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "current_snapshot_mismatch",
+                reason: "The current Snapshot does not match its immutable Observation.",
+            },
             error,
         )
         .await?);
@@ -658,12 +680,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "desired_state_missing_at_commit",
-            "The captured Desired State row disappeared before Plan creation.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "desired_state_missing_at_commit",
+                reason: "The captured Desired State row disappeared before Plan creation.",
+            },
             error,
         )
         .await?);
@@ -671,12 +695,14 @@ pub async fn create_typed_mtu_plan(
     if let Err(error) = validate_desired_state(&current, &locked_desired) {
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "desired_state_changed_at_commit",
-            "Desired State changed while the typed Plan was being generated.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "desired_state_changed_at_commit",
+                reason: "Desired State changed while the typed Plan was being generated.",
+            },
             error,
         )
         .await?);
@@ -695,12 +721,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "authorization_missing_at_commit",
-            "The captured Discovery Authorization disappeared before Plan creation.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "authorization_missing_at_commit",
+                reason: "The captured Discovery Authorization disappeared before Plan creation.",
+            },
             error,
         )
         .await?);
@@ -708,12 +736,14 @@ pub async fn create_typed_mtu_plan(
     if let Err(error) = validate_authorization(&current, &locked_authorization) {
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "authorization_changed_at_commit",
-            "The Discovery Authorization changed while the typed Plan was being generated.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "authorization_changed_at_commit",
+                reason: "The Discovery Authorization changed while the typed Plan was being generated.",
+            },
             error,
         )
         .await?);
@@ -727,12 +757,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "discovery_lease_active_at_commit",
-            "A Discovery worker still holds the Authorization lease.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "discovery_lease_active_at_commit",
+                reason: "A Discovery worker still holds the Authorization lease.",
+            },
             error,
         )
         .await?);
@@ -745,12 +777,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "authorization_fingerprint_changed_at_commit",
-            "The Authorization fingerprint changed while the typed Plan was being generated.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "authorization_fingerprint_changed_at_commit",
+                reason: "The Authorization fingerprint changed while the typed Plan was being generated.",
+            },
             error,
         )
         .await?);
@@ -763,12 +797,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Superseded,
-            "observation_changed_at_commit",
-            "A newer Observation arrived while the typed Plan was being generated.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Superseded,
+                reason_code: "observation_changed_at_commit",
+                reason: "A newer Observation arrived while the typed Plan was being generated.",
+            },
             error,
         )
         .await?);
@@ -786,12 +822,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Unsupported,
-            "interface_missing_at_commit",
-            "The bound Inventory Interface no longer exists on the Resource.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Unsupported,
+                reason_code: "interface_missing_at_commit",
+                reason: "The bound Inventory Interface no longer exists on the Resource.",
+            },
             error,
         )
         .await?);
@@ -808,12 +846,14 @@ pub async fn create_typed_mtu_plan(
         );
         return Err(terminal_rejection_in_transaction(
             transaction,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Conflict,
-            "interface_identity_changed_at_commit",
-            "The Inventory Interface identity changed while the typed Plan was being generated.",
+            TerminalRejectionContext {
+                tenant_id,
+                principal_id,
+                current: &current,
+                next_state: ReconciliationState::Conflict,
+                reason_code: "interface_identity_changed_at_commit",
+                reason: "The Inventory Interface identity changed while the typed Plan was being generated.",
+            },
             error,
         )
         .await?);
@@ -1104,24 +1144,28 @@ async fn mark_terminal(
     Ok(())
 }
 
-async fn terminal_rejection(
-    db: &DatabaseConnection,
+struct TerminalRejectionContext<'a> {
     tenant_id: Uuid,
     principal_id: Uuid,
-    current: &resource_reconciliation::Model,
+    current: &'a resource_reconciliation::Model,
     next_state: ReconciliationState,
-    reason_code: &str,
-    reason: &str,
+    reason_code: &'a str,
+    reason: &'a str,
+}
+
+async fn terminal_rejection(
+    db: &DatabaseConnection,
+    context: TerminalRejectionContext<'_>,
     error: ReconciliationPlanError,
 ) -> Result<ReconciliationPlanError, ReconciliationPlanError> {
     mark_terminal(
         db,
-        tenant_id,
-        principal_id,
-        current,
-        next_state,
-        reason_code,
-        reason,
+        context.tenant_id,
+        context.principal_id,
+        context.current,
+        context.next_state,
+        context.reason_code,
+        context.reason,
     )
     .await?;
     Ok(error)
@@ -1129,24 +1173,19 @@ async fn terminal_rejection(
 
 async fn terminal_rejection_in_transaction(
     transaction: DatabaseTransaction,
-    tenant_id: Uuid,
-    principal_id: Uuid,
-    current: &resource_reconciliation::Model,
-    next_state: ReconciliationState,
-    reason_code: &str,
-    reason: &str,
+    context: TerminalRejectionContext<'_>,
     error: ReconciliationPlanError,
 ) -> Result<ReconciliationPlanError, ReconciliationPlanError> {
     reconciliation::transition_in(
         &transaction,
         ReconciliationTransitionCommand {
-            tenant_id,
-            reconciliation_id: current.id,
+            tenant_id: context.tenant_id,
+            reconciliation_id: context.current.id,
             expected_state: ReconciliationState::Pending,
-            expected_revision: current.revision,
-            next_state,
-            actor_principal_id: principal_id,
-            metadata: json!({ "reason_code": reason_code, "reason": reason }),
+            expected_revision: context.current.revision,
+            next_state: context.next_state,
+            actor_principal_id: context.principal_id,
+            metadata: json!({ "reason_code": context.reason_code, "reason": context.reason }),
             links: ReconciliationLinks::default(),
         },
     )

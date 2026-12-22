@@ -120,4 +120,13 @@ The Production Mutation Release Gate is unchanged. MARRON_ENABLE_DEVICE_AGENT_MU
 
 Unit fixtures pin the normalized field names, dynamic JSON Pointer, exact interface selection, missing / duplicated interface rejection, malformed MTU rejection, MTU bounds, and rejection of caller-supplied Plan request bodies. PostgreSQL integration tests use a fresh schema in a disposable database and cover Plan generation, concurrent idempotency, immutable provenance, source pointer mismatch, Desired State change, Authorization disablement, out-of-range MTU, and Tenant isolation.
 
-The repository's existing Phase 3.3-B integration test source on main contains a pre-existing truncated Rust expression. Draft PR #18 separately contains the B test-coverage repair. That unrelated source issue must be resolved before the complete cargo test suite can compile from current main.
+PR #18 has since merged the Phase 3.3-B PostgreSQL recovery coverage and repaired the affected test source on `main`. The prior compile blocker is resolved. After rebasing this branch onto merge commit `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`, verification on the updated branch passed:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo check --locked` — passed.
+- `cargo test --locked` — 76 passed, 0 failed, 77 ignored (PostgreSQL / process / network-namespace integration cases are run separately or require specialized isolation).
+- `cargo clippy --all-targets --locked -- -D warnings` — passed.
+- Focused Phase 3.3-A/B/C PostgreSQL integration suite on a fresh disposable PostgreSQL 18 container — 27 passed, 0 failed (19 A/B recovery / worker cases and all 8 C Plan / migration cases).
+- `git diff --check` and `bash -n scripts/test-integration.sh` — passed.
+
+The integration runner now includes all eight Phase 3.3-C cases alongside the Phase 3.3-A/B suite. These tests create isolated schemas in the disposable container; they do not use project Compose volumes, production databases, or real network configuration.
