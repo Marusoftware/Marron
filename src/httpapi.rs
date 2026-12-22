@@ -480,6 +480,10 @@ pub fn router_with_components_and_job_registry(
             post(decide_resource_drift),
         )
         .route(
+            "/api/v1/reconciliations/{reconciliation_id}/plan",
+            post(create_reconciliation_operation_plan),
+        )
+        .route(
             "/api/v1/resources/{resource_id}/adapters/{adapter_id}/plan",
             post(plan_device_change),
         )
@@ -3771,6 +3775,26 @@ async fn decide_resource_drift(
     Ok(Json(result))
 }
 
+async fn create_reconciliation_operation_plan(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(reconciliation_id): Path<Uuid>,
+) -> Result<Json<operations::PlanDetails>, ApiError> {
+    let plan = crate::reconciliation_plan::create_typed_mtu_plan(
+        &state.db,
+        &state.adapters,
+        state.credential_vault.as_deref(),
+        context.tenant_id,
+        context.principal_id,
+        &context.kind,
+        context.is_system_admin,
+        reconciliation_id,
+    )
+    .await
+    .map_err(reconciliation_plan_api_error)?;
+    Ok(Json(plan))
+}
+
 async fn plan_device_change(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -3969,6 +3993,25 @@ fn device_discovery_api_error(error: DeviceDiscoveryError) -> ApiError {
         DeviceDiscoveryError::Adapter(error) => adapter_api_error(error),
         DeviceDiscoveryError::Database(error) => {
             database_api_error(error, "device discovery operation failed")
+        }
+    }
+}
+
+fn reconciliation_plan_api_error(
+    error: crate::reconciliation_plan::ReconciliationPlanError,
+) -> ApiError {
+    use crate::reconciliation_plan::ReconciliationPlanError as Error;
+    match error {
+        Error::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),
+        Error::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "Reconciliation or bound Interface not found".into(),
+        ),
+        Error::PermissionDenied => ApiError(StatusCode::FORBIDDEN, "permission denied".into()),
+        Error::Unsupported(message) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, message),
+        Error::Conflict(message) => ApiError(StatusCode::CONFLICT, message),
+        Error::Database(error) => {
+            database_api_error(error, "create Reconciliation Operations Plan failed")
         }
     }
 }

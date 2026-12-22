@@ -114,6 +114,8 @@ pub struct OperationPlan {
     pub status: String,
     pub requested_by_principal_id: Uuid,
     pub desired_state: JsonValue,
+    pub reconciliation_id: Option<Uuid>,
+    pub reconciliation_binding: Option<JsonValue>,
     pub adapter_authorizations: JsonValue,
     pub adapter_preview: JsonValue,
     pub capabilities: JsonValue,
@@ -382,14 +384,39 @@ pub async fn create_plan(
     principal_id: Uuid,
     input: CreatePlan,
 ) -> Result<PlanDetails, OperationsError> {
-    let input = validate_create_plan(input)?;
     let tx = db.begin().await?;
-    ensure_resources(&tx, tenant_id, &input.resource_ids).await?;
-    lock_resources(&tx, tenant_id, &input.resource_ids).await?;
-    ensure_action_allowed(&tx, tenant_id, &input.resource_ids, "operations:plan").await?;
+    let id = create_plan_in(&tx, tenant_id, principal_id, input, None).await?;
+    tx.commit().await?;
+    get_plan(db, tenant_id, id).await
+}
+
+/// Insert a typed Operations Plan into a caller-owned transaction. Reconciliation
+/// uses this to commit Plan creation and the Reconciliation link atomically.
+pub(crate) async fn create_plan_in(
+    tx: &sea_orm::DatabaseTransaction,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    input: CreatePlan,
+    reconciliation_binding: Option<(Uuid, JsonValue)>,
+) -> Result<Uuid, OperationsError> {
+    let input = validate_create_plan(input)?;
+    if reconciliation_binding
+        .as_ref()
+        .is_some_and(|(reconciliation_id, binding)| {
+            !binding.is_object()
+                || binding.get("reconciliation_id") != Some(&json!(reconciliation_id))
+        })
+    {
+        return Err(OperationsError::Invalid(
+            "Reconciliation Plan provenance must be an object bound to its Reconciliation",
+        ));
+    }
+    ensure_resources(tx, tenant_id, &input.resource_ids).await?;
+    lock_resources(tx, tenant_id, &input.resource_ids).await?;
+    ensure_action_allowed(tx, tenant_id, &input.resource_ids, "operations:plan").await?;
     let id = Uuid::new_v4();
     execute(
-        &tx,
+        tx,
         "INSERT INTO operation_plans \
          (id, tenant_id, title, operation, adapter_id, requested_by_principal_id, desired_state, adapter_authorizations) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -400,25 +427,48 @@ pub async fn create_plan(
         ],
     )
     .await?;
+    if let Some((reconciliation_id, binding)) = reconciliation_binding.as_ref() {
+        let binding_update = execute(
+            tx,
+            "UPDATE operation_plans SET reconciliation_id = $3, reconciliation_binding = $4 \
+             WHERE tenant_id = $1 AND id = $2 AND reconciliation_id IS NULL",
+            vec![
+                tenant_id.into(),
+                id.into(),
+                (*reconciliation_id).into(),
+                binding.clone().into(),
+            ],
+        )
+        .await?;
+        if binding_update.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "Reconciliation Plan provenance could not be attached exactly once",
+            ));
+        }
+    }
     for resource_id in &input.resource_ids {
         execute(
-            &tx,
+            tx,
             "INSERT INTO operation_plan_resources (tenant_id, plan_id, resource_id) VALUES ($1, $2, $3)",
             vec![tenant_id.into(), id.into(), (*resource_id).into()],
         )
         .await?;
     }
     auth::append_audit(
-        &tx,
+        tx,
         tenant_id,
         Some(principal_id),
         input.resource_ids.first().copied(),
         "operations.plan_created",
-        json!({ "plan_id": id, "operation": input.operation, "resources": input.resource_ids }),
+        json!({
+            "plan_id": id,
+            "operation": input.operation,
+            "resources": input.resource_ids,
+            "reconciliation_id": reconciliation_binding.as_ref().map(|(id, _)| *id),
+        }),
     )
     .await?;
-    tx.commit().await?;
-    get_plan(db, tenant_id, id).await
+    Ok(id)
 }
 
 pub async fn preview_plan(
@@ -729,11 +779,7 @@ pub async fn get_plan(
 ) -> Result<PlanDetails, OperationsError> {
     let plan: Option<OperationPlan> = fetch_one(
         db,
-        "SELECT id, tenant_id, title, operation, adapter_id, status, requested_by_principal_id, \
-                desired_state, adapter_authorizations, adapter_preview, capabilities, validation, impact, preconditions, \
-                plan_digest, risk_level, backup_supported, rollback_supported, \
-                management_connection_risk, approval_required, last_error, created_at, updated_at, expires_at \
-         FROM operation_plans WHERE tenant_id = $1 AND id = $2",
+        "SELECT * FROM operation_plans WHERE tenant_id = $1 AND id = $2",
         vec![tenant_id.into(), plan_id.into()],
     )
     .await?;
@@ -5116,7 +5162,7 @@ fn plan_digest(
     capabilities: &JsonValue,
     preconditions: &JsonValue,
 ) -> Result<String, OperationsError> {
-    let canonical = json!({
+    let mut canonical = json!({
         "plan_id": plan.id,
         "tenant_id": plan.tenant_id,
         "title": plan.title,
@@ -5129,6 +5175,9 @@ fn plan_digest(
         "capabilities": capabilities,
         "preconditions": preconditions,
     });
+    if let Some(binding) = plan.reconciliation_binding.as_ref() {
+        canonical["reconciliation_binding"] = binding.clone();
+    }
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|_| OperationsError::Invalid("could not canonicalize the Plan"))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))

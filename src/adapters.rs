@@ -916,7 +916,10 @@ impl DeviceAdapter for LinuxNativeAdapter {
         self.validate_target(request)?;
         let state = self.collect_state(&request.requested_capabilities).await?;
         Ok(AdapterResult {
-            data: normalize_linux_state(state),
+            data: normalize_linux_state_for_mtu_target(
+                state,
+                request.target.get("interface").and_then(Value::as_str),
+            ),
             metadata: json!({"adapter": self.id(), "protocol": "iproute2", "read_only": true}),
         })
     }
@@ -1935,6 +1938,37 @@ fn normalize_linux_state(raw: Value) -> Value {
         "bonds": bonds,
         "bridge_vlans": raw.get("bridge_vlans").cloned().unwrap_or_else(|| json!([])),
     })
+}
+
+/// Add the resource-level Desired State projection only when the Discovery
+/// Authorization selects exactly one interface. The canonical Drift field
+/// `/network/mtu` is sourced from that interface's normalized `/mtu` field;
+/// the full `/interfaces` array remains available as immutable evidence.
+fn normalize_linux_state_for_mtu_target(raw: Value, interface_name: Option<&str>) -> Value {
+    let mut normalized = normalize_linux_state(raw);
+    let Some(interface_name) = interface_name else {
+        return normalized;
+    };
+    let Some(interfaces) = normalized.get("interfaces").and_then(Value::as_array) else {
+        return normalized;
+    };
+    let mut matching = interfaces
+        .iter()
+        .filter(|interface| interface.get("name").and_then(Value::as_str) == Some(interface_name));
+    let Some(interface) = matching.next() else {
+        return normalized;
+    };
+    if matching.next().is_some() {
+        return normalized;
+    }
+    let Some(mtu) = interface.get("mtu").and_then(Value::as_u64) else {
+        return normalized;
+    };
+    if !normalized.get("network").is_some_and(Value::is_object) {
+        normalized["network"] = json!({});
+    }
+    normalized["network"]["mtu"] = json!(mtu);
+    normalized
 }
 
 fn supports_device_agent_rollback_action(action: Option<&str>) -> bool {
@@ -2992,8 +3026,8 @@ fn redact_output(output: &str, secrets: &[String]) -> String {
 mod tests {
     use super::{
         AdapterRequest, AnsibleRunner, ApplyAuthorization, CapabilitySet, DeviceAdapter,
-        LinuxNativeAdapter, normalize_linux_state, supports_device_agent_rollback_action,
-        valid_interface_name, verify_linux_desired_state,
+        LinuxNativeAdapter, normalize_linux_state, normalize_linux_state_for_mtu_target,
+        supports_device_agent_rollback_action, valid_interface_name, verify_linux_desired_state,
     };
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
@@ -3045,6 +3079,37 @@ mod tests {
             "192.0.2.2"
         );
         assert_eq!(normalized["routes"][0]["gateway"], "192.0.2.1");
+    }
+
+    #[test]
+    fn projects_canonical_network_mtu_only_from_one_authorized_named_interface() {
+        let raw = json!({"interfaces":[
+            {"ifname":"eth0","ifindex":2,"mtu":9000},
+            {"ifname":"br0","ifindex":3,"mtu":1500}
+        ]});
+        let selected = normalize_linux_state_for_mtu_target(raw.clone(), Some("br0"));
+        assert_eq!(selected.pointer("/network/mtu"), Some(&json!(1500)));
+        assert_eq!(selected.pointer("/interfaces/1/mtu"), Some(&json!(1500)));
+
+        let unselected = normalize_linux_state_for_mtu_target(raw.clone(), None);
+        assert!(unselected.pointer("/network/mtu").is_none());
+        let missing = normalize_linux_state_for_mtu_target(raw.clone(), Some("eno9"));
+        assert!(missing.pointer("/network/mtu").is_none());
+
+        let duplicate = normalize_linux_state_for_mtu_target(
+            json!({"interfaces":[
+                {"ifname":"eth0","ifindex":2,"mtu":9000},
+                {"ifname":"eth0","ifindex":3,"mtu":1500}
+            ]}),
+            Some("eth0"),
+        );
+        assert!(duplicate.pointer("/network/mtu").is_none());
+
+        let malformed = normalize_linux_state_for_mtu_target(
+            json!({"interfaces":[{"ifname":"eth0","ifindex":2,"mtu":"9000"}]}),
+            Some("eth0"),
+        );
+        assert!(malformed.pointer("/network/mtu").is_none());
     }
 
     #[test]

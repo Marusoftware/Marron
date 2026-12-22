@@ -244,7 +244,7 @@ struct AuthorizationEvidence<'a> {
 
 #[derive(Clone, Debug, Default)]
 pub struct ReconciliationLinks {
-    pub plan: Option<(Uuid, String)>,
+    pub plan: Option<(Uuid, Option<String>)>,
     pub work_plan_id: Option<Uuid>,
     pub work_plan_task_id: Option<Uuid>,
     pub job_id: Option<Uuid>,
@@ -564,6 +564,19 @@ pub async fn transition(
     db: &DatabaseConnection,
     command: ReconciliationTransitionCommand,
 ) -> Result<resource_reconciliation::Model, ReconciliationError> {
+    let transaction = db.begin().await?;
+    let updated = transition_in(&transaction, command).await?;
+    transaction.commit().await?;
+    Ok(updated)
+}
+
+/// Apply a compare-and-swap transition inside a caller-owned transaction.
+/// This lets Plan creation, Reconciliation linkage, history, Audit and Outbox
+/// records commit as one unit.
+pub(crate) async fn transition_in(
+    transaction: &DatabaseTransaction,
+    command: ReconciliationTransitionCommand,
+) -> Result<resource_reconciliation::Model, ReconciliationError> {
     let ReconciliationTransitionCommand {
         tenant_id,
         reconciliation_id,
@@ -590,11 +603,10 @@ pub async fn transition(
         .checked_add(1)
         .ok_or_else(|| ReconciliationError::Invalid("Reconciliation revision overflow".into()))?;
 
-    let transaction = db.begin().await?;
     let current = resource_reconciliation::Entity::find_by_id(reconciliation_id)
         .filter(resource_reconciliation::Column::TenantId.eq(tenant_id))
         .lock_exclusive()
-        .one(&transaction)
+        .one(transaction)
         .await?
         .ok_or(ReconciliationError::NotFound)?;
     if current.revision != expected_revision || current.status != expected_state.as_str() {
@@ -609,7 +621,7 @@ pub async fn transition(
     active.updated_at = Set(Utc::now());
     if let Some((plan_id, plan_digest)) = links.plan {
         active.plan_id = Set(Some(plan_id));
-        active.plan_digest = Set(Some(plan_digest));
+        active.plan_digest = Set(plan_digest);
     }
     if let Some(work_plan_id) = links.work_plan_id {
         active.work_plan_id = Set(Some(work_plan_id));
@@ -621,9 +633,7 @@ pub async fn transition(
         active.job_id = Set(Some(job_id));
     }
 
-    let updated = active.update(&transaction).await?;
-    transaction.commit().await?;
-    Ok(updated)
+    Ok(active.update(transaction).await?)
 }
 
 /// Stable idempotency fingerprint for one immutable Drift / Desired State /
