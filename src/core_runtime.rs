@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     adapters::AdapterRegistry, auth, config, device_discovery, httpapi, job_handlers, jobs,
-    maintenance, migration, operations, protection, vault, workplan_jobs,
+    maintenance, migration, operations, protection, reconciliation_worker, vault, workplan_jobs,
 };
 
 #[allow(dead_code)] // The test-only binary uses the explicit registration hook below.
@@ -100,6 +100,12 @@ where
         db.clone(),
         worker_shutdown_rx.clone(),
     ));
+    let reconciliation_worker = reconciliation_worker::ReconciliationWorker::new(
+        db.clone(),
+        reconciliation_worker::ReconciliationWorkerConfig::default(),
+    )?;
+    let reconciliation_worker_handle =
+        tokio::spawn(reconciliation_worker.run(worker_shutdown_rx.clone()));
 
     let listener = TcpListener::bind(config.listen_addr).await?;
     let address: SocketAddr = listener.local_addr()?;
@@ -125,6 +131,7 @@ where
     let _ = job_worker_handle.await;
     let _ = operation_recovery_handle.await;
     let _ = projection_worker_handle.await;
+    let _ = reconciliation_worker_handle.await;
     serve_result?;
     Ok(())
 }

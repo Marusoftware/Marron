@@ -1561,24 +1561,27 @@ pub async fn decide_drift(
         ));
     }
 
-    // Phase 3.3-A adds immutable evidence needed by Reconciliation intake.
-    // Atomic request/Drift updates, deduplication, and worker claiming remain
-    // a separate Phase 3.3-B increment.
+    // Phase 3.3-B: request evidence, the Drift decision, Audit and Outbox are
+    // committed together. The fingerprint deliberately excludes the caller so
+    // repeat decisions for the same captured evidence resolve to one request.
     if action == "plan" {
+        let transaction = db.begin().await?;
         let existing = drift_candidate::Entity::find_by_id(drift_id)
             .filter(drift_candidate::Column::TenantId.eq(tenant_id))
-            .one(db)
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or(DeviceDiscoveryError::NotFound)?;
-        if existing.status == "resolved" {
+        if !["pending", "plan_requested"].contains(&existing.status.as_str()) {
             return Err(DeviceDiscoveryError::Invalid(
-                "resolved drift cannot receive a decision".into(),
+                "only pending or already requested Drift can be planned".into(),
             ));
         }
         let desired = resource_desired_state::Entity::find()
             .filter(resource_desired_state::Column::TenantId.eq(tenant_id))
             .filter(resource_desired_state::Column::ResourceId.eq(existing.resource_id))
-            .one(db)
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or_else(|| {
                 DeviceDiscoveryError::Invalid(
@@ -1588,7 +1591,7 @@ pub async fn decide_drift(
         let observation = device_observation::Entity::find_by_id(existing.observation_id)
             .filter(device_observation::Column::TenantId.eq(tenant_id))
             .filter(device_observation::Column::ResourceId.eq(existing.resource_id))
-            .one(db)
+            .one(&transaction)
             .await?
             .ok_or(DeviceDiscoveryError::NotFound)?;
         if !observation.success {
@@ -1599,21 +1602,31 @@ pub async fn decide_drift(
         let snapshot = device_snapshot::Entity::find_by_id(existing.snapshot_id)
             .filter(device_snapshot::Column::TenantId.eq(tenant_id))
             .filter(device_snapshot::Column::ResourceId.eq(existing.resource_id))
-            .one(db)
+            .one(&transaction)
             .await?
             .ok_or(DeviceDiscoveryError::NotFound)?;
-        if snapshot.observation_id != observation.id {
+        if snapshot.observation_id != observation.id
+            || snapshot.normalized_data != observation.normalized_data
+        {
             return Err(DeviceDiscoveryError::Invalid(
-                "Drift Snapshot no longer matches its source Observation".into(),
+                "Drift Snapshot does not match its immutable source Observation".into(),
             ));
         }
         let authorization =
             discovery_authorization::Entity::find_by_id(observation.authorization_id)
                 .filter(discovery_authorization::Column::TenantId.eq(tenant_id))
                 .filter(discovery_authorization::Column::ResourceId.eq(existing.resource_id))
-                .one(db)
+                .one(&transaction)
                 .await?
                 .ok_or(DeviceDiscoveryError::NotFound)?;
+        if !authorization.enabled
+            || !authorization.read_allowed
+            || !authorization.config_change_allowed
+        {
+            return Err(DeviceDiscoveryError::Invalid(
+                "plan requests require an enabled Authorization permitting reads and configuration changes".into(),
+            ));
+        }
         let authorization_fingerprint =
             crate::reconciliation::authorization_fingerprint(&authorization)
                 .map_err(|error| DeviceDiscoveryError::Invalid(error.to_string()))?;
@@ -1635,28 +1648,109 @@ pub async fn decide_drift(
             "discovery_authorization_id": authorization.id,
             "authorization_fingerprint": authorization_fingerprint,
         });
+        let fingerprint = crate::reconciliation::request_fingerprint(tenant_id, &request_payload)
+            .map_err(|error| DeviceDiscoveryError::Invalid(error.to_string()))?;
+
+        let existing_request = device_plan_request::Entity::find()
+            .filter(device_plan_request::Column::TenantId.eq(tenant_id))
+            .filter(device_plan_request::Column::RequestFingerprint.eq(Some(fingerprint.clone())))
+            .one(&transaction)
+            .await?;
+        if let Some(request) = existing_request {
+            if existing.status != "plan_requested" {
+                let mut active: drift_candidate::ActiveModel = existing.into();
+                active.status = Set("plan_requested".into());
+                active.decision_by_principal_id = Set(Some(principal_id));
+                active.decided_at = Set(Some(now));
+                active.note = Set(note);
+                active.update(&transaction).await?;
+            }
+            transaction.commit().await?;
+            return Ok(json!({
+                "drift_id": drift_id,
+                "action": action,
+                "request_id": request.id,
+                "request_fingerprint": fingerprint,
+                "deduplicated": true
+            }));
+        }
+
+        if existing.status == "plan_requested" {
+            return Err(DeviceDiscoveryError::Invalid(
+                "Drift already has a plan request with different source evidence; refresh Discovery and review the new Drift".into(),
+            ));
+        }
+        let request_id = Uuid::new_v4();
         let request = device_plan_request::ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(request_id),
             tenant_id: Set(tenant_id),
             resource_id: Set(existing.resource_id),
             drift_candidate_id: Set(existing.id),
             requested_by_principal_id: Set(principal_id),
-            request_payload: Set(request_payload),
+            request_payload: Set(request_payload.clone()),
+            request_fingerprint: Set(Some(fingerprint.clone())),
             status: Set("pending".into()),
+            claim_owner: Set(None),
+            lease_until: Set(None),
+            claim_generation: Set(0),
+            claimed_at: Set(None),
+            completed_at: Set(None),
+            resource_reconciliation_id: Set(None),
+            result_code: Set(None),
+            result_message: Set(None),
             created_at: Set(now),
+            updated_at: Set(now),
         }
-        .insert(db)
+        .insert(&transaction)
         .await?;
         let mut active: drift_candidate::ActiveModel = existing.into();
         active.status = Set("plan_requested".into());
         active.decision_by_principal_id = Set(Some(principal_id));
         active.decided_at = Set(Some(now));
         active.note = Set(note);
-        let updated = active.update(db).await?;
+        active.update(&transaction).await?;
+
+        let event_payload = json!({
+            "request_id": request.id,
+            "tenant_id": tenant_id,
+            "resource_id": request.resource_id,
+            "drift_candidate_id": drift_id,
+            "request_fingerprint": fingerprint,
+            "status": "pending"
+        });
+        crate::auth::append_audit(
+            &transaction,
+            tenant_id,
+            Some(principal_id),
+            Some(request.resource_id),
+            "device_plan_request.created",
+            event_payload.clone(),
+        )
+        .await?;
+        crate::jobs::append_outbox_event(
+            &transaction,
+            tenant_id,
+            &format!("device-plan-request:{}:created", request.id),
+            "device_plan_request.created",
+            "device_plan_request",
+            request.id,
+            event_payload,
+        )
+        .await
+        .map_err(|error| DeviceDiscoveryError::Invalid(error.to_string()))?;
+        transaction.commit().await?;
         return Ok(json!({
-            "drift": DriftCandidate::from(updated),
+            "drift": DriftCandidate::from(
+                drift_candidate::Entity::find_by_id(drift_id)
+                    .filter(drift_candidate::Column::TenantId.eq(tenant_id))
+                    .one(db)
+                    .await?
+                    .ok_or(DeviceDiscoveryError::NotFound)?
+            ),
             "action": action,
-            "request_id": request.id
+            "request_id": request.id,
+            "request_fingerprint": fingerprint,
+            "deduplicated": false
         }));
     }
 

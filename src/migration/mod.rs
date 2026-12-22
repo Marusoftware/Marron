@@ -23,6 +23,7 @@ pub mod m20261207_000022_resource_execution_ownership;
 pub mod m20261207_000023_job_operations_handoff;
 pub mod m20261213_000024_operation_device_commands;
 pub mod m20261221_000025_phase3_3_a_reconciliation;
+pub mod m20261222_000026_phase3_3_b_request_intake_worker;
 
 use sea_orm_migration::prelude::*;
 
@@ -57,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261207_000023_job_operations_handoff::Migration),
             Box::new(m20261213_000024_operation_device_commands::Migration),
             Box::new(m20261221_000025_phase3_3_a_reconciliation::Migration),
+            Box::new(m20261222_000026_phase3_3_b_request_intake_worker::Migration),
         ]
     }
 }
