@@ -246,9 +246,16 @@ fn validate_plan_details(
     });
     let digest_matches = details.plan.plan_digest.as_deref() == Some(input.plan_digest.as_str());
     let approval_matches = details.approvals.iter().any(|approval| {
-        approval.decision == "approved"
+        approval.currently_valid
+            && approval.decision == "approved"
             && approval.plan_digest == input.plan_digest
             && approval.approver_principal_id != requester_id
+            && Some(approval.preview_id) == details.plan.preview_id
+            && approval.preview_revision == details.plan.preview_revision
+            && details
+                .plan
+                .expires_at
+                .is_some_and(|preview_expiry| approval.expires_at <= preview_expiry)
     });
 
     if details.plan.tenant_id != tenant_id
@@ -263,10 +270,6 @@ fn validate_plan_details(
         || !approval_matches
         || !details.plan.backup_supported
         || !details.plan.rollback_supported
-        || details
-            .plan
-            .expires_at
-            .is_some_and(|expiry| expiry <= chrono::Utc::now())
         || details.plan.validation.as_array().is_none_or(|checks| {
             checks.is_empty()
                 || checks

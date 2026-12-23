@@ -1057,8 +1057,14 @@ async fn resolve_linked_job_operation_in(
             let current_digest = plan.plan_digest.as_deref().unwrap_or_default();
             let approval: Option<Exists> = fetch_one(
                 transaction,
-                "SELECT EXISTS(SELECT 1 FROM operation_approvals WHERE tenant_id=$1 AND plan_id=$2 \
-                   AND plan_digest=$3 AND decision='approved' AND approver_principal_id <> ( \
+                "SELECT EXISTS(SELECT 1 FROM operation_approvals approval WHERE approval.tenant_id=$1 AND approval.plan_id=$2 \
+                   AND approval.plan_digest=$3 AND approval.decision='approved' AND approval.invalidated_at IS NULL \
+                   AND approval.preview_id=(SELECT preview_id FROM operation_plans WHERE tenant_id=$1 AND id=$2) \
+                   AND approval.preview_revision=(SELECT preview_revision FROM operation_plans WHERE tenant_id=$1 AND id=$2) \
+                   AND approval.expires_at>clock_timestamp() \
+                   AND approval.expires_at<=(SELECT expires_at FROM operation_plans WHERE tenant_id=$1 AND id=$2) \
+                   AND (SELECT expires_at FROM operation_plans WHERE tenant_id=$1 AND id=$2)>clock_timestamp() \
+                   AND approval.approver_principal_id <> ( \
                      SELECT requested_by_principal_id FROM work_plan_task_jobs WHERE tenant_id=$1 AND job_id=$4)) AS exists",
                 vec![tenant_id.into(), run.plan_id.into(), current_digest.to_owned().into(), job_id.into()],
             ).await?;

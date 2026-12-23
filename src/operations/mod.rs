@@ -12,7 +12,8 @@ use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, Statement, TransactionTrait, Value,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -21,7 +22,15 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::{adapters::DeviceCommandFence, auth, operations::adapter::*};
+use crate::{
+    adapters::DeviceCommandFence,
+    auth,
+    entities::{
+        device_observation, device_snapshot, discovery_authorization, resource_desired_state,
+        resource_reconciliation,
+    },
+    operations::adapter::*,
+};
 
 const MAX_PLAN_RESOURCES: usize = 100;
 const MAX_PLAN_STEPS: usize = 500;
@@ -123,6 +132,8 @@ pub struct OperationPlan {
     pub impact: JsonValue,
     pub preconditions: JsonValue,
     pub plan_digest: Option<String>,
+    pub preview_id: Option<Uuid>,
+    pub preview_revision: i64,
     pub risk_level: String,
     pub backup_supported: bool,
     pub rollback_supported: bool,
@@ -155,6 +166,12 @@ pub struct PlanApproval {
     pub id: Uuid,
     pub approver_principal_id: Uuid,
     pub plan_digest: String,
+    pub preview_id: Uuid,
+    pub preview_revision: i64,
+    pub expires_at: DateTime<Utc>,
+    pub invalidated_at: Option<DateTime<Utc>>,
+    pub invalidation_reason: Option<String>,
+    pub currently_valid: bool,
     pub decision: String,
     pub comment: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -479,6 +496,7 @@ pub async fn preview_plan(
     plan_id: Uuid,
 ) -> Result<PlanDetails, OperationsError> {
     let details = get_plan(db, tenant_id, plan_id).await?;
+    validate_reconciliation_mtu_evidence(db, &details).await?;
     let authorization_ids: BTreeMap<Uuid, Uuid> =
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
@@ -625,7 +643,8 @@ pub async fn preview_plan(
             .steps
             .iter()
             .any(|step| step.management_connection_risk);
-    let approval_required = matches!(adapter_plan.risk_level.as_str(), "high" | "critical")
+    let approval_required = details.plan.reconciliation_id.is_some()
+        || matches!(adapter_plan.risk_level.as_str(), "high" | "critical")
         || !backup_supported
         || !rollback_supported
         || management_connection_risk;
@@ -641,19 +660,10 @@ pub async fn preview_plan(
         .map_err(|_| OperationsError::Invalid("could not serialize validation results"))?;
     let impact = serde_json::to_value(&adapter_plan.impact)
         .map_err(|_| OperationsError::Invalid("could not serialize impact analysis"))?;
-    let digest = plan_digest(
-        &details.plan,
-        &details.resource_ids,
-        &adapter_preview,
-        &capabilities,
-        &preconditions,
-    )?;
-    let digest = digest.to_lowercase();
-
     let tx = db.begin().await?;
     let update_guard: Option<PlanUpdateGuard> = fetch_one(
         &tx,
-        "SELECT status, plan_digest FROM operation_plans \
+        "SELECT status, plan_digest, preview_revision FROM operation_plans \
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
         vec![tenant_id.into(), plan_id.into()],
     )
@@ -679,6 +689,17 @@ pub async fn preview_plan(
     }
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
     ensure_action_allowed(&tx, tenant_id, &details.resource_ids, "operations:preview").await?;
+    validate_reconciliation_mtu_evidence(&tx, &details).await?;
+    if details.plan.reconciliation_id.is_some() {
+        authorize_human_principal(
+            &tx,
+            tenant_id,
+            principal_id,
+            "operations:plan",
+            &details.resource_ids,
+        )
+        .await?;
+    }
     let committed_authorization_snapshot = authorization_target_snapshot(
         &tx,
         tenant_id,
@@ -693,6 +714,45 @@ pub async fn preview_plan(
             "a Discovery authorization changed while Preview was being committed; request a fresh Preview",
         ));
     }
+    let preview_id = Uuid::new_v4();
+    let preview_revision = update_guard
+        .preview_revision
+        .checked_add(1)
+        .ok_or(OperationsError::Conflict("Preview revision overflow"))?;
+    let expiry: PreviewExpiry = fetch_one(
+        &tx,
+        "SELECT clock_timestamp() + interval '30 minutes' AS expires_at",
+        vec![],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "could not establish Preview expiry",
+    ))?;
+    let mut digest_plan = details.plan.clone();
+    digest_plan.preview_id = Some(preview_id);
+    digest_plan.preview_revision = preview_revision;
+    digest_plan.expires_at = Some(expiry.expires_at);
+    let digest = plan_digest(
+        &digest_plan,
+        &details.resource_ids,
+        &adapter_preview,
+        &capabilities,
+        &preconditions,
+    )?
+    .to_lowercase();
+    invalidate_plan_approvals_in(
+        &tx,
+        tenant_id,
+        plan_id,
+        ApprovalInvalidation {
+            actor_principal_id: Some(principal_id),
+            resource_id: details.resource_ids.first().copied(),
+            reason: "preview_refreshed",
+            replacement_preview_id: Some(preview_id),
+            replacement_preview_revision: preview_revision,
+        },
+    )
+    .await?;
     execute(
         &tx,
         "DELETE FROM operation_plan_steps WHERE tenant_id = $1 AND plan_id = $2",
@@ -732,13 +792,27 @@ pub async fn preview_plan(
         "UPDATE operation_plans SET status = $3, adapter_preview = $4, capabilities = $5, \
          validation = $6, impact = $7, preconditions = $8, plan_digest = $9, risk_level = $10, \
          backup_supported = $11, rollback_supported = $12, management_connection_risk = $13, \
-         approval_required = $14, last_error = NULL, expires_at = now() + interval '30 minutes', updated_at = now() \
+         approval_required = $14, preview_id = $15, preview_revision = $16, \
+         last_error = NULL, expires_at = $17, updated_at = clock_timestamp() \
          WHERE tenant_id = $1 AND id = $2",
         vec![
-            tenant_id.into(), plan_id.into(), status.into(), adapter_preview.into(), capabilities.into(),
-            validation.into(), impact.into(), preconditions.into(), digest.clone().into(),
-            adapter_plan.risk_level.clone().into(), backup_supported.into(), rollback_supported.into(),
-            management_connection_risk.into(), approval_required.into(),
+            tenant_id.into(),
+            plan_id.into(),
+            status.into(),
+            adapter_preview.into(),
+            capabilities.into(),
+            validation.into(),
+            impact.into(),
+            preconditions.into(),
+            digest.clone().into(),
+            adapter_plan.risk_level.clone().into(),
+            backup_supported.into(),
+            rollback_supported.into(),
+            management_connection_risk.into(),
+            approval_required.into(),
+            preview_id.into(),
+            preview_revision.into(),
+            expiry.expires_at.into(),
         ],
     )
     .await?;
@@ -748,9 +822,34 @@ pub async fn preview_plan(
         Some(principal_id),
         details.resource_ids.first().copied(),
         "operations.plan_previewed",
-        json!({ "plan_id": plan_id, "plan_digest": digest, "risk_level": adapter_plan.risk_level }),
+        json!({
+            "plan_id": plan_id,
+            "plan_digest": digest,
+            "preview_id": preview_id,
+            "preview_revision": preview_revision,
+            "expires_at": expiry.expires_at,
+            "risk_level": adapter_plan.risk_level,
+        }),
     )
     .await?;
+    crate::jobs::append_outbox_event(
+        &tx,
+        tenant_id,
+        &format!("operation-plan:{plan_id}:preview:{preview_id}:{preview_revision}"),
+        "operations.plan_previewed",
+        "operation_plan",
+        plan_id,
+        json!({
+            "plan_id": plan_id,
+            "plan_digest": digest,
+            "preview_id": preview_id,
+            "preview_revision": preview_revision,
+            "expires_at": expiry.expires_at,
+            "approval_required": approval_required,
+        }),
+    )
+    .await
+    .map_err(|_| OperationsError::Conflict("could not persist Preview Outbox event"))?;
     tx.commit().await?;
     get_plan(db, tenant_id, plan_id).await
 }
@@ -807,8 +906,21 @@ pub async fn get_plan(
     .await?;
     let approvals = fetch_all(
         db,
-        "SELECT id, approver_principal_id, plan_digest, decision, comment, created_at \
-         FROM operation_approvals WHERE tenant_id = $1 AND plan_id = $2 ORDER BY created_at, id",
+        "SELECT approval.id, approval.approver_principal_id, approval.plan_digest, \
+                approval.preview_id, approval.preview_revision, approval.expires_at, \
+                approval.invalidated_at, approval.invalidation_reason, approval.decision, \
+                approval.comment, approval.created_at, \
+                (approval.decision = 'approved' AND approval.invalidated_at IS NULL \
+                 AND approval.expires_at > clock_timestamp() \
+                 AND plan.expires_at > clock_timestamp() \
+                 AND approval.expires_at <= plan.expires_at \
+                 AND approval.preview_id = plan.preview_id \
+                 AND approval.preview_revision = plan.preview_revision \
+                 AND approval.plan_digest = plan.plan_digest) AS currently_valid \
+         FROM operation_approvals approval JOIN operation_plans plan \
+           ON plan.tenant_id = approval.tenant_id AND plan.id = approval.plan_id \
+         WHERE approval.tenant_id = $1 AND approval.plan_id = $2 \
+         ORDER BY approval.created_at, approval.id",
         vec![tenant_id.into(), plan_id.into()],
     )
     .await?;
@@ -859,7 +971,7 @@ pub async fn approve_plan(
     let tx = db.begin().await?;
     let plan: Option<ApprovalPlan> = fetch_one(
         &tx,
-        "SELECT requested_by_principal_id, plan_digest, status, approval_required \
+        "SELECT requested_by_principal_id, plan_digest, preview_id, preview_revision, expires_at, status, approval_required \
          FROM operation_plans WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
         vec![tenant_id.into(), plan_id.into()],
     )
@@ -870,6 +982,23 @@ pub async fn approve_plan(
     if plan.plan_digest.as_deref() != Some(digest.as_str()) {
         return Err(OperationsError::Conflict(
             "the approval is for an outdated plan preview",
+        ));
+    }
+    let Some(preview_id) = plan.preview_id else {
+        return Err(OperationsError::Conflict(
+            "the Plan has no current Preview identity",
+        ));
+    };
+    let expiry_valid: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT (expires_at IS NOT NULL AND expires_at>clock_timestamp()) AS exists \
+         FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(), plan_id.into()],
+    )
+    .await?;
+    if !expiry_valid.is_some_and(|row| row.exists) {
+        return Err(OperationsError::Conflict(
+            "the Plan Preview expired; generate a new Preview before approval",
         ));
     }
     if !plan.approval_required {
@@ -899,16 +1028,64 @@ pub async fn approve_plan(
             "the plan creator cannot approve their own plan",
         ));
     }
+    let details = get_plan(&tx, tenant_id, plan_id).await?;
+    let calculated_digest = plan_digest(
+        &details.plan,
+        &details.resource_ids,
+        &details.plan.adapter_preview,
+        &details.plan.capabilities,
+        &details.plan.preconditions,
+    )?;
+    if calculated_digest != digest
+        || details.plan.preview_id != Some(preview_id)
+        || details.plan.preview_revision != plan.preview_revision
+    {
+        return Err(OperationsError::Conflict(
+            "the Plan content or Preview identity changed before approval",
+        ));
+    }
+    if details.plan.reconciliation_id.is_some() {
+        validate_reconciliation_mtu_evidence(&tx, &details).await?;
+        let mut principal_ids = [principal_id, plan.requested_by_principal_id];
+        principal_ids.sort_unstable();
+        for subject_id in principal_ids {
+            auth::lock_policy_subject_for_execution(&tx, tenant_id, subject_id).await?;
+        }
+        authorize_human_principal_without_relocking(
+            &tx,
+            tenant_id,
+            principal_id,
+            &["operations:approve"],
+            &approval_resource_ids,
+        )
+        .await?;
+        authorize_human_principal_without_relocking(
+            &tx,
+            tenant_id,
+            plan.requested_by_principal_id,
+            &["operations:plan"],
+            &approval_resource_ids,
+        )
+        .await?;
+    }
+    let approval_id = Uuid::new_v4();
+    let approval_expiry = plan.expires_at.ok_or(OperationsError::Conflict(
+        "the Plan Preview is missing its expiry",
+    ))?;
     execute(
         &tx,
         "INSERT INTO operation_approvals \
-         (tenant_id, plan_id, approver_principal_id, plan_digest, decision, comment) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         (id, tenant_id, plan_id, approver_principal_id, plan_digest, preview_id, preview_revision, expires_at, decision, comment) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         vec![
+            approval_id.into(),
             tenant_id.into(),
             plan_id.into(),
             principal_id.into(),
             digest.clone().into(),
+            preview_id.into(),
+            plan.preview_revision.into(),
+            approval_expiry.into(),
             decision.clone().into(),
             comment.clone().into(),
         ],
@@ -931,9 +1108,34 @@ pub async fn approve_plan(
         Some(principal_id),
         None,
         "operations.plan_approval_recorded",
-        json!({ "plan_id": plan_id, "decision": decision, "plan_digest": digest }),
+        json!({
+            "plan_id": plan_id,
+            "approval_id": approval_id,
+            "decision": decision,
+            "plan_digest": digest,
+            "preview_id": preview_id,
+            "preview_revision": plan.preview_revision,
+            "expires_at": approval_expiry,
+        }),
     )
     .await?;
+    crate::jobs::append_outbox_event(
+        &tx,
+        tenant_id,
+        &format!("operation-plan:{plan_id}:approval:{approval_id}"),
+        "operations.plan_approval_recorded",
+        "operation_plan",
+        plan_id,
+        json!({
+            "plan_id": plan_id,
+            "approval_id": approval_id,
+            "decision": decision,
+            "preview_id": preview_id,
+            "preview_revision": plan.preview_revision,
+        }),
+    )
+    .await
+    .map_err(|_| OperationsError::Conflict("could not persist Approval Outbox event"))?;
     tx.commit().await?;
     get_plan(db, tenant_id, plan_id).await
 }
@@ -942,6 +1144,9 @@ pub async fn approve_plan(
 struct ApprovalPlan {
     requested_by_principal_id: Uuid,
     plan_digest: Option<String>,
+    preview_id: Option<Uuid>,
+    preview_revision: i64,
+    expires_at: Option<DateTime<Utc>>,
     status: String,
     approval_required: bool,
 }
@@ -950,6 +1155,12 @@ struct ApprovalPlan {
 struct PlanUpdateGuard {
     status: String,
     plan_digest: Option<String>,
+    preview_revision: i64,
+}
+
+#[derive(FromQueryResult)]
+struct PreviewExpiry {
+    expires_at: DateTime<Utc>,
 }
 
 #[derive(FromQueryResult)]
@@ -965,6 +1176,587 @@ struct AuthorizationTargetRow {
 struct AuthorizationTargetSnapshot {
     targets: BTreeMap<Uuid, JsonValue>,
     fingerprints: BTreeMap<Uuid, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconciliationMtuBinding {
+    reconciliation_id: Uuid,
+    reconciliation_revision: i64,
+    desired_state_id: Uuid,
+    desired_state_version: i64,
+    desired_state_digest: String,
+    source_drift_id: Uuid,
+    source_path: String,
+    source_desired_value: JsonValue,
+    source_observed_value: JsonValue,
+    source_observation_id: Uuid,
+    source_snapshot_id: Uuid,
+    source_observation_json_pointer: String,
+    current_observation_id: Uuid,
+    current_snapshot_id: Uuid,
+    current_observation_json_pointer: String,
+    authorization_id: Uuid,
+    authorization_fingerprint: String,
+    authorization_revision: DateTime<Utc>,
+    interface_id: Uuid,
+    interface_name: String,
+}
+
+#[derive(FromQueryResult)]
+struct DriftMtuEvidence {
+    observation_id: Uuid,
+    snapshot_id: Uuid,
+    path: String,
+    desired_value: Option<JsonValue>,
+    observed_value: Option<JsonValue>,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryMtuInterface {
+    id: Uuid,
+    resource_id: Uuid,
+    name: String,
+}
+
+#[derive(FromQueryResult)]
+struct PrincipalAuthority {
+    kind: String,
+    is_system_admin: bool,
+    disabled: bool,
+}
+
+/// Recheck every immutable 3.3-C source and current-state link used by a
+/// Reconciliation MTU Plan. Callers run this once before adapter preview and
+/// again while holding the Plan / Resource transaction locks before commit.
+async fn validate_reconciliation_mtu_evidence(
+    db: &impl ConnectionTrait,
+    details: &PlanDetails,
+) -> Result<(), OperationsError> {
+    let Some(reconciliation_id) = details.plan.reconciliation_id else {
+        if details.plan.reconciliation_binding.is_some() {
+            return Err(OperationsError::Conflict(
+                "Plan has Reconciliation provenance without a Reconciliation identity",
+            ));
+        }
+        return Ok(());
+    };
+    let binding: ReconciliationMtuBinding =
+        serde_json::from_value(details.plan.reconciliation_binding.clone().ok_or(
+            OperationsError::Conflict("Reconciliation Plan is missing immutable source evidence"),
+        )?)
+        .map_err(|_| {
+            OperationsError::Conflict("Reconciliation Plan source evidence is malformed")
+        })?;
+    if binding.reconciliation_id != reconciliation_id
+        || details.plan.operation != "configure-interface"
+        || details.plan.adapter_id != "linux-native"
+        || details.resource_ids.len() != 1
+        || details
+            .plan
+            .desired_state
+            .as_object()
+            .is_none_or(|object| object.len() != 3)
+        || details
+            .plan
+            .desired_state
+            .get("action")
+            .and_then(JsonValue::as_str)
+            != Some("set_mtu")
+        || details
+            .plan
+            .desired_state
+            .get("interface")
+            .and_then(JsonValue::as_str)
+            != Some(binding.interface_name.as_str())
+        || details
+            .plan
+            .desired_state
+            .get("mtu")
+            .and_then(JsonValue::as_u64)
+            .is_none_or(|mtu| !(576..=65_535).contains(&mtu))
+    {
+        return Err(OperationsError::Conflict(
+            "Reconciliation Preview is outside the single Linux MTU operation contract",
+        ));
+    }
+
+    let reconciliation = resource_reconciliation::Entity::find_by_id(reconciliation_id)
+        .filter(resource_reconciliation::Column::TenantId.eq(details.plan.tenant_id))
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "the source Reconciliation no longer exists",
+        ))?;
+    let resource_id = details.resource_ids[0];
+    if reconciliation.resource_id != resource_id
+        || reconciliation.plan_id != Some(details.plan.id)
+        || reconciliation.status != "plan_ready"
+        || reconciliation.revision != binding.reconciliation_revision
+        || reconciliation.desired_state_id != binding.desired_state_id
+        || reconciliation.desired_state_version != binding.desired_state_version
+        || reconciliation.desired_state_digest != binding.desired_state_digest
+        || reconciliation.drift_candidate_id != binding.source_drift_id
+        || reconciliation.source_path != binding.source_path
+        || reconciliation.desired_value != binding.source_desired_value
+        || reconciliation.observed_value != binding.source_observed_value
+        || reconciliation.source_observation_id != binding.source_observation_id
+        || reconciliation.source_snapshot_id != binding.source_snapshot_id
+        || reconciliation.discovery_authorization_id != binding.authorization_id
+        || reconciliation.authorization_fingerprint != binding.authorization_fingerprint
+        || binding.source_path != "/network/mtu"
+    {
+        return Err(OperationsError::Conflict(
+            "Reconciliation revision or immutable source evidence changed after Plan creation",
+        ));
+    }
+
+    let desired = resource_desired_state::Entity::find_by_id(binding.desired_state_id)
+        .filter(resource_desired_state::Column::TenantId.eq(details.plan.tenant_id))
+        .filter(resource_desired_state::Column::ResourceId.eq(resource_id))
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "the Plan Desired State no longer exists",
+        ))?;
+    let desired_digest = crate::reconciliation::digest_json(&desired.state)
+        .map_err(|_| OperationsError::Conflict("the current Desired State cannot be digested"))?;
+    if desired.id != binding.desired_state_id
+        || desired.version != binding.desired_state_version
+        || desired_digest != binding.desired_state_digest
+        || desired.state != reconciliation.desired_state_snapshot
+        || desired.state.pointer(&binding.source_path) != Some(&binding.source_desired_value)
+        || details
+            .plan
+            .desired_state
+            .get("mtu")
+            .and_then(JsonValue::as_u64)
+            != binding.source_desired_value.as_u64()
+    {
+        return Err(OperationsError::Conflict(
+            "Desired State version or canonical digest changed after Plan creation",
+        ));
+    }
+
+    let authorization = discovery_authorization::Entity::find_by_id(binding.authorization_id)
+        .filter(discovery_authorization::Column::TenantId.eq(details.plan.tenant_id))
+        .filter(discovery_authorization::Column::ResourceId.eq(resource_id))
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "the source Discovery Authorization no longer exists",
+        ))?;
+    let authorization_fingerprint =
+        crate::reconciliation::authorization_fingerprint(&authorization).map_err(|_| {
+            OperationsError::Conflict("the current Authorization cannot be fingerprinted")
+        })?;
+    if !authorization.enabled
+        || !authorization.read_allowed
+        || !authorization.config_change_allowed
+        || authorization.adapter_id != "linux-native"
+        || authorization.updated_at != binding.authorization_revision
+        || authorization_fingerprint != binding.authorization_fingerprint
+        || authorization
+            .target
+            .get("interface")
+            .and_then(JsonValue::as_str)
+            != Some(binding.interface_name.as_str())
+        || authorization.target.get("tenant_id") != Some(&json!(details.plan.tenant_id))
+        || authorization.target.get("resource_id") != Some(&json!(resource_id))
+    {
+        return Err(OperationsError::Conflict(
+            "Discovery Authorization permission, target, identity, or revision changed",
+        ));
+    }
+
+    let drift: Option<DriftMtuEvidence> = fetch_one(
+        db,
+        "SELECT observation_id, snapshot_id, path, desired_value, observed_value \
+         FROM drift_candidates WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE",
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            binding.source_drift_id.into(),
+        ],
+    )
+    .await?;
+    let drift = drift.ok_or(OperationsError::Conflict(
+        "the source Drift Candidate no longer exists",
+    ))?;
+    if drift.observation_id != binding.source_observation_id
+        || drift.snapshot_id != binding.source_snapshot_id
+        || drift.path != binding.source_path
+        || drift.desired_value.as_ref() != Some(&binding.source_desired_value)
+        || drift.observed_value.as_ref() != Some(&binding.source_observed_value)
+    {
+        return Err(OperationsError::Conflict(
+            "Drift Candidate source identity or values changed after Plan creation",
+        ));
+    }
+
+    let source_observation = device_observation::Entity::find_by_id(binding.source_observation_id)
+        .filter(device_observation::Column::TenantId.eq(details.plan.tenant_id))
+        .filter(device_observation::Column::ResourceId.eq(resource_id))
+        .one(db)
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "the source Observation is missing",
+        ))?;
+    let current_observation =
+        device_observation::Entity::find_by_id(binding.current_observation_id)
+            .filter(device_observation::Column::TenantId.eq(details.plan.tenant_id))
+            .filter(device_observation::Column::ResourceId.eq(resource_id))
+            .one(db)
+            .await?
+            .ok_or(OperationsError::Conflict(
+                "the Plan-generation Observation is missing",
+            ))?;
+    if !source_observation.success
+        || !current_observation.success
+        || source_observation.authorization_id != binding.authorization_id
+        || current_observation.authorization_id != binding.authorization_id
+        || source_observation.adapter_id != "linux-native"
+        || current_observation.adapter_id != "linux-native"
+    {
+        return Err(OperationsError::Conflict(
+            "source or Plan-generation Observation is no longer valid",
+        ));
+    }
+    let source_snapshot = device_snapshot::Entity::find()
+        .filter(device_snapshot::Column::TenantId.eq(details.plan.tenant_id))
+        .filter(device_snapshot::Column::ResourceId.eq(resource_id))
+        .filter(device_snapshot::Column::ObservationId.eq(binding.source_observation_id))
+        .filter(device_snapshot::Column::Id.eq(binding.source_snapshot_id))
+        .one(db)
+        .await?
+        .ok_or(OperationsError::Conflict("the source Snapshot is missing"))?;
+    let current_snapshot = device_snapshot::Entity::find()
+        .filter(device_snapshot::Column::TenantId.eq(details.plan.tenant_id))
+        .filter(device_snapshot::Column::ResourceId.eq(resource_id))
+        .filter(device_snapshot::Column::ObservationId.eq(binding.current_observation_id))
+        .filter(device_snapshot::Column::Id.eq(binding.current_snapshot_id))
+        .one(db)
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "the Plan-generation Snapshot is missing",
+        ))?;
+    if source_snapshot.normalized_data != source_observation.normalized_data
+        || current_snapshot.normalized_data != current_observation.normalized_data
+        || source_observation
+            .normalized_data
+            .pointer(&binding.source_observation_json_pointer)
+            != Some(&binding.source_observed_value)
+        || source_observation.normalized_data.pointer("/network/mtu")
+            != Some(&binding.source_observed_value)
+        || current_observation
+            .normalized_data
+            .pointer(&binding.current_observation_json_pointer)
+            != Some(&binding.source_observed_value)
+        || current_observation.normalized_data.pointer("/network/mtu")
+            != Some(&binding.source_observed_value)
+    {
+        return Err(OperationsError::Conflict(
+            "Observation or Snapshot contents no longer match the immutable MTU evidence",
+        ));
+    }
+
+    let latest_observation = device_observation::Entity::find()
+        .filter(device_observation::Column::TenantId.eq(details.plan.tenant_id))
+        .filter(device_observation::Column::ResourceId.eq(resource_id))
+        .order_by_desc(device_observation::Column::ObservedAt)
+        .order_by_desc(device_observation::Column::ReceivedAt)
+        .order_by_desc(device_observation::Column::Id)
+        .one(db)
+        .await?;
+    if latest_observation.as_ref().map(|item| item.id) != Some(binding.current_observation_id) {
+        return Err(OperationsError::Conflict(
+            "a newer Observation superseded the Plan-generation evidence",
+        ));
+    }
+
+    let interface: Option<InventoryMtuInterface> = fetch_one(
+        db,
+        "SELECT id, resource_id, name FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE",
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            binding.interface_id.into(),
+        ],
+    )
+    .await?;
+    let interface = interface.ok_or(OperationsError::Conflict(
+        "the bound Inventory Interface no longer exists",
+    ))?;
+    if interface.id != binding.interface_id
+        || interface.resource_id != resource_id
+        || interface.name != binding.interface_name
+    {
+        return Err(OperationsError::Conflict(
+            "Inventory Interface identity or name changed after Plan creation",
+        ));
+    }
+    Ok(())
+}
+
+async fn authorize_human_principal(
+    tx: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    action: &str,
+    resource_ids: &[Uuid],
+) -> Result<(), OperationsError> {
+    auth::lock_policy_subject_for_execution(tx, tenant_id, principal_id).await?;
+    let authority: Option<PrincipalAuthority> = fetch_one(
+        tx,
+        "SELECT principal.kind, principal.is_system_admin, \
+                (local_user.principal_id IS NULL OR local_user.disabled_at IS NOT NULL) AS disabled \
+         FROM principals principal LEFT JOIN local_users local_user \
+           ON local_user.principal_id=principal.id \
+         WHERE principal.tenant_id=$1 AND principal.id=$2",
+        vec![tenant_id.into(), principal_id.into()],
+    )
+    .await?;
+    let authority = authority.ok_or(OperationsError::PermissionDenied)?;
+    if authority.kind != "user" || authority.disabled {
+        return Err(OperationsError::PermissionDenied);
+    }
+    for resource_id in resource_ids {
+        if !auth::authorize_principal(
+            tx,
+            tenant_id,
+            principal_id,
+            &authority.kind,
+            authority.is_system_admin,
+            action,
+            Some(*resource_id),
+        )
+        .await?
+        {
+            return Err(OperationsError::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
+async fn invalidate_plan_approvals_in(
+    tx: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    plan_id: Uuid,
+    invalidation: ApprovalInvalidation<'_>,
+) -> Result<u64, OperationsError> {
+    let ApprovalInvalidation {
+        actor_principal_id,
+        resource_id,
+        reason,
+        replacement_preview_id,
+        replacement_preview_revision,
+    } = invalidation;
+    let invalidated = execute(
+        tx,
+        "UPDATE operation_approvals SET invalidated_at=clock_timestamp(), invalidation_reason=$3 \
+         WHERE tenant_id=$1 AND plan_id=$2 AND decision='approved' AND invalidated_at IS NULL",
+        vec![tenant_id.into(), plan_id.into(), reason.into()],
+    )
+    .await?
+    .rows_affected();
+    if invalidated == 0 {
+        return Ok(0);
+    }
+    let payload = json!({
+        "plan_id": plan_id,
+        "invalidated_approvals": invalidated,
+        "reason": reason,
+        "replacement_preview_id": replacement_preview_id,
+        "replacement_preview_revision": replacement_preview_revision,
+    });
+    auth::append_audit(
+        tx,
+        tenant_id,
+        actor_principal_id,
+        resource_id,
+        "operations.plan_approvals_invalidated",
+        payload.clone(),
+    )
+    .await?;
+    crate::jobs::append_outbox_event(
+        tx,
+        tenant_id,
+        &format!(
+            "operation-plan:{plan_id}:approvals-invalidated:{}:{replacement_preview_revision}:{reason}",
+            replacement_preview_id.map_or_else(|| "none".to_owned(), |id| id.to_string())
+        ),
+        "operations.plan_approvals_invalidated",
+        "operation_plan",
+        plan_id,
+        payload,
+    )
+    .await
+    .map_err(|_| OperationsError::Conflict("could not persist Approval invalidation Outbox event"))?;
+    Ok(invalidated)
+}
+
+struct ApprovalInvalidation<'a> {
+    actor_principal_id: Option<Uuid>,
+    resource_id: Option<Uuid>,
+    reason: &'a str,
+    replacement_preview_id: Option<Uuid>,
+    replacement_preview_revision: i64,
+}
+
+async fn invalidate_reconciliation_approvals_after_abort(
+    db: &DatabaseConnection,
+    active: &ActiveRun,
+    actor_principal_id: Option<Uuid>,
+    reason: &str,
+) -> Result<(), OperationsError> {
+    if active.plan.reconciliation_id.is_none() {
+        return Ok(());
+    }
+    let tx = db.begin().await?;
+    let current: Option<OperationPlan> = fetch_one(
+        &tx,
+        "SELECT * FROM operation_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![active.plan.tenant_id.into(), active.plan.id.into()],
+    )
+    .await?;
+    let current = current.ok_or(OperationsError::NotFound)?;
+    lock_resources(&tx, active.plan.tenant_id, &active.resource_ids).await?;
+    invalidate_plan_approvals_in(
+        &tx,
+        active.plan.tenant_id,
+        active.plan.id,
+        ApprovalInvalidation {
+            actor_principal_id,
+            resource_id: active.resource_ids.first().copied(),
+            reason,
+            replacement_preview_id: current.preview_id,
+            replacement_preview_revision: current.preview_revision,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn validate_reconciliation_apply_approval(
+    tx: &impl ConnectionTrait,
+    details: &PlanDetails,
+) -> Result<(), OperationsError> {
+    let requester_id = details.plan.requested_by_principal_id;
+    let approval = details
+        .approvals
+        .iter()
+        .find(|approval| {
+            approval.currently_valid
+                && approval.decision == "approved"
+                && approval.approver_principal_id != requester_id
+                && Some(approval.preview_id) == details.plan.preview_id
+                && approval.preview_revision == details.plan.preview_revision
+                && Some(approval.plan_digest.as_str())
+                    == details.plan.plan_digest.as_deref()
+        })
+        .ok_or(OperationsError::Conflict(
+            "Reconciliation Plan requires an unexpired Approval for the current Preview identity and digest",
+        ))?;
+    let mut principal_ids = vec![requester_id, approval.approver_principal_id];
+    principal_ids.sort_unstable();
+    principal_ids.dedup();
+    for principal_id in &principal_ids {
+        auth::lock_policy_subject_for_execution(tx, details.plan.tenant_id, *principal_id).await?;
+    }
+    authorize_human_principal_without_relocking(
+        tx,
+        details.plan.tenant_id,
+        requester_id,
+        &[
+            "operations:plan",
+            "discovery:read",
+            "devices:plan",
+            "operations:apply",
+            "devices:apply",
+            "devices:config",
+        ],
+        &details.resource_ids,
+    )
+    .await?;
+    authorize_human_principal_without_relocking(
+        tx,
+        details.plan.tenant_id,
+        approval.approver_principal_id,
+        &["operations:approve"],
+        &details.resource_ids,
+    )
+    .await?;
+    let approval_current: Option<Exists> = fetch_one(
+        tx,
+        "SELECT EXISTS(SELECT 1 FROM operation_approvals approval \
+          WHERE approval.tenant_id=$1 AND approval.plan_id=$2 AND approval.id=$3 \
+            AND approval.decision='approved' AND approval.invalidated_at IS NULL \
+            AND approval.preview_id=$4 AND approval.preview_revision=$5 \
+            AND approval.plan_digest=$6 AND approval.expires_at>clock_timestamp() \
+            AND approval.expires_at<=(SELECT expires_at FROM operation_plans WHERE tenant_id=$1 AND id=$2) \
+        ) AS exists",
+        vec![
+            details.plan.tenant_id.into(),
+            details.plan.id.into(),
+            approval.id.into(),
+            approval.preview_id.into(),
+            approval.preview_revision.into(),
+            approval.plan_digest.clone().into(),
+        ],
+    )
+    .await?;
+    if !approval_current.is_some_and(|row| row.exists) {
+        return Err(OperationsError::Conflict(
+            "the Approval expired or was invalidated before the execution boundary",
+        ));
+    }
+    Ok(())
+}
+
+async fn authorize_human_principal_without_relocking(
+    tx: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    principal_id: Uuid,
+    actions: &[&str],
+    resource_ids: &[Uuid],
+) -> Result<(), OperationsError> {
+    let authority: Option<PrincipalAuthority> = fetch_one(
+        tx,
+        "SELECT principal.kind, principal.is_system_admin, \
+                (local_user.principal_id IS NULL OR local_user.disabled_at IS NOT NULL) AS disabled \
+         FROM principals principal LEFT JOIN local_users local_user \
+           ON local_user.principal_id=principal.id \
+         WHERE principal.tenant_id=$1 AND principal.id=$2",
+        vec![tenant_id.into(), principal_id.into()],
+    )
+    .await?;
+    let authority = authority.ok_or(OperationsError::PermissionDenied)?;
+    if authority.kind != "user" || authority.disabled {
+        return Err(OperationsError::PermissionDenied);
+    }
+    for action in actions {
+        for resource_id in resource_ids {
+            if !auth::authorize_principal(
+                tx,
+                tenant_id,
+                principal_id,
+                &authority.kind,
+                authority.is_system_admin,
+                action,
+                Some(*resource_id),
+            )
+            .await?
+            {
+                return Err(OperationsError::PermissionDenied);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Capture the immutable Resource / Adapter / target binding that a Plan is
@@ -1599,16 +2391,63 @@ async fn start_run(
             "preview the plan before executing it",
         ));
     };
+    let calculated_digest = plan_digest(
+        &details.plan,
+        &details.resource_ids,
+        &details.plan.adapter_preview,
+        &details.plan.capabilities,
+        &details.plan.preconditions,
+    )?;
+    if calculated_digest != stored_digest {
+        if details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "plan_content_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(OperationsError::Conflict(
+            "saved Plan content no longer matches its immutable digest",
+        ));
+    }
     if stored_digest != digest {
         return Err(OperationsError::Conflict(
             "the supplied plan digest is stale",
         ));
     }
-    if details
-        .plan
-        .expires_at
-        .is_some_and(|expiry| expiry <= Utc::now())
-    {
+    let preview_active: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT (expires_at IS NOT NULL AND expires_at>clock_timestamp()) AS exists \
+         FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(), plan_id.into()],
+    )
+    .await?;
+    if !preview_active.is_some_and(|row| row.exists) {
+        if details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "preview_expired",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
         return Err(OperationsError::Conflict(
             "the Plan preview expired; create a new Preview before execution",
         ));
@@ -1633,11 +2472,30 @@ async fn start_run(
     if phase == "apply" {
         if details.plan.approval_required {
             let approved = details.approvals.iter().any(|approval| {
-                approval.decision == "approved"
+                approval.currently_valid
+                    && approval.decision == "approved"
                     && approval.plan_digest == digest
                     && approval.approver_principal_id != details.plan.requested_by_principal_id
+                    && Some(approval.preview_id) == details.plan.preview_id
+                    && approval.preview_revision == details.plan.preview_revision
             });
             if !approved || details.plan.status != "approved" {
+                if details.plan.reconciliation_id.is_some() {
+                    invalidate_plan_approvals_in(
+                        &tx,
+                        tenant_id,
+                        plan_id,
+                        ApprovalInvalidation {
+                            actor_principal_id: Some(principal_id),
+                            resource_id: details.resource_ids.first().copied(),
+                            reason: "approval_not_current",
+                            replacement_preview_id: details.plan.preview_id,
+                            replacement_preview_revision: details.plan.preview_revision,
+                        },
+                    )
+                    .await?;
+                    tx.commit().await?;
+                }
                 return Err(OperationsError::Conflict(
                     "this plan requires a current approval from another administrator",
                 ));
@@ -1659,7 +2517,27 @@ async fn start_run(
         "rollback" => "operations:rollback",
         _ => "operations:apply",
     };
-    ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await?;
+    if let Err(error) =
+        ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await
+    {
+        if phase == "apply" && details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "resource_protection_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(error);
+    }
     let adapter_plan: AdapterPlan = serde_json::from_value(details.plan.adapter_preview.clone())
         .map_err(|_| OperationsError::Conflict("the saved adapter preview is invalid"))?;
     let authorization_ids: BTreeMap<Uuid, Uuid> =
@@ -1671,10 +2549,30 @@ async fn start_run(
     let lease_generation = 1_i64;
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
     ensure_resource_unowned(&tx, tenant_id, &details.resource_ids).await?;
-    ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await?;
+    if let Err(error) =
+        ensure_action_allowed(&tx, tenant_id, &details.resource_ids, protection_action).await
+    {
+        if phase == "apply" && details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "resource_protection_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(error);
+    }
     // Authorization rows are locked only after the sorted Resource rows,
     // matching Preview and the external-start transaction's lock order.
-    let authorization_snapshot = authorization_target_snapshot(
+    let authorization_snapshot = match authorization_target_snapshot(
         &tx,
         tenant_id,
         &details.plan.adapter_id,
@@ -1682,7 +2580,29 @@ async fn start_run(
         &details.resource_ids,
         &authorization_ids,
     )
-    .await?;
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if phase == "apply" && details.plan.reconciliation_id.is_some() {
+                invalidate_plan_approvals_in(
+                    &tx,
+                    tenant_id,
+                    plan_id,
+                    ApprovalInvalidation {
+                        actor_principal_id: Some(principal_id),
+                        resource_id: details.resource_ids.first().copied(),
+                        reason: "authorization_changed",
+                        replacement_preview_id: details.plan.preview_id,
+                        replacement_preview_revision: details.plan.preview_revision,
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+            }
+            return Err(error);
+        }
+    };
     let expected_fingerprints: BTreeMap<Uuid, String> = details
         .plan
         .preconditions
@@ -1695,10 +2615,63 @@ async fn start_run(
         })?
         .unwrap_or_default();
     if authorization_snapshot.fingerprints != expected_fingerprints {
+        if phase == "apply" && details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "authorization_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
         return Err(OperationsError::Conflict(
             "a Discovery authorization target changed after Preview; generate a new Preview before execution",
         ));
     }
+    if phase == "apply" && details.plan.reconciliation_id.is_some() {
+        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &details).await {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "reconciliation_evidence_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+        if let Err(error) = validate_reconciliation_apply_approval(&tx, &details).await {
+            invalidate_plan_approvals_in(
+                &tx,
+                tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(principal_id),
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "principal_or_approval_authority_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+    }
+    ensure_reconciliation_apply_deferred(&details.plan, phase)?;
     let request = AdapterPlanRequest {
         tenant_id,
         adapter_id: details.plan.adapter_id.clone(),
@@ -2028,11 +3001,13 @@ async fn start_job_run(
         ));
     }
     let digest = validate_digest(digest)?;
-    if details.plan.plan_digest.as_deref() != Some(digest.as_str()) {
-        return Err(OperationsError::Conflict(
+    let stored_digest = details
+        .plan
+        .plan_digest
+        .as_deref()
+        .ok_or(OperationsError::Conflict(
             "the supplied plan digest is stale",
-        ));
-    }
+        ))?;
     let calculated_digest = plan_digest(
         &details.plan,
         &details.resource_ids,
@@ -2040,16 +3015,56 @@ async fn start_job_run(
         &details.plan.capabilities,
         &details.plan.preconditions,
     )?;
-    if calculated_digest != digest {
+    if calculated_digest != stored_digest {
+        if details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                lease.tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: None,
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "plan_content_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
         return Err(OperationsError::Conflict(
             "saved Plan content no longer matches its immutable digest",
         ));
     }
-    if details
-        .plan
-        .expires_at
-        .is_some_and(|expiry| expiry <= Utc::now())
-    {
+    if stored_digest != digest {
+        return Err(OperationsError::Conflict(
+            "the supplied plan digest is stale",
+        ));
+    }
+    let preview_active: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT (expires_at IS NOT NULL AND expires_at>clock_timestamp()) AS exists \
+         FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+        vec![lease.tenant_id.into(), plan_id.into()],
+    )
+    .await?;
+    if !preview_active.is_some_and(|row| row.exists) {
+        if details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                lease.tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: None,
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "preview_expired",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
         return Err(OperationsError::Conflict(
             "the Plan preview expired; create a new Preview before execution",
         ));
@@ -2074,11 +3089,30 @@ async fn start_job_run(
     if phase == "apply" {
         if details.plan.approval_required {
             let approved = details.approvals.iter().any(|approval| {
-                approval.decision == "approved"
+                approval.currently_valid
+                    && approval.decision == "approved"
                     && approval.plan_digest == digest
                     && approval.approver_principal_id != details.plan.requested_by_principal_id
+                    && Some(approval.preview_id) == details.plan.preview_id
+                    && approval.preview_revision == details.plan.preview_revision
             });
             if !approved || details.plan.status != "approved" {
+                if details.plan.reconciliation_id.is_some() {
+                    invalidate_plan_approvals_in(
+                        &tx,
+                        lease.tenant_id,
+                        plan_id,
+                        ApprovalInvalidation {
+                            actor_principal_id: None,
+                            resource_id: details.resource_ids.first().copied(),
+                            reason: "approval_not_current",
+                            replacement_preview_id: details.plan.preview_id,
+                            replacement_preview_revision: details.plan.preview_revision,
+                        },
+                    )
+                    .await?;
+                    tx.commit().await?;
+                }
                 return Err(OperationsError::Conflict(
                     "this Plan requires a current human Approval from another Principal",
                 ));
@@ -2137,6 +3171,42 @@ async fn start_job_run(
     // Registry check happens only after these locks have been acquired.
     lock_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
     ensure_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+    if phase == "apply" && details.plan.reconciliation_id.is_some() {
+        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &details).await {
+            invalidate_plan_approvals_in(
+                &tx,
+                lease.tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: None,
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "reconciliation_evidence_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+        if let Err(error) = validate_reconciliation_apply_approval(&tx, &details).await {
+            invalidate_plan_approvals_in(
+                &tx,
+                lease.tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: None,
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "principal_or_approval_authority_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+    }
 
     // The initial Policy check above may have preceded a wait on one of the
     // Resource row locks. Re-check after that wait, while holding a shared
@@ -2234,7 +3304,7 @@ async fn start_job_run(
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
         })?;
-    let authorization_snapshot = authorization_target_snapshot(
+    let authorization_snapshot = match authorization_target_snapshot(
         &tx,
         lease.tenant_id,
         &details.plan.adapter_id,
@@ -2242,7 +3312,29 @@ async fn start_job_run(
         &details.resource_ids,
         &authorization_ids,
     )
-    .await?;
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if phase == "apply" && details.plan.reconciliation_id.is_some() {
+                invalidate_plan_approvals_in(
+                    &tx,
+                    lease.tenant_id,
+                    plan_id,
+                    ApprovalInvalidation {
+                        actor_principal_id: None,
+                        resource_id: details.resource_ids.first().copied(),
+                        reason: "authorization_changed",
+                        replacement_preview_id: details.plan.preview_id,
+                        replacement_preview_revision: details.plan.preview_revision,
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+            }
+            return Err(error);
+        }
+    };
     let expected_fingerprints: BTreeMap<Uuid, String> = details
         .plan
         .preconditions
@@ -2255,10 +3347,27 @@ async fn start_job_run(
         })?
         .unwrap_or_default();
     if authorization_snapshot.fingerprints != expected_fingerprints {
+        if phase == "apply" && details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                lease.tenant_id,
+                plan_id,
+                ApprovalInvalidation {
+                    actor_principal_id: None,
+                    resource_id: details.resource_ids.first().copied(),
+                    reason: "authorization_changed",
+                    replacement_preview_id: details.plan.preview_id,
+                    replacement_preview_revision: details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
         return Err(OperationsError::Conflict(
             "a Discovery authorization target changed after Preview; generate a new Preview",
         ));
     }
+    ensure_reconciliation_apply_deferred(&details.plan, phase)?;
     let request = AdapterExecutionRequest {
         plan_id,
         plan_digest: digest,
@@ -2797,8 +3906,136 @@ async fn mark_external_start(
         return mark_job_external_start(db, active, lease, request).await;
     }
     let tx = db.begin().await?;
+    let plan_guard: Option<PlanRunGuard> = fetch_one(
+        &tx,
+        "SELECT id FROM operation_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![active.plan.tenant_id.into(), active.plan.id.into()],
+    )
+    .await?;
+    if plan_guard.is_none() {
+        return Err(OperationsError::NotFound);
+    }
+    let current_details = get_plan(&tx, active.plan.tenant_id, active.plan.id).await?;
+    let digest = validate_digest(&active.request.plan_digest)?;
+    if current_details.plan.plan_digest.as_deref() != Some(digest.as_str())
+        || plan_digest(
+            &current_details.plan,
+            &current_details.resource_ids,
+            &current_details.plan.adapter_preview,
+            &current_details.plan.capabilities,
+            &current_details.plan.preconditions,
+        )? != digest
+    {
+        if active.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                active.plan.tenant_id,
+                active.plan.id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(active.request.actor_principal_id),
+                    resource_id: active.resource_ids.first().copied(),
+                    reason: "plan_content_changed",
+                    replacement_preview_id: current_details.plan.preview_id,
+                    replacement_preview_revision: current_details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(OperationsError::Conflict(
+            "Operation Plan content or digest changed before the external-effect boundary",
+        ));
+    }
+    let preview_active: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT (expires_at IS NOT NULL AND expires_at>clock_timestamp()) AS exists \
+         FROM operation_plans WHERE tenant_id=$1 AND id=$2",
+        vec![active.plan.tenant_id.into(), active.plan.id.into()],
+    )
+    .await?;
+    if !preview_active.is_some_and(|row| row.exists) {
+        if active.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                active.plan.tenant_id,
+                active.plan.id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(active.request.actor_principal_id),
+                    resource_id: active.resource_ids.first().copied(),
+                    reason: "preview_expired",
+                    replacement_preview_id: current_details.plan.preview_id,
+                    replacement_preview_revision: current_details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Err(OperationsError::Conflict(
+            "the Plan Preview expired before the external operation boundary",
+        ));
+    }
     lock_resources(&tx, active.plan.tenant_id, &active.resource_ids).await?;
-    let authorization_snapshot = authorization_target_snapshot(
+    if active.phase == "apply" && current_details.plan.reconciliation_id.is_some() {
+        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &current_details).await {
+            invalidate_plan_approvals_in(
+                &tx,
+                active.plan.tenant_id,
+                active.plan.id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(active.request.actor_principal_id),
+                    resource_id: active.resource_ids.first().copied(),
+                    reason: "reconciliation_evidence_changed",
+                    replacement_preview_id: current_details.plan.preview_id,
+                    replacement_preview_revision: current_details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+        if let Err(error) = validate_reconciliation_apply_approval(&tx, &current_details).await {
+            invalidate_plan_approvals_in(
+                &tx,
+                active.plan.tenant_id,
+                active.plan.id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(active.request.actor_principal_id),
+                    resource_id: active.resource_ids.first().copied(),
+                    reason: "principal_or_approval_authority_changed",
+                    replacement_preview_id: current_details.plan.preview_id,
+                    replacement_preview_revision: current_details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+        if let Err(error) = ensure_action_allowed(
+            &tx,
+            active.plan.tenant_id,
+            &active.resource_ids,
+            "operations:apply",
+        )
+        .await
+        {
+            invalidate_plan_approvals_in(
+                &tx,
+                active.plan.tenant_id,
+                active.plan.id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(active.request.actor_principal_id),
+                    resource_id: active.resource_ids.first().copied(),
+                    reason: "resource_protection_changed",
+                    replacement_preview_id: current_details.plan.preview_id,
+                    replacement_preview_revision: current_details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+    }
+    let authorization_snapshot = match authorization_target_snapshot(
         &tx,
         active.plan.tenant_id,
         &active.plan.adapter_id,
@@ -2806,7 +4043,29 @@ async fn mark_external_start(
         &active.resource_ids,
         &active.request.plan.authorization_ids,
     )
-    .await?;
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if active.phase == "apply" && current_details.plan.reconciliation_id.is_some() {
+                invalidate_plan_approvals_in(
+                    &tx,
+                    active.plan.tenant_id,
+                    active.plan.id,
+                    ApprovalInvalidation {
+                        actor_principal_id: Some(active.request.actor_principal_id),
+                        resource_id: active.resource_ids.first().copied(),
+                        reason: "authorization_changed",
+                        replacement_preview_id: current_details.plan.preview_id,
+                        replacement_preview_revision: current_details.plan.preview_revision,
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+            }
+            return Err(error);
+        }
+    };
     let expected_fingerprints: BTreeMap<Uuid, String> = active
         .plan
         .preconditions
@@ -2821,6 +4080,22 @@ async fn mark_external_start(
     if authorization_snapshot.fingerprints != expected_fingerprints
         || authorization_snapshot.targets != active.request.plan.authorization_targets
     {
+        if active.phase == "apply" && current_details.plan.reconciliation_id.is_some() {
+            invalidate_plan_approvals_in(
+                &tx,
+                active.plan.tenant_id,
+                active.plan.id,
+                ApprovalInvalidation {
+                    actor_principal_id: Some(active.request.actor_principal_id),
+                    resource_id: active.resource_ids.first().copied(),
+                    reason: "authorization_changed",
+                    replacement_preview_id: current_details.plan.preview_id,
+                    replacement_preview_revision: current_details.plan.preview_revision,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+        }
         return Err(OperationsError::Conflict(
             "a Discovery authorization changed before the external operation boundary; generate a new Preview",
         ));
@@ -3337,8 +4612,14 @@ async fn revalidate_job_run_authority(
     // Resource row. Share the requester lock with Policy mutation paths
     // before reading authority, and retain it through the external-start
     // marker transaction commit.
-    auth::lock_policy_subject_for_execution(tx, lease.tenant_id, binding.requested_by_principal_id)
+    if active.plan.reconciliation_id.is_none() {
+        auth::lock_policy_subject_for_execution(
+            tx,
+            lease.tenant_id,
+            binding.requested_by_principal_id,
+        )
         .await?;
+    }
 
     let principal: OperationsJobPrincipal = fetch_one(
         tx,
@@ -3392,7 +4673,7 @@ async fn revalidate_job_run_authority(
     }
     let expiry: Option<Exists> = fetch_one(
         tx,
-        "SELECT (expires_at IS NULL OR expires_at>clock_timestamp()) AS exists \
+        "SELECT (expires_at IS NOT NULL AND expires_at>clock_timestamp()) AS exists \
          FROM operation_plans WHERE tenant_id=$1 AND id=$2",
         vec![lease.tenant_id.into(), active.plan.id.into()],
     )
@@ -3432,14 +4713,38 @@ async fn revalidate_job_run_authority(
     if active.phase == "apply" {
         if details.plan.approval_required
             && !details.approvals.iter().any(|approval| {
-                approval.decision == "approved"
+                approval.currently_valid
+                    && approval.decision == "approved"
                     && approval.plan_digest == digest
                     && approval.approver_principal_id != binding.requested_by_principal_id
+                    && Some(approval.preview_id) == details.plan.preview_id
+                    && approval.preview_revision == details.plan.preview_revision
             })
         {
             return Err(OperationsError::Conflict(
                 "the current Plan digest has no approval from another Principal",
             ));
+        }
+        if details.plan.reconciliation_id.is_some() {
+            validate_reconciliation_mtu_evidence(tx, &details).await?;
+            validate_reconciliation_apply_approval(tx, &details).await?;
+            let current_principal: OperationsJobPrincipal = fetch_one(
+                tx,
+                "SELECT principal.kind,principal.is_system_admin, \
+                        COALESCE(local_user.disabled_at IS NOT NULL,false) AS disabled \
+                 FROM principals principal LEFT JOIN local_users local_user \
+                   ON local_user.principal_id=principal.id \
+                 WHERE principal.tenant_id=$1 AND principal.id=$2",
+                vec![
+                    lease.tenant_id.into(),
+                    binding.requested_by_principal_id.into(),
+                ],
+            )
+            .await?
+            .ok_or(OperationsError::PermissionDenied)?;
+            if current_principal.disabled || current_principal.kind != "user" {
+                return Err(OperationsError::PermissionDenied);
+            }
         }
         if details.plan.validation.as_array().is_some_and(|items| {
             items
@@ -3528,7 +4833,17 @@ async fn validate_job_run_before_external_start(
 ) -> Result<(), OperationsError> {
     let tx = db.begin().await?;
     lock_current_job_run(&tx, active, lease, false).await?;
-    revalidate_job_run_authority(&tx, active, lease).await?;
+    if let Err(error) = revalidate_job_run_authority(&tx, active, lease).await {
+        tx.rollback().await?;
+        invalidate_reconciliation_approvals_after_abort(
+            db,
+            active,
+            None,
+            "execution_preconditions_changed",
+        )
+        .await?;
+        return Err(error);
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -3541,7 +4856,17 @@ async fn mark_job_external_start(
 ) -> Result<(), OperationsError> {
     let tx = db.begin().await?;
     let current_lease_until = lock_current_job_run(&tx, active, lease, false).await?;
-    revalidate_job_run_authority(&tx, active, lease).await?;
+    if let Err(error) = revalidate_job_run_authority(&tx, active, lease).await {
+        tx.rollback().await?;
+        invalidate_reconciliation_approvals_after_abort(
+            db,
+            active,
+            None,
+            "execution_preconditions_changed",
+        )
+        .await?;
+        return Err(error);
+    }
     let attempt = execute(
         &tx,
         "UPDATE job_attempts SET external_started_at=COALESCE(external_started_at,clock_timestamp()) \
@@ -5155,6 +6480,21 @@ fn plan_warnings(plan: &OperationPlan) -> Vec<String> {
     warnings
 }
 
+/// Phase 3.3-D ends after Preview and human Approval. Keep the existing
+/// Operations and Job execution entry points from starting a Reconciliation
+/// mutation until a later phase explicitly connects the workflow to Apply.
+fn ensure_reconciliation_apply_deferred(
+    plan: &OperationPlan,
+    phase: &str,
+) -> Result<(), OperationsError> {
+    if phase == "apply" && plan.reconciliation_id.is_some() {
+        return Err(OperationsError::Conflict(
+            "Reconciliation Apply is not enabled in Phase 3.3-D",
+        ));
+    }
+    Ok(())
+}
+
 fn plan_digest(
     plan: &OperationPlan,
     resource_ids: &[Uuid],
@@ -5176,11 +6516,79 @@ fn plan_digest(
         "preconditions": preconditions,
     });
     if let Some(binding) = plan.reconciliation_binding.as_ref() {
+        canonical["reconciliation_id"] = json!(plan.reconciliation_id);
+        canonical["requester_principal_id"] = json!(plan.requested_by_principal_id);
         canonical["reconciliation_binding"] = binding.clone();
+        canonical["preview_identity"] = json!({
+            "preview_id": plan.preview_id,
+            "preview_revision": plan.preview_revision,
+            "expires_at": plan.expires_at,
+        });
     }
-    let bytes = serde_json::to_vec(&canonical)
+    let bytes = serde_json::to_vec(&canonicalize_json(canonical))
         .map_err(|_| OperationsError::Invalid("could not canonicalize the Plan"))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Move a Reconciliation Preview into the expired state while preserving its
+/// content digest, so integration tests exercise the DB-clock expiry guard
+/// instead of stopping earlier at the stale-digest check.
+#[cfg(test)]
+pub(crate) async fn expire_preview_for_test(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    plan_id: Uuid,
+) -> Result<String, OperationsError> {
+    let tx = db.begin().await?;
+    let plan: Option<PlanRunGuard> = fetch_one(
+        &tx,
+        "SELECT id FROM operation_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![tenant_id.into(), plan_id.into()],
+    )
+    .await?;
+    if plan.is_none() {
+        return Err(OperationsError::NotFound);
+    }
+    execute(
+        &tx,
+        "UPDATE operation_plans SET expires_at=clock_timestamp()-interval '1 second' WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(), plan_id.into()],
+    )
+    .await?;
+    let details = get_plan(&tx, tenant_id, plan_id).await?;
+    let digest = plan_digest(
+        &details.plan,
+        &details.resource_ids,
+        &details.plan.adapter_preview,
+        &details.plan.capabilities,
+        &details.plan.preconditions,
+    )?;
+    execute(
+        &tx,
+        "UPDATE operation_plans SET plan_digest=$3 WHERE tenant_id=$1 AND id=$2",
+        vec![tenant_id.into(), plan_id.into(), digest.clone().into()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(digest)
+}
+
+fn canonicalize_json(value: JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(object) => {
+            let sorted = object.into_iter().collect::<BTreeMap<_, _>>();
+            JsonValue::Object(
+                sorted
+                    .into_iter()
+                    .map(|(key, value)| (key, canonicalize_json(value)))
+                    .collect(),
+            )
+        }
+        JsonValue::Array(items) => {
+            JsonValue::Array(items.into_iter().map(canonicalize_json).collect())
+        }
+        other => other,
+    }
 }
 
 fn json_digest(value: &JsonValue) -> Result<String, OperationsError> {
@@ -5238,8 +6646,8 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::{
-        CreatePlan, CreateProtection, precondition_state_digest, summarize_step_results,
-        validate_create_plan, validate_protection,
+        CreatePlan, CreateProtection, OperationPlan, plan_digest, precondition_state_digest,
+        summarize_step_results, validate_create_plan, validate_protection,
     };
     use crate::operations::adapter::AdapterStepResult;
     use chrono::{Duration, Utc};
@@ -5326,6 +6734,231 @@ mod tests {
             precondition_state_digest(&preview).unwrap(),
             precondition_state_digest(&changed_configuration).unwrap(),
             "a real Bridge VLAN filtering change must still invalidate the Preview"
+        );
+    }
+
+    #[test]
+    fn reconciliation_digest_is_canonical_and_binds_source_revision_and_preview_identity() {
+        let now = Utc::now();
+        let resource_id = Uuid::new_v4();
+        let mut plan = OperationPlan {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            title: "Set interface MTU".into(),
+            operation: "configure-interface".into(),
+            adapter_id: "linux-native".into(),
+            status: "approval_required".into(),
+            requested_by_principal_id: Uuid::new_v4(),
+            desired_state: json!({"action":"set_mtu","interface":"eth0","mtu":1500}),
+            reconciliation_id: Some(Uuid::new_v4()),
+            reconciliation_binding: Some(json!({
+                "reconciliation_id":Uuid::new_v4(),
+                "reconciliation_revision":3,
+                "desired_state_id":Uuid::new_v4(),
+                "desired_state_version":8,
+                "desired_state_digest":"a4d2",
+                "source_drift_id":Uuid::new_v4(),
+                "source_path":"/network/mtu",
+                "source_desired_value":1500,
+                "source_observed_value":9000,
+                "source_observation_id":Uuid::new_v4(),
+                "source_snapshot_id":Uuid::new_v4(),
+                "source_observation_json_pointer":"/interfaces/0/mtu",
+                "current_observation_id":Uuid::new_v4(),
+                "current_snapshot_id":Uuid::new_v4(),
+                "current_observation_json_pointer":"/interfaces/0/mtu",
+                "authorization_id":Uuid::new_v4(),
+                "authorization_fingerprint":"auth-fingerprint",
+                "authorization_revision":now,
+                "interface_id":Uuid::new_v4(),
+                "interface_name":"eth0"
+            })),
+            adapter_authorizations: json!({resource_id.to_string():Uuid::new_v4()}),
+            adapter_preview: json!({"risk_level":"normal","steps":[{"action":"configure-interface","mtu":1500}]}),
+            capabilities: json!({"adapter_id":"linux-native","available":["config.validate"]}),
+            validation: json!([{"passed":true,"code":"adapter_validation"}]),
+            impact: json!([{"resource_id":resource_id,"mtu":1500}]),
+            preconditions: json!({"authorization_target_fingerprints":{"resource":"fingerprint"}}),
+            plan_digest: None,
+            preview_id: Some(Uuid::new_v4()),
+            preview_revision: 1,
+            risk_level: "normal".into(),
+            backup_supported: false,
+            rollback_supported: false,
+            management_connection_risk: false,
+            approval_required: true,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: Some(now + Duration::minutes(30)),
+        };
+        let resources = [resource_id];
+        let adapter_preview = plan.adapter_preview.clone();
+        let capabilities = plan.capabilities.clone();
+        let preconditions = plan.preconditions.clone();
+        let digest = plan_digest(
+            &plan,
+            &resources,
+            &adapter_preview,
+            &capabilities,
+            &preconditions,
+        )
+        .unwrap();
+        assert_eq!(
+            digest,
+            plan_digest(
+                &plan,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "identical provenance and Preview inputs must hash deterministically"
+        );
+
+        let mut changed_version = plan.clone();
+        changed_version.reconciliation_binding.as_mut().unwrap()["desired_state_version"] =
+            json!(9);
+        assert_eq!(changed_version.desired_state, plan.desired_state);
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_version,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "a new Desired State version changes the digest even when the MTU is unchanged"
+        );
+
+        let mut changed_evidence = plan.clone();
+        changed_evidence.reconciliation_binding.as_mut().unwrap()["current_snapshot_id"] =
+            json!(Uuid::new_v4());
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_evidence,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap()
+        );
+
+        let mut changed_authorization = plan.clone();
+        changed_authorization
+            .reconciliation_binding
+            .as_mut()
+            .unwrap()["authorization_fingerprint"] =
+            json!("new-authorization-permission-fingerprint");
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_authorization,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "an Authorization permission or target fingerprint change alters the Digest"
+        );
+
+        let mut changed_authorization_revision = plan.clone();
+        changed_authorization_revision
+            .reconciliation_binding
+            .as_mut()
+            .unwrap()["authorization_revision"] = json!(now + Duration::seconds(1));
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_authorization_revision,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "an Authorization revision change alters the Digest"
+        );
+
+        let mut changed_reconciliation_revision = plan.clone();
+        changed_reconciliation_revision
+            .reconciliation_binding
+            .as_mut()
+            .unwrap()["reconciliation_revision"] = json!(4);
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_reconciliation_revision,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "a newer Reconciliation revision alters the Digest"
+        );
+
+        let mut changed_preview_expiry = plan.clone();
+        changed_preview_expiry.expires_at = Some(now + Duration::minutes(29));
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_preview_expiry,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "Preview expiry is part of the Reconciliation Digest"
+        );
+
+        let mut refreshed = plan.clone();
+        refreshed.preview_id = Some(Uuid::new_v4());
+        refreshed.preview_revision += 1;
+        assert_ne!(
+            digest,
+            plan_digest(
+                &refreshed,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "a refreshed Preview identity cannot reuse the previous digest"
+        );
+
+        plan.reconciliation_id = None;
+        plan.reconciliation_binding = None;
+        let legacy_digest = plan_digest(
+            &plan,
+            &resources,
+            &adapter_preview,
+            &capabilities,
+            &preconditions,
+        )
+        .unwrap();
+        plan.preview_id = Some(Uuid::new_v4());
+        plan.preview_revision = 99;
+        plan.expires_at = Some(now + Duration::hours(2));
+        assert_eq!(
+            legacy_digest,
+            plan_digest(
+                &plan,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "legacy non-Reconciliation Plan digests retain their prior field contract"
         );
     }
 

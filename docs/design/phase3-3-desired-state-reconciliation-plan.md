@@ -1,27 +1,29 @@
 # Phase 3.3 — Desired State Reconciliation Foundation
 
-**Status:** Phase 3.3-A and Phase 3.3-B are merged. Phase 3.3-C implementation is available in its Draft PR. Phase 3.3-D onward remains planned.
+**Status:** Phase 3.3-A through Phase 3.3-C are merged. Phase 3.3-D implementation and verification are complete on its dedicated branch, pending Draft PR publication. Phase 3.3-E onward remains planned.
 **Prepared:** 2026-12-21
-**Implementation branch:** `codex/phase3-3-c-typed-operations-plan` (rebased onto the latest `main`)
-**Latest verified `origin/main`:** `4a6849d8a5606b964c51e5628b87b70ca9b95fe9` (PR #18 merge, 2026-12-22)
-**PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`; **PR #17 merge commit:** `3c16aeb6bb6dfba35321461793c4c24518c7f646`; **PR #18 merge commit:** `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`
-**Push status:** Phase 3.3-A/B runtime implementation is merged through PR #17. PR #18's additional PostgreSQL recovery coverage is also merged. Phase 3.3-C is published as Draft PR #19: https://github.com/Marusoftware/Marron/pull/19.
+**Implementation branch:** `codex/phase3-3-d-preview-approval` (dedicated worktree based on the latest verified `main`)
+**Latest verified `main`:** `810fe9a00143015474c82fb9975ba67b24f7ea18` (PR #19 merge, 2026-12-22)
+**PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`; **PR #17 merge commit:** `3c16aeb6bb6dfba35321461793c4c24518c7f646`; **PR #18 merge commit:** `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`; **PR #19 merge commit:** `810fe9a00143015474c82fb9975ba67b24f7ea18`
+**Push status:** PR #19 merged Phase 3.3-C into `main`. Phase 3.3-D is being implemented on `codex/phase3-3-d-preview-approval`; its Draft PR and final head SHA are recorded after publication.
 **Updated:** 2026-12-23
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
 ## 1. Repository status and evidence boundary
 
-The initial repository review was performed on 2026-12-21. PR #16 was confirmed merged before the Phase 3.3-B implementation began. PR #17 subsequently merged the Phase 3.3-B runtime implementation on 2026-12-22, and PR #18 merged the additional Phase 3.3-B PostgreSQL recovery coverage later that day. The current verification baseline is PR #18 merge commit `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`.
+The initial repository review was performed on 2026-12-21. PRs #16 through #18 merged the Phase 3.3-A/B foundations and recovery coverage. PR #19 merged Phase 3.3-C on 2026-12-22. Phase 3.3-D starts from main commit `810fe9a00143015474c82fb9975ba67b24f7ea18`, verified through GitHub immediately before implementation.
 
 | Item | Observed state |
 |---|---|
-| `origin/main` | `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`, dated 2026-12-22. This is the PR #18 merge commit and includes Phase 3.3-A/B runtime implementation plus the additional PostgreSQL recovery and concurrency coverage from PR #18. |
-| Implementation branch | `codex/phase3-3-c-typed-operations-plan`, originally based on PR #17's merge commit and now rebased onto the latest `main` at `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`. |
+| `main` | `810fe9a00143015474c82fb9975ba67b24f7ea18`, the PR #19 merge commit dated 2026-12-22. It includes Phase 3.3-A/B and the typed MTU Plan mapping from Phase 3.3-C. |
+| Implementation branch | `codex/phase3-3-d-preview-approval`, based on the verified PR #19 merge commit `810fe9a00143015474c82fb9975ba67b24f7ea18`. |
 | PR #14 | Merged into `main` by merge commit `37b4ff6`. Phase 3.3-A / B preserve its Handler and Device Agent contracts and do not enable mutation. |
 | PR #16 | Merged into `main` by merge commit `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` before B work began. |
 | PR #17 | Phase 3.3-B merged into `main` by merge commit `3c16aeb6bb6dfba35321461793c4c24518c7f646`. |
 | Phase 3.3-A | Merged through PR #16, including Reconciliation model/API, migration 0025, atomic Desired State version increments, Drift Accept locking, and PostgreSQL regression tests. |
 | Phase 3.3-B | Runtime behavior is merged through PR #17, including migration 0026, atomic request intake, fingerprint deduplication, a fenced Worker, startup/shutdown integration, and source-evidence revalidation. PR #18's PostgreSQL recovery, concurrency, and worker-process coverage is also merged. |
+| Phase 3.3-C | Merged through PR #19 at `810fe9a00143015474c82fb9975ba67b24f7ea18`. Migration 0027 and the immutable typed MTU Plan provenance are now part of `main`. |
+| Phase 3.3-D | Preview, canonical Digest, Approval binding, expiry, invalidation, and execution-boundary revalidation are implemented and verified on `codex/phase3-3-d-preview-approval`. Draft PR publication is pending. Reconciliation Apply remains disabled. |
 | `docs/README.md` | Already contains a link to this plan. The link is retained. |
 
 The original Phase 3.3-B implementation branch was based on the verified PR #16 merge. Its runtime implementation is now in `main` through PR #17. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
@@ -405,7 +407,7 @@ Every state transition from earlier increments must already write its Audit / Ou
 
 The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. Frontend work for the durable states may proceed in parallel after their API contracts stabilize. The final end-to-end UI and 3.3-H acceptance depend on the full state model.
 
-3.3-A and 3.3-B are merged and provide the shared evidence model, atomic request intake, and a fenced non-mutating Worker with the additional recovery coverage from PR #18. Phase 3.3-C adds the typed MTU Plan mapping on top of that baseline. Proceed to 3.3-D after the C Draft PR has been reviewed and merged. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
+3.3-A through 3.3-C are merged and provide the shared evidence model, atomic request intake, fenced non-mutating Worker, and typed MTU Plan mapping. Phase 3.3-D adds Preview, Digest, and human Approval, with PostgreSQL and Rust verification complete. It does not start Reconciliation Apply or create WorkPlan Tasks / Jobs. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
 
 ## 8. PR #14 dependency and integration requirements
 
@@ -484,6 +486,7 @@ None of these items is part of the initial Phase 3.3 implementation scope.
 ## 12. References
 
 - [Phase 3.3-C Typed MTU Operations Plan Mapping](./phase3-3-c-typed-mtu-plan.md)
+- [Phase 3.3-D Preview, Digest, Approval, and Invalidation](./phase3-3-d-preview-approval.md)
 - [Phase 3.1 Job / Worker / Event Foundation](./phase3-execution-foundation.md)
 - [Phase 3.2 WorkPlan / Maintenance / Protection Design](./phase3-workplan-maintenance.md)
 - [Phase 3.2-D.2-D First Mutating Job Handler](./phase3-2-d2-d-first-mutating-job-handler.md)

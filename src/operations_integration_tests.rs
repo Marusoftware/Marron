@@ -3426,9 +3426,9 @@ async fn phase3_job_operations_atomic_handoff_integration() {
         .map(|row| row.try_get_by("status").expect("read Task status"));
     assert_eq!(task_state.as_deref(), Some("failed"));
 
-    // Roll back the Phase 3.3-A and 0024 schema steps first, then let
-    // Migration 0023's history guard reject the third rollback step.
-    let guarded_down = Migrator::down(&db, Some(3)).await;
+    // Roll back Phase 3.3-A/B/C/D and the 0024 schema step first, then let
+    // Migration 0023's history guard reject the sixth rollback step.
+    let guarded_down = Migrator::down(&db, Some(6)).await;
     assert!(
         guarded_down.is_err(),
         "Migration 0023 Down must refuse to remove Job-to-Run binding after Job-origin Run history exists"
@@ -16532,15 +16532,15 @@ async fn phase3_d2_full_core_device_agent_operations() {
         1424,
     )
     .await;
-    let deleted_approvals = db
+    let invalidated_approvals = db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "DELETE FROM operation_approvals WHERE tenant_id=$1 AND plan_id=$2",
+            "UPDATE operation_approvals SET invalidated_at=clock_timestamp(),invalidation_reason='test_missing_approval' WHERE tenant_id=$1 AND plan_id=$2 AND invalidated_at IS NULL",
             vec![owner.tenant_id.into(), missing_approval_plan.into()],
         ))
         .await
-        .expect("remove the human Approval for the missing-approval test");
-    assert_eq!(deleted_approvals.rows_affected(), 1);
+        .expect("invalidate the human Approval for the missing-approval test");
+    assert_eq!(invalidated_approvals.rows_affected(), 1);
     let (missing_approval_job, missing_approval_work_plan, missing_approval_task) =
         create_device_agent_mtu_job(
             &core_a.url,
