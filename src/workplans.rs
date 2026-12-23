@@ -23,6 +23,7 @@ pub enum WorkPlanError {
     NotFound,
     Conflict(&'static str),
     Database(DbErr),
+    Reconciliation(crate::reconciliation::ReconciliationError),
 }
 
 impl std::fmt::Display for WorkPlanError {
@@ -31,6 +32,7 @@ impl std::fmt::Display for WorkPlanError {
             Self::Invalid(message) | Self::Conflict(message) => f.write_str(message),
             Self::NotFound => f.write_str("WorkPlan or Task not found in this Tenant"),
             Self::Database(error) => write!(f, "database operation failed: {error}"),
+            Self::Reconciliation(error) => write!(f, "Reconciliation update failed: {error}"),
         }
     }
 }
@@ -430,7 +432,7 @@ struct ExistingFingerprint {
 }
 
 #[allow(clippy::too_many_arguments)] // Event fields map directly to the append-only history schema.
-async fn append_event(
+pub(crate) async fn append_event(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     work_plan_id: Uuid,
@@ -1241,6 +1243,85 @@ async fn task_is_blocked(
 }
 
 #[derive(FromQueryResult)]
+struct BoundReconciliationTaskState {
+    reconciliation_id: Uuid,
+    status: String,
+    revision: i64,
+}
+
+/// Cancel a not-yet-enqueued Reconciliation together with its bound Task.
+/// Both aggregates are updated in the caller's WorkPlan transaction.
+async fn cancel_bound_reconciliation_task_in(
+    tx: &sea_orm::DatabaseTransaction,
+    tenant_id: Uuid,
+    task_id: Uuid,
+    actor_principal_id: Uuid,
+) -> Result<(), WorkPlanError> {
+    let bound: Option<BoundReconciliationTaskState> = fetch_one(
+        tx,
+        "SELECT reconciliation.id AS reconciliation_id,reconciliation.status,reconciliation.revision \
+         FROM reconciliation_work_plan_task_bindings binding \
+         JOIN resource_reconciliations reconciliation ON reconciliation.tenant_id=binding.tenant_id \
+           AND reconciliation.id=binding.reconciliation_id \
+         WHERE binding.tenant_id=$1 AND binding.task_id=$2 FOR UPDATE OF binding,reconciliation",
+        vec![tenant_id.into(), task_id.into()],
+    )
+    .await?;
+    let Some(bound) = bound else {
+        return Ok(());
+    };
+    if bound.status == crate::reconciliation::ReconciliationState::Cancelled.as_str() {
+        return Ok(());
+    }
+    if bound.status != crate::reconciliation::ReconciliationState::ReadyToExecute.as_str() {
+        return Err(WorkPlanError::Conflict(
+            "a Reconciliation Task can only be skipped or cancelled before Job execution starts",
+        ));
+    }
+    crate::reconciliation::transition_in(
+        tx,
+        crate::reconciliation::ReconciliationTransitionCommand {
+            tenant_id,
+            reconciliation_id: bound.reconciliation_id,
+            expected_state: crate::reconciliation::ReconciliationState::ReadyToExecute,
+            expected_revision: bound.revision,
+            next_state: crate::reconciliation::ReconciliationState::Cancelled,
+            actor_principal_id,
+            metadata: json!({
+                "stage":"workplan_task_cancelled_before_job_enqueue",
+                "task_id":task_id,
+                "cancelled_by_principal_id":actor_principal_id
+            }),
+            links: crate::reconciliation::ReconciliationLinks::default(),
+        },
+    )
+    .await
+    .map_err(WorkPlanError::Reconciliation)?;
+    Ok(())
+}
+
+async fn has_active_reconciliation_execution(
+    tx: &sea_orm::DatabaseTransaction,
+    tenant_id: Uuid,
+    work_plan_id: Uuid,
+) -> Result<bool, WorkPlanError> {
+    let active: Option<Exists> = fetch_one(
+        tx,
+        "SELECT EXISTS( \
+           SELECT 1 FROM reconciliation_work_plan_task_bindings binding \
+           JOIN resource_reconciliations reconciliation \
+             ON reconciliation.tenant_id=binding.tenant_id \
+            AND reconciliation.id=binding.reconciliation_id \
+           WHERE binding.tenant_id=$1 AND binding.work_plan_id=$2 \
+             AND reconciliation.status IN ('executing','verification_pending','indeterminate') \
+         ) AS exists",
+        vec![tenant_id.into(), work_plan_id.into()],
+    )
+    .await?;
+    Ok(active.is_some_and(|row| row.exists))
+}
+
+#[derive(FromQueryResult)]
 struct Exists {
     exists: bool,
 }
@@ -1718,6 +1799,13 @@ pub async fn decide_required_task_skip(
     let id = Uuid::new_v4();
     execute(&tx,"INSERT INTO work_plan_task_skip_decisions (id,tenant_id,skip_request_id,decided_by_principal_id,decision,reason) VALUES ($1,$2,$3,$4,$5,$6)",vec![id.into(),context.tenant_id.into(),request_id.into(),context.principal_id.into(),decision.clone().into(),reason.clone().into()]).await?;
     if decision == "approved" {
+        cancel_bound_reconciliation_task_in(
+            &tx,
+            context.tenant_id,
+            request.task_id,
+            context.principal_id,
+        )
+        .await?;
         execute(&tx,"UPDATE work_plan_tasks SET status='skipped',result_summary=$3,result=$4,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),request.task_id.into(),Some(request.reason.clone()).into(),json!({"skip_reason":request.reason,"approved_by":context.principal_id}).into()]).await?;
     }
     execute(&tx,"UPDATE work_plans SET version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",vec![context.tenant_id.into(),request.work_plan_id.into()]).await?;
@@ -1813,6 +1901,17 @@ pub async fn resolve_task(
     if task.status != "indeterminate" || matches!(wp.status.as_str(), "completed" | "cancelled") {
         return Err(WorkPlanError::Conflict(
             "only an unresolved Indeterminate Task in an open WorkPlan can be resolved",
+        ));
+    }
+    let reconciliation_bound: Option<Exists> = fetch_one(
+        &tx,
+        "SELECT EXISTS(SELECT 1 FROM reconciliation_work_plan_task_bindings WHERE tenant_id=$1 AND task_id=$2) AS exists",
+        vec![context.tenant_id.into(), task_id.into()],
+    )
+    .await?;
+    if reconciliation_bound.is_some_and(|row| row.exists) {
+        return Err(WorkPlanError::Conflict(
+            "Reconciliation Tasks must be resolved through the linked Job resolution operation",
         ));
     }
     let attempt:Option<TaskAttempt>=fetch_one(&tx,"SELECT id,attempt_number,status,started_by_principal_id,started_at,finished_at,result_summary,result FROM work_plan_task_attempts WHERE tenant_id=$1 AND task_id=$2 AND id=$3",vec![context.tenant_id.into(),task_id.into(),input.attempt_id.into()]).await?;
@@ -2110,14 +2209,54 @@ pub async fn transition_work_plan(
                     "failing a WorkPlan requires a reason",
                 ));
             }
+            if has_active_reconciliation_execution(&tx, context.tenant_id, work_plan_id).await? {
+                return Err(WorkPlanError::Conflict(
+                    "linked Reconciliation execution and post-Apply verification must be resolved before failing the WorkPlan",
+                ));
+            }
+            let blockers: Option<Exists> = fetch_one(
+                &tx,
+                "SELECT EXISTS(SELECT 1 FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND status IN ('running','indeterminate')) AS exists",
+                vec![context.tenant_id.into(), work_plan_id.into()],
+            )
+            .await?;
+            if blockers.is_some_and(|row| row.exists) {
+                return Err(WorkPlanError::Conflict(
+                    "running or Indeterminate Tasks must be resolved before failing the WorkPlan",
+                ));
+            }
             ("failed", false)
         }
         ("cancel", status) if !matches!(status, "completed" | "cancelled") => {
+            if has_active_reconciliation_execution(&tx, context.tenant_id, work_plan_id).await? {
+                return Err(WorkPlanError::Conflict(
+                    "linked Reconciliation execution and post-Apply verification must be resolved before cancelling the WorkPlan",
+                ));
+            }
             let blockers:Option<Exists>=fetch_one(&tx,"SELECT EXISTS(SELECT 1 FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND status IN ('running','indeterminate')) AS exists",vec![context.tenant_id.into(),work_plan_id.into()]).await?;
             if blockers.is_some_and(|x| x.exists) {
                 return Err(WorkPlanError::Conflict(
                     "running or Indeterminate Tasks must be resolved before cancelling the WorkPlan",
                 ));
+            }
+            let bound_tasks: Vec<TaskId> = fetch_all(
+                &tx,
+                "SELECT binding.task_id AS id FROM reconciliation_work_plan_task_bindings binding \
+                 JOIN work_plan_tasks task ON task.tenant_id=binding.tenant_id \
+                   AND task.work_plan_id=binding.work_plan_id AND task.id=binding.task_id \
+                 WHERE binding.tenant_id=$1 AND binding.work_plan_id=$2 AND task.status='pending' \
+                 ORDER BY binding.task_id",
+                vec![context.tenant_id.into(), work_plan_id.into()],
+            )
+            .await?;
+            for task in bound_tasks {
+                cancel_bound_reconciliation_task_in(
+                    &tx,
+                    context.tenant_id,
+                    task.id,
+                    context.principal_id,
+                )
+                .await?;
             }
             execute(&tx,"UPDATE work_plan_tasks SET status='cancelled',version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND work_plan_id=$2 AND status='pending'",vec![context.tenant_id.into(),work_plan_id.into()]).await?;
             ("cancelled", false)
@@ -2199,6 +2338,11 @@ pub async fn complete_work_plan(
     if !matches!(wp.status.as_str(), "in_progress" | "verification") {
         return Err(WorkPlanError::Conflict(
             "only an In Progress or Verification WorkPlan can be completed",
+        ));
+    }
+    if has_active_reconciliation_execution(&tx, context.tenant_id, work_plan_id).await? {
+        return Err(WorkPlanError::Conflict(
+            "linked Reconciliation execution and post-Apply verification must finish before completing the WorkPlan",
         ));
     }
     let required_skips:Vec<TaskId>=fetch_all(&tx,"SELECT id FROM work_plan_tasks t WHERE tenant_id=$1 AND work_plan_id=$2 AND required AND status='skipped' AND task_type<>'verification' ORDER BY id",vec![context.tenant_id.into(),work_plan_id.into()]).await?;

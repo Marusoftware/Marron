@@ -443,6 +443,25 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
         .map_err(map_operations_error)?;
 
         if verified.run.status == "succeeded" {
+            crate::reconciliation_execution::mark_verification_pending(
+                &self.db,
+                context.lease().tenant_id,
+                binding.task_id,
+                crate::reconciliation_execution::SuccessfulOperationRuns {
+                    job_id: context.lease().job_id,
+                    job_attempt_number: context.lease().attempt_number,
+                    job_generation: context.lease().generation,
+                    apply_run_id: applied.run.id,
+                    verify_run_id: verified.run.id,
+                },
+            )
+            .await
+            .map_err(|_| {
+                failed(
+                    "mtu_readback_schedule_failed",
+                    "MTU Apply and Operations Verify succeeded, but durable Discovery read-back could not be scheduled",
+                )
+            })?;
             let result = json!({
                 "operation": MUTATION_KIND,
                 "operation_plan_id": plan.input.operation_plan_id,
@@ -452,8 +471,9 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
                 "resource_id": resource_id,
                 "interface": plan.interface,
                 "mtu": plan.mtu,
-                "outcome": "verified",
-                "desired_state_verified": true
+                "outcome": "apply_verified_readback_pending",
+                "desired_state_verified": false,
+                "readback_required": true
             });
             return Ok(result);
         }

@@ -1297,27 +1297,27 @@ struct AuthorizationTargetSnapshot {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReconciliationMtuBinding {
-    reconciliation_id: Uuid,
-    reconciliation_revision: i64,
-    desired_state_id: Uuid,
-    desired_state_version: i64,
-    desired_state_digest: String,
-    source_drift_id: Uuid,
-    source_path: String,
-    source_desired_value: JsonValue,
-    source_observed_value: JsonValue,
-    source_observation_id: Uuid,
-    source_snapshot_id: Uuid,
-    source_observation_json_pointer: String,
-    current_observation_id: Uuid,
-    current_snapshot_id: Uuid,
-    current_observation_json_pointer: String,
-    authorization_id: Uuid,
-    authorization_fingerprint: String,
-    authorization_revision: DateTime<Utc>,
-    interface_id: Uuid,
-    interface_name: String,
+pub(crate) struct ReconciliationMtuBinding {
+    pub(crate) reconciliation_id: Uuid,
+    pub(crate) reconciliation_revision: i64,
+    pub(crate) desired_state_id: Uuid,
+    pub(crate) desired_state_version: i64,
+    pub(crate) desired_state_digest: String,
+    pub(crate) source_drift_id: Uuid,
+    pub(crate) source_path: String,
+    pub(crate) source_desired_value: JsonValue,
+    pub(crate) source_observed_value: JsonValue,
+    pub(crate) source_observation_id: Uuid,
+    pub(crate) source_snapshot_id: Uuid,
+    pub(crate) source_observation_json_pointer: String,
+    pub(crate) current_observation_id: Uuid,
+    pub(crate) current_snapshot_id: Uuid,
+    pub(crate) current_observation_json_pointer: String,
+    pub(crate) authorization_id: Uuid,
+    pub(crate) authorization_fingerprint: String,
+    pub(crate) authorization_revision: DateTime<Utc>,
+    pub(crate) interface_id: Uuid,
+    pub(crate) interface_name: String,
 }
 
 #[derive(FromQueryResult)]
@@ -1346,7 +1346,7 @@ struct PrincipalAuthority {
 /// Recheck every immutable 3.3-C source and current-state link used by a
 /// Reconciliation MTU Plan. Callers run this once before adapter preview and
 /// again while holding the Plan / Resource transaction locks before commit.
-async fn validate_reconciliation_mtu_evidence(
+pub(crate) async fn validate_reconciliation_mtu_evidence(
     db: &impl ConnectionTrait,
     details: &PlanDetails,
     lock_rows: bool,
@@ -1415,10 +1415,17 @@ async fn validate_reconciliation_mtu_evidence(
         "the source Reconciliation no longer exists",
     ))?;
     let resource_id = details.resource_ids[0];
+    let lifecycle_bound = matches!(
+        reconciliation.status.as_str(),
+        "ready_to_execute" | "executing" | "verification_pending" | "indeterminate"
+    ) && reconciliation.revision >= binding.reconciliation_revision
+        && reconciliation.work_plan_id.is_some()
+        && reconciliation.work_plan_task_id.is_some();
     if reconciliation.resource_id != resource_id
         || reconciliation.plan_id != Some(details.plan.id)
-        || reconciliation.status != "plan_ready"
-        || reconciliation.revision != binding.reconciliation_revision
+        || !((reconciliation.status == "plan_ready"
+            && reconciliation.revision == binding.reconciliation_revision)
+            || lifecycle_bound)
         || reconciliation.desired_state_id != binding.desired_state_id
         || reconciliation.desired_state_version != binding.desired_state_version
         || reconciliation.desired_state_digest != binding.desired_state_digest
@@ -1795,7 +1802,7 @@ async fn invalidate_reconciliation_approvals_after_abort(
     Ok(())
 }
 
-async fn validate_reconciliation_apply_approval(
+pub(crate) async fn validate_reconciliation_apply_approval(
     tx: &impl ConnectionTrait,
     details: &PlanDetails,
     lock_policy_subjects: bool,
@@ -2897,7 +2904,7 @@ async fn start_run(
             return Err(error);
         }
     }
-    ensure_reconciliation_apply_deferred(&details.plan, phase)?;
+    ensure_reconciliation_apply_deferred(&details.plan, phase, false)?;
     let request = AdapterPlanRequest {
         tenant_id,
         adapter_id: details.plan.adapter_id.clone(),
@@ -3635,7 +3642,21 @@ async fn start_job_run(
             "a Discovery authorization target changed after Preview; generate a new Preview",
         ));
     }
-    ensure_reconciliation_apply_deferred(&details.plan, phase)?;
+    let reconciliation_job_binding_valid =
+        if phase == "apply" && details.plan.reconciliation_id.is_some() {
+            validate_reconciliation_job_task_binding(
+                &tx,
+                &details,
+                lease,
+                binding.work_plan_id,
+                binding.task_id,
+            )
+            .await?;
+            true
+        } else {
+            false
+        };
+    ensure_reconciliation_apply_deferred(&details.plan, phase, reconciliation_job_binding_valid)?;
     let request = AdapterExecutionRequest {
         plan_id,
         plan_digest: digest,
@@ -5000,6 +5021,14 @@ async fn revalidate_job_run_authority(
         if details.plan.reconciliation_id.is_some() {
             validate_reconciliation_mtu_evidence(tx, &details, true).await?;
             validate_reconciliation_apply_approval(tx, &details, true).await?;
+            validate_reconciliation_job_task_binding(
+                tx,
+                &details,
+                lease,
+                binding.work_plan_id,
+                binding.task_id,
+            )
+            .await?;
             let current_principal: OperationsJobPrincipal = fetch_one(
                 tx,
                 "SELECT principal.kind,principal.is_system_admin, \
@@ -6752,16 +6781,126 @@ fn plan_warnings(plan: &OperationPlan) -> Vec<String> {
     warnings
 }
 
-/// Phase 3.3-D ends after Preview and human Approval. Keep the existing
-/// Operations and Job execution entry points from starting a Reconciliation
-/// mutation until a later phase explicitly connects the workflow to Apply.
+#[derive(FromQueryResult)]
+struct ReconciliationJobTaskBinding {
+    resource_id: Uuid,
+    work_plan_id: Uuid,
+    task_id: Uuid,
+    operation_plan_id: Uuid,
+    plan_digest: String,
+    preview_id: Uuid,
+    preview_revision: i64,
+    plan_reconciliation_revision: i64,
+    desired_state_id: Uuid,
+    desired_state_version: i64,
+    desired_state_digest: String,
+    authorization_id: Uuid,
+    authorization_fingerprint: String,
+    authorization_revision: DateTime<Utc>,
+    interface_id: Uuid,
+    interface_name: String,
+    reconciliation_status: String,
+    reconciliation_revision: i64,
+    linked_work_plan_id: Option<Uuid>,
+    linked_task_id: Option<Uuid>,
+    linked_job_id: Option<Uuid>,
+    task_kind: String,
+    task_payload: JsonValue,
+}
+
+async fn validate_reconciliation_job_task_binding(
+    tx: &impl ConnectionTrait,
+    details: &PlanDetails,
+    lease: &crate::jobs::JobLease,
+    work_plan_id: Uuid,
+    task_id: Uuid,
+) -> Result<(), OperationsError> {
+    let reconciliation_id = details
+        .plan
+        .reconciliation_id
+        .ok_or(OperationsError::Conflict(
+            "Reconciliation identity is missing from the MTU Plan",
+        ))?;
+    let binding: Option<ReconciliationJobTaskBinding> = fetch_one(
+        tx,
+        "SELECT binding.resource_id,binding.work_plan_id,binding.task_id,binding.operation_plan_id, \
+                binding.plan_digest,binding.preview_id,binding.preview_revision,binding.plan_reconciliation_revision, \
+                binding.desired_state_id,binding.desired_state_version,binding.desired_state_digest, \
+                binding.authorization_id,binding.authorization_fingerprint,binding.authorization_revision, \
+                binding.interface_id,binding.interface_name,reconciliation.status AS reconciliation_status, \
+                reconciliation.revision AS reconciliation_revision,reconciliation.work_plan_id AS linked_work_plan_id, \
+                reconciliation.work_plan_task_id AS linked_task_id,reconciliation.job_id AS linked_job_id, \
+                task.task_kind,task.task_payload \
+         FROM reconciliation_work_plan_task_bindings binding \
+         JOIN resource_reconciliations reconciliation ON reconciliation.tenant_id=binding.tenant_id \
+           AND reconciliation.id=binding.reconciliation_id \
+         JOIN work_plan_tasks task ON task.tenant_id=binding.tenant_id AND task.work_plan_id=binding.work_plan_id \
+           AND task.id=binding.task_id \
+         WHERE binding.tenant_id=$1 AND binding.reconciliation_id=$2 AND binding.work_plan_id=$3 \
+           AND binding.task_id=$4 FOR UPDATE OF binding,reconciliation,task",
+        vec![lease.tenant_id.into(), reconciliation_id.into(), work_plan_id.into(), task_id.into()],
+    ).await?;
+    let binding = binding.ok_or(OperationsError::Conflict(
+        "Reconciliation Apply requires its immutable WorkPlan Task binding",
+    ))?;
+    let source: ReconciliationMtuBinding =
+        serde_json::from_value(details.plan.reconciliation_binding.clone().ok_or(
+            OperationsError::Conflict("Operation Plan Reconciliation evidence is missing"),
+        )?)
+        .map_err(|_| {
+            OperationsError::Conflict("Operation Plan Reconciliation evidence is invalid")
+        })?;
+    let payload_plan = binding
+        .task_payload
+        .get("operation_plan_id")
+        .and_then(JsonValue::as_str);
+    let payload_digest = binding
+        .task_payload
+        .get("plan_digest")
+        .and_then(JsonValue::as_str);
+    let expected_plan_id = details.plan.id.to_string();
+    let valid = binding.resource_id == details.resource_ids.first().copied().unwrap_or_default()
+        && binding.operation_plan_id == details.plan.id
+        && binding.plan_digest == details.plan.plan_digest.as_deref().unwrap_or_default()
+        && Some(binding.preview_id) == details.plan.preview_id
+        && binding.preview_revision == details.plan.preview_revision
+        && binding.plan_reconciliation_revision == source.reconciliation_revision
+        && binding.desired_state_id == source.desired_state_id
+        && binding.desired_state_version == source.desired_state_version
+        && binding.desired_state_digest == source.desired_state_digest
+        && binding.authorization_id == source.authorization_id
+        && binding.authorization_fingerprint == source.authorization_fingerprint
+        && binding.authorization_revision == source.authorization_revision
+        && binding.interface_id == source.interface_id
+        && binding.interface_name == source.interface_name
+        && binding.work_plan_id == work_plan_id
+        && binding.task_id == task_id
+        && binding.reconciliation_status == "executing"
+        && binding.reconciliation_revision >= binding.plan_reconciliation_revision + 2
+        && binding.linked_work_plan_id == Some(work_plan_id)
+        && binding.linked_task_id == Some(task_id)
+        && binding.linked_job_id == Some(lease.job_id)
+        && binding.task_kind == "resource.interface.mtu.set"
+        && payload_plan == Some(expected_plan_id.as_str())
+        && payload_digest == details.plan.plan_digest.as_deref();
+    if !valid {
+        return Err(OperationsError::Conflict(
+            "Reconciliation Task, Job, Plan, Preview, or Desired State binding changed before Apply",
+        ));
+    }
+    Ok(())
+}
+
+/// Apply is available only after Phase 3.3-E created and explicitly enqueued
+/// the exact immutable WorkPlan Task binding. Direct Apply remains deferred.
 fn ensure_reconciliation_apply_deferred(
     plan: &OperationPlan,
     phase: &str,
+    trusted_job_binding: bool,
 ) -> Result<(), OperationsError> {
-    if phase == "apply" && plan.reconciliation_id.is_some() {
+    if phase == "apply" && plan.reconciliation_id.is_some() && !trusted_job_binding {
         return Err(OperationsError::Conflict(
-            "Reconciliation Apply is not enabled in Phase 3.3-D",
+            "Reconciliation Apply requires the explicitly enqueued, approved WorkPlan Task",
         ));
     }
     Ok(())

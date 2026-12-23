@@ -26,6 +26,7 @@ pub mod m20261221_000025_phase3_3_a_reconciliation;
 pub mod m20261222_000026_phase3_3_b_request_intake_worker;
 pub mod m20261222_000027_phase3_3_c_typed_mtu_plan;
 pub mod m20261223_000028_phase3_3_d_preview_approval;
+pub mod m20261224_000029_phase3_3_e_workplan_job_mtu_integration;
 
 use sea_orm_migration::prelude::*;
 
@@ -63,6 +64,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000026_phase3_3_b_request_intake_worker::Migration),
             Box::new(m20261222_000027_phase3_3_c_typed_mtu_plan::Migration),
             Box::new(m20261223_000028_phase3_3_d_preview_approval::Migration),
+            Box::new(m20261224_000029_phase3_3_e_workplan_job_mtu_integration::Migration),
         ]
     }
 }

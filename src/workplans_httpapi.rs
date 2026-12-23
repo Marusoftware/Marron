@@ -359,6 +359,7 @@ fn workplan_api_error(error: WorkPlanError) -> ApiError {
         ),
         WorkPlanError::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
         WorkPlanError::Database(error) => database_api_error(error),
+        WorkPlanError::Reconciliation(error) => ApiError(StatusCode::CONFLICT, error.to_string()),
     }
 }
 
@@ -375,6 +376,30 @@ fn workplan_job_api_error(error: WorkPlanJobError) -> ApiError {
         }
         WorkPlanJobError::Database(error) => database_api_error(error),
         WorkPlanJobError::Job(error) => job_api_error(error),
+        WorkPlanJobError::Reconciliation(error) => match error {
+            crate::reconciliation_execution::ReconciliationExecutionError::Invalid(message) => {
+                ApiError(StatusCode::BAD_REQUEST, message.into())
+            }
+            crate::reconciliation_execution::ReconciliationExecutionError::NotFound => ApiError(
+                StatusCode::NOT_FOUND,
+                "Reconciliation Task binding not found".into(),
+            ),
+            crate::reconciliation_execution::ReconciliationExecutionError::Conflict(message) => {
+                ApiError(StatusCode::CONFLICT, message.into())
+            }
+            crate::reconciliation_execution::ReconciliationExecutionError::PermissionDenied => {
+                ApiError(StatusCode::FORBIDDEN, "permission denied".into())
+            }
+            crate::reconciliation_execution::ReconciliationExecutionError::Database(error) => {
+                database_api_error(error)
+            }
+            crate::reconciliation_execution::ReconciliationExecutionError::Reconciliation(
+                error,
+            ) => ApiError(StatusCode::CONFLICT, error.to_string()),
+            crate::reconciliation_execution::ReconciliationExecutionError::Operations(error) => {
+                ApiError(StatusCode::CONFLICT, error.to_string())
+            }
+        },
     }
 }
 

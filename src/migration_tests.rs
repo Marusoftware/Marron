@@ -66,6 +66,7 @@ mod tests {
                 "m20261222_000026_phase3_3_b_request_intake_worker",
                 "m20261222_000027_phase3_3_c_typed_mtu_plan",
                 "m20261223_000028_phase3_3_d_preview_approval",
+                "m20261224_000029_phase3_3_e_workplan_job_mtu_integration",
             ]
         );
     }

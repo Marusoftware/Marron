@@ -20,11 +20,16 @@ mod tests {
 
     use crate::{
         adapters,
+        auth::AuthContext,
         entities::discovery_authorization,
+        jobs::{JobContext, JobHandler, JobHandlerError, JobRegistry, JobRetrySafety},
         migration::Migrator,
         operations::{self, adapter::*},
         reconciliation::{self, ReconciliationState},
+        reconciliation_execution::{self, CreateReconciliationTask},
         reconciliation_plan::{self, ReconciliationPlanError},
+        workplan_jobs,
+        workplans::{self, AddResourceTarget, AssignWorkPlan, CreateWorkPlan},
     };
 
     struct Fixture {
@@ -41,6 +46,19 @@ mod tests {
     }
 
     struct PreviewOnlyBridge;
+
+    struct DormantMtuJobHandler;
+
+    #[async_trait]
+    impl JobHandler for DormantMtuJobHandler {
+        async fn execute(
+            &self,
+            _context: JobContext,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, JobHandlerError> {
+            Ok(json!({"test_handler":"not_executed"}))
+        }
+    }
 
     #[async_trait]
     impl OperationsAdapterBridge for PreviewOnlyBridge {
@@ -352,6 +370,169 @@ mod tests {
         .await
         .expect("a different active Principal approves the Preview");
         (typed_plan.plan.id, digest)
+    }
+
+    async fn create_reconciliation_work_plan(
+        fixture: &Fixture,
+    ) -> (AuthContext, workplans::WorkPlan) {
+        let context = AuthContext {
+            principal_id: fixture.principal_id,
+            tenant_id: fixture.tenant_id,
+            kind: "user".into(),
+            is_system_admin: true,
+            session_id: Uuid::new_v4(),
+        };
+        let created = workplans::create_work_plan(
+            &fixture.db,
+            &context,
+            CreateWorkPlan {
+                client_request_id: None,
+                title: "Approved Reconciliation MTU change".into(),
+                description: None,
+                work_type: Some("configuration".into()),
+                priority: Some("high".into()),
+                planned_start_at: None,
+                planned_end_at: None,
+                progress_mode: None,
+            },
+        )
+        .await
+        .expect("create WorkPlan for the approved Reconciliation");
+        workplans::assign_work_plan(
+            &fixture.db,
+            &context,
+            created.id,
+            AssignWorkPlan {
+                expected_version: created.version,
+                principal_id: fixture.principal_id,
+                assignment_kind: "responsible".into(),
+                reason: None,
+            },
+        )
+        .await
+        .expect("assign a responsible WorkPlan owner");
+        let after_assignment =
+            workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, created.id)
+                .await
+                .expect("read WorkPlan after assignment");
+        workplans::add_resource_target(
+            &fixture.db,
+            &context,
+            created.id,
+            AddResourceTarget {
+                expected_version: after_assignment.version,
+                resource_id: fixture.resource_id,
+                target_role: Some("target".into()),
+            },
+        )
+        .await
+        .expect("bind the one approved Resource as WorkPlan target");
+        let after_target =
+            workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, created.id)
+                .await
+                .expect("read WorkPlan after adding its target");
+        let planned = workplans::transition_work_plan(
+            &fixture.db,
+            &context,
+            created.id,
+            after_target.version,
+            "plan",
+            None,
+        )
+        .await
+        .expect("plan the single-Resource WorkPlan");
+        (context, planned)
+    }
+
+    async fn create_approved_reconciliation_task(
+        fixture: &Fixture,
+    ) -> (AuthContext, workplans::WorkPlan, workplans::WorkPlanTask) {
+        let (context, plan) = create_reconciliation_work_plan(fixture).await;
+        let task = reconciliation_execution::create_work_plan_task(
+            &fixture.db,
+            &context,
+            fixture.reconciliation_id,
+            CreateReconciliationTask {
+                work_plan_id: plan.id,
+                expected_work_plan_version: plan.version,
+                client_request_id: Uuid::new_v4(),
+            },
+        )
+        .await
+        .expect("create the explicit approved Reconciliation Task");
+        (context, plan, task)
+    }
+
+    async fn enqueue_approved_reconciliation_task(
+        fixture: &Fixture,
+    ) -> (
+        AuthContext,
+        workplans::WorkPlan,
+        workplans::WorkPlanTask,
+        Uuid,
+    ) {
+        let (context, plan, task) = create_approved_reconciliation_task(fixture).await;
+        workplans::transition_work_plan(
+            &fixture.db,
+            &context,
+            plan.id,
+            plan.version + 1,
+            "start",
+            Some("Begin the explicitly approved MTU operation".into()),
+        )
+        .await
+        .expect("start the WorkPlan after explicit Task creation");
+
+        let mut registry = JobRegistry::new();
+        registry
+            .register(
+                "resource.interface.mtu.set",
+                JobRetrySafety::NonReplayable,
+                DormantMtuJobHandler,
+            )
+            .expect("register a dormant test handler without executing device changes");
+        let job = workplan_jobs::enqueue_task_job(
+            &fixture.db,
+            &context,
+            task.id,
+            task.version,
+            None,
+            false,
+            &registry,
+        )
+        .await
+        .expect("explicitly enqueue the single Task Job");
+        (context, plan, task, job.job_id)
+    }
+
+    async fn project_reconciliation_job_event(
+        fixture: &Fixture,
+        task_id: Uuid,
+        job_id: Uuid,
+        job_status: &str,
+        event_type: &str,
+        event_payload: serde_json::Value,
+    ) {
+        let tx = fixture
+            .db
+            .begin()
+            .await
+            .expect("begin Job projection transaction");
+        reconciliation_execution::project_job_event_in(
+            &tx,
+            reconciliation_execution::JobEventProjection {
+                tenant_id: fixture.tenant_id,
+                task_id,
+                job_id,
+                requested_by_principal_id: fixture.principal_id,
+                job_status,
+                event_type,
+                event_payload: &event_payload,
+            },
+        )
+        .await
+        .expect("project the Job outcome into Reconciliation");
+        tx.commit().await.expect("commit Job projection");
     }
 
     async fn assert_approval_invalidated(fixture: &Fixture, plan_id: Uuid, reason: &str) {
@@ -1956,5 +2137,473 @@ mod tests {
             .await,
             1
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_task_creation_is_explicit_and_workplan_cancellation_is_atomic() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (context, plan, task) = create_approved_reconciliation_task(&fixture).await;
+
+        assert_eq!(task.task_type, "automated");
+        assert_eq!(task.task_kind, "resource.interface.mtu.set");
+        let bound = reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+            .await
+            .expect("read bound Reconciliation");
+        assert_eq!(
+            task.task_payload,
+            json!({"operation_plan_id":bound.plan_id,"plan_digest":bound.plan_digest})
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM jobs WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "creating the Task must not enqueue a Job"
+        );
+        assert_eq!(bound.status, ReconciliationState::ReadyToExecute.as_str());
+        assert_eq!(bound.work_plan_id, Some(plan.id));
+        assert_eq!(bound.work_plan_task_id, Some(task.id));
+
+        let current_plan = workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, plan.id)
+            .await
+            .expect("read WorkPlan before cancellation");
+        let cancelled = workplans::transition_work_plan(
+            &fixture.db,
+            &context,
+            plan.id,
+            current_plan.version,
+            "cancel",
+            Some("Cancel the approved change before Job enqueue".into()),
+        )
+        .await
+        .expect("cancel the WorkPlan and its pending Reconciliation Task atomically");
+        assert_eq!(cancelled.status, "cancelled");
+        let task_after_cancel = workplans::get_task(&fixture.db, fixture.tenant_id, task.id)
+            .await
+            .expect("read cancelled Reconciliation Task");
+        assert_eq!(task_after_cancel.status, "cancelled");
+        let reconciliation_after_cancel =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read cancelled Reconciliation");
+        assert_eq!(
+            reconciliation_after_cancel.status,
+            ReconciliationState::Cancelled.as_str()
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM jobs WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_task_creation_is_idempotent_and_one_per_reconciliation() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (context, plan) = create_reconciliation_work_plan(&fixture).await;
+        let client_request_id = Uuid::new_v4();
+        let input = CreateReconciliationTask {
+            work_plan_id: plan.id,
+            expected_work_plan_version: plan.version,
+            client_request_id,
+        };
+
+        let first = reconciliation_execution::create_work_plan_task(
+            &fixture.db,
+            &context,
+            fixture.reconciliation_id,
+            input,
+        )
+        .await
+        .expect("create the one approved Reconciliation Task");
+        let duplicate = reconciliation_execution::create_work_plan_task(
+            &fixture.db,
+            &context,
+            fixture.reconciliation_id,
+            input,
+        )
+        .await
+        .expect("repeat the same idempotent Task creation request");
+        assert_eq!(duplicate.id, first.id);
+
+        let current_plan = workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, plan.id)
+            .await
+            .expect("read WorkPlan after Task creation");
+        let second_request = reconciliation_execution::create_work_plan_task(
+            &fixture.db,
+            &context,
+            fixture.reconciliation_id,
+            CreateReconciliationTask {
+                work_plan_id: plan.id,
+                expected_work_plan_version: current_plan.version,
+                client_request_id: Uuid::new_v4(),
+            },
+        )
+        .await;
+        assert!(
+            second_request.is_err(),
+            "a second client request cannot create another Task for the same Reconciliation"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM work_plan_tasks WHERE tenant_id=$1 AND task_kind='resource.interface.mtu.set'",
+                fixture.tenant_id,
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM reconciliation_work_plan_task_bindings WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_explicit_enqueue_hands_off_to_one_job_and_moves_reconciliation_to_executing()
+     {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (context, plan, task) = create_approved_reconciliation_task(&fixture).await;
+        workplans::transition_work_plan(
+            &fixture.db,
+            &context,
+            plan.id,
+            plan.version + 1,
+            "start",
+            Some("Begin the explicitly approved MTU operation".into()),
+        )
+        .await
+        .expect("start the WorkPlan after explicit Task creation");
+
+        let mut registry = JobRegistry::new();
+        registry
+            .register(
+                "resource.interface.mtu.set",
+                JobRetrySafety::NonReplayable,
+                DormantMtuJobHandler,
+            )
+            .expect("register a dormant test handler without executing device changes");
+        let job = workplan_jobs::enqueue_task_job(
+            &fixture.db,
+            &context,
+            task.id,
+            task.version,
+            None,
+            false,
+            &registry,
+        )
+        .await
+        .expect("explicitly enqueue the single Task Job");
+        assert_eq!(job.kind, "resource.interface.mtu.set");
+        assert_eq!(job.status, "queued");
+
+        let duplicate = workplan_jobs::enqueue_task_job(
+            &fixture.db,
+            &context,
+            task.id,
+            task.version,
+            None,
+            false,
+            &registry,
+        )
+        .await
+        .expect("repeated enqueue returns the existing Job");
+        assert_eq!(duplicate.job_id, job.job_id);
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM jobs WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            1,
+            "repeated enqueue must not create a second Job"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "enqueue must not execute an Operation"
+        );
+        let executing =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Reconciliation after atomic Job handoff");
+        assert_eq!(executing.status, ReconciliationState::Executing.as_str());
+        assert_eq!(executing.job_id, Some(job.job_id));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_indeterminate_human_resolution_updates_reconciliation_and_schedules_readback()
+     {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (_context, _plan, task, job_id) = enqueue_approved_reconciliation_task(&fixture).await;
+
+        project_reconciliation_job_event(
+            &fixture,
+            task.id,
+            job_id,
+            "indeterminate",
+            "job.indeterminate",
+            json!({}),
+        )
+        .await;
+        let indeterminate =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Indeterminate Reconciliation");
+        assert_eq!(
+            indeterminate.status,
+            ReconciliationState::Indeterminate.as_str()
+        );
+
+        project_reconciliation_job_event(
+            &fixture,
+            task.id,
+            job_id,
+            "retry_waiting",
+            "job.reconciled",
+            json!({"decision":"confirmed_not_applied"}),
+        )
+        .await;
+        let retrying =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Reconciliation after confirmed-not-applied resolution");
+        assert_eq!(retrying.status, ReconciliationState::Executing.as_str());
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM reconciliation_verification_leases WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "confirmed-not-applied must not schedule convergence read-back"
+        );
+
+        project_reconciliation_job_event(
+            &fixture,
+            task.id,
+            job_id,
+            "indeterminate",
+            "job.indeterminate",
+            json!({}),
+        )
+        .await;
+        project_reconciliation_job_event(
+            &fixture,
+            task.id,
+            job_id,
+            "succeeded",
+            "job.reconciled",
+            json!({"decision":"confirmed_succeeded"}),
+        )
+        .await;
+        let verifying =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Reconciliation after confirmed-success resolution");
+        assert_eq!(
+            verifying.status,
+            ReconciliationState::VerificationPending.as_str()
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM reconciliation_verification_leases WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            1,
+            "confirmed-success schedules read-only verification"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_workplan_cannot_close_while_post_apply_readback_is_pending() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (context, plan, task, _job_id) = enqueue_approved_reconciliation_task(&fixture).await;
+
+        let tx = fixture
+            .db
+            .begin()
+            .await
+            .expect("begin read-back fixture transaction");
+        let current =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read executing Reconciliation");
+        reconciliation::transition_in(
+            &tx,
+            reconciliation::ReconciliationTransitionCommand {
+                tenant_id: fixture.tenant_id,
+                reconciliation_id: fixture.reconciliation_id,
+                expected_state: ReconciliationState::Executing,
+                expected_revision: current.revision,
+                next_state: ReconciliationState::VerificationPending,
+                actor_principal_id: fixture.principal_id,
+                metadata: json!({"stage":"test_post_apply_readback_pending"}),
+                links: reconciliation::ReconciliationLinks::default(),
+            },
+        )
+        .await
+        .expect("mark the successful Job as awaiting fresh Discovery");
+        tx.execute_unprepared(&format!(
+            "INSERT INTO reconciliation_verification_leases (tenant_id,reconciliation_id,verification_started_at) VALUES ('{}','{}',clock_timestamp())",
+            fixture.tenant_id, fixture.reconciliation_id
+        ))
+        .await
+        .expect("create durable read-back lease");
+        tx.execute_unprepared(&format!(
+            "UPDATE work_plan_tasks SET status='succeeded',result_summary='Job succeeded, read-back pending',version=version+1,updated_at=clock_timestamp() WHERE tenant_id='{}' AND id='{}' AND status='running'",
+            fixture.tenant_id, task.id
+        ))
+        .await
+        .expect("project the successful mutation Job onto its Task");
+        tx.commit().await.expect("commit read-back pending fixture");
+
+        let current_plan = workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, plan.id)
+            .await
+            .expect("read WorkPlan before close attempts");
+        assert!(
+            workplans::transition_work_plan(
+                &fixture.db,
+                &context,
+                plan.id,
+                current_plan.version,
+                "cancel",
+                Some("Attempt to close before Discovery completes".into()),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            workplans::transition_work_plan(
+                &fixture.db,
+                &context,
+                plan.id,
+                current_plan.version,
+                "fail",
+                Some("Attempt to fail before Discovery completes".into()),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            workplans::complete_work_plan(
+                &fixture.db,
+                &context,
+                plan.id,
+                workplans::CompleteWorkPlan {
+                    expected_version: current_plan.version,
+                    result_summary: "Attempt to complete before Discovery finishes".into(),
+                    completion_notes: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+
+        let unchanged = workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, plan.id)
+            .await
+            .expect("read WorkPlan after rejected close attempts");
+        assert_eq!(unchanged.status, "in_progress");
+        let verifying =
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read preserved post-Apply Reconciliation");
+        assert_eq!(
+            verifying.status,
+            ReconciliationState::VerificationPending.as_str()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_migration_supports_up_down_and_reup() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        Migrator::down(&fixture.db, Some(1))
+            .await
+            .expect("roll back the unused Phase 3.3-E tables");
+        let removed: i64 = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('reconciliation_work_plan_task_bindings','reconciliation_verification_leases')",
+                vec![],
+            ))
+            .await
+            .expect("inspect Phase 3.3-E Down")
+            .expect("read Phase 3.3-E table count")
+            .try_get_by("count")
+            .expect("decode Phase 3.3-E table count");
+        assert_eq!(removed, 0);
+
+        Migrator::up(&fixture.db, None)
+            .await
+            .expect("re-apply Phase 3.3-E migration");
+        let restored: i64 = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS count FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('reconciliation_work_plan_task_bindings','reconciliation_verification_leases')",
+                vec![],
+            ))
+            .await
+            .expect("inspect Phase 3.3-E Up")
+            .expect("read Phase 3.3-E table count")
+            .try_get_by("count")
+            .expect("decode Phase 3.3-E table count");
+        assert_eq!(restored, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_migration_down_refuses_to_remove_immutable_task_bindings() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        create_approved_reconciliation_task(&fixture).await;
+
+        let down = Migrator::down(&fixture.db, Some(1)).await;
+        assert!(
+            down.is_err(),
+            "Phase 3.3-E Down must retain immutable Task and Reconciliation execution history"
+        );
+        let binding_count = after_count(
+            &fixture.db,
+            "SELECT count(*)::bigint AS count FROM reconciliation_work_plan_task_bindings WHERE tenant_id=$1",
+            fixture.tenant_id,
+        )
+        .await;
+        assert_eq!(binding_count, 1);
     }
 }

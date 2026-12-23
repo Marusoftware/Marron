@@ -1173,7 +1173,6 @@ async fn record_failed_observation(
             discovery_authorization::Column::NextRunAt,
             Expr::value(now + chrono::Duration::seconds(delay)),
         )
-        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
         .filter(discovery_authorization::Column::Id.eq(authorization.id))
         .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
         .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
@@ -1227,7 +1226,6 @@ async fn update_next_run(
             discovery_authorization::Column::LeaseOwner,
             Expr::value(None::<Uuid>),
         )
-        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
         .filter(discovery_authorization::Column::Id.eq(authorization.id))
         .filter(discovery_authorization::Column::TenantId.eq(authorization.tenant_id))
         .filter(discovery_authorization::Column::LeaseUntil.eq(lease_until))
@@ -1288,7 +1286,6 @@ async fn claim_authorization(
             discovery_authorization::Column::LeaseUntil,
             Expr::value(lease_until),
         )
-        .col_expr(discovery_authorization::Column::UpdatedAt, Expr::value(now))
         .col_expr(
             discovery_authorization::Column::LeaseOwner,
             Expr::value(lease_owner),

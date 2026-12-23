@@ -485,6 +485,10 @@ pub fn router_with_components_and_job_registry(
             post(create_reconciliation_operation_plan),
         )
         .route(
+            "/api/v1/reconciliations/{reconciliation_id}/work-plan-task",
+            post(create_reconciliation_work_plan_task),
+        )
+        .route(
             "/api/v1/resources/{resource_id}/adapters/{adapter_id}/plan",
             post(plan_device_change),
         )
@@ -3798,6 +3802,23 @@ async fn create_reconciliation_operation_plan(
     Ok(Json(plan))
 }
 
+async fn create_reconciliation_work_plan_task(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(reconciliation_id): Path<Uuid>,
+    Json(input): Json<crate::reconciliation_execution::CreateReconciliationTask>,
+) -> Result<(StatusCode, Json<crate::workplans::WorkPlanTask>), ApiError> {
+    let task = crate::reconciliation_execution::create_work_plan_task(
+        &state.db,
+        &context,
+        reconciliation_id,
+        input,
+    )
+    .await
+    .map_err(reconciliation_execution_api_error)?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
 fn ensure_empty_reconciliation_plan_request_body(body: &[u8]) -> Result<(), ApiError> {
     if body.is_empty() {
         Ok(())
@@ -4027,6 +4048,26 @@ fn reconciliation_plan_api_error(
         Error::Database(error) => {
             database_api_error(error, "create Reconciliation Operations Plan failed")
         }
+    }
+}
+
+fn reconciliation_execution_api_error(
+    error: crate::reconciliation_execution::ReconciliationExecutionError,
+) -> ApiError {
+    use crate::reconciliation_execution::ReconciliationExecutionError as Error;
+    match error {
+        Error::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        Error::NotFound => ApiError(
+            StatusCode::NOT_FOUND,
+            "Reconciliation or WorkPlan not found".into(),
+        ),
+        Error::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        Error::PermissionDenied => ApiError(StatusCode::FORBIDDEN, "permission denied".into()),
+        Error::Database(error) => {
+            database_api_error(error, "create Reconciliation WorkPlan Task failed")
+        }
+        Error::Reconciliation(error) => ApiError(StatusCode::CONFLICT, error.to_string()),
+        Error::Operations(error) => operations_api_error(error),
     }
 }
 
