@@ -17,8 +17,23 @@ for command_name in docker syft; do
   fi
 done
 
+SYFT_VERSION="$(syft version | sed -nE 's/^[[:space:]]*Version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' | head -1)"
+if [[ -z "${SYFT_VERSION}" ]] || ! python3 - "${SYFT_VERSION}" <<'PY'
+import sys
+try:
+    current = tuple(int(part) for part in sys.argv[1].split("."))
+except ValueError:
+    raise SystemExit(1)
+raise SystemExit(0 if current >= (1, 58, 0) else 1)
+PY
+then
+  echo "Syft 1.58.0 or newer is required. Detected '${SYFT_VERSION:-unknown}'." >&2
+  exit 2
+fi
+
 mkdir -p "${OUT}"
 PROJECT_VERSION="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "${ROOT}/Cargo.toml")"
+SOURCE_FINGERPRINT="$(PYTHONPATH="${ROOT}/scripts" python3 -c 'import license_compliance; print(license_compliance.container_source_fingerprint())')"
 COMPOSE_ARGS=(--project-name "${PROJECT_NAME}" -f "${ROOT}/compose.yaml")
 COMPOSE_CONFIG="$(docker compose "${COMPOSE_ARGS[@]}" config --format json)"
 image_for_service() {
@@ -36,12 +51,12 @@ DB_IMAGE="$(image_for_service db)"
 
 stamp_sbom() {
   local sbom_path="$1" scope="$2" image_ref="$3" image_id="$4"
-  python3 - "${sbom_path}" "${PROJECT_VERSION}" "${scope}" "${image_ref}" "${image_id}" <<'PY'
+  python3 - "${sbom_path}" "${PROJECT_VERSION}" "${scope}" "${image_ref}" "${image_id}" "${SOURCE_FINGERPRINT}" <<'PY'
 import datetime
 import json
 import sys
 
-path, version, scope, image_ref, image_id = sys.argv[1:]
+path, version, scope, image_ref, image_id, source_fingerprint = sys.argv[1:]
 with open(path, encoding="utf-8") as handle:
     bom = json.load(handle)
 metadata = bom.setdefault("metadata", {})
@@ -55,6 +70,7 @@ values = {
     "marron:dependency-scope": scope,
     "marron:source-image": image_ref,
     "marron:image-id": image_id,
+    "marron:source-tree-sha256": source_fingerprint,
 }
 for key, value in values.items():
     properties[:] = [item for item in properties if item.get("name") != key]
@@ -121,5 +137,11 @@ while IFS= read -r image; do
   scope="${base_image_scopes[${image}]}"
   stamp_sbom "${sbom_path}" "${scope}" "${image}" "${image_id}"
 done < <(printf '%s\n' "${!base_image_scopes[@]}" | sort)
+
+FINAL_SOURCE_FINGERPRINT="$(PYTHONPATH="${ROOT}/scripts" python3 -c 'import license_compliance; print(license_compliance.container_source_fingerprint())')"
+if [[ "${FINAL_SOURCE_FINGERPRINT}" != "${SOURCE_FINGERPRINT}" ]]; then
+  echo "Container build inputs changed while images were being scanned. Discard these SBOMs and rerun the scan." >&2
+  exit 1
+fi
 
 echo "Container SBOMs written to ${OUT}"

@@ -36,6 +36,7 @@ OUTPUT_ROOT = ROOT / "target" / "license-compliance"
 UTC = dt.timezone.utc
 STATUS_ORDER = {"allowed": 0, "review": 1, "unknown": 2, "forbidden": 3}
 SPDX_TOKEN = re.compile(r"\s*(\(|\)|[A-Za-z0-9][A-Za-z0-9.+:-]*)")
+PURL_TYPE = re.compile(r"^[a-z][a-z0-9.+-]*$")
 LICENSE_TEXT_NAMES = {
     "license", "license.txt", "license.md", "licence", "licence.txt", "licence.md",
     "copying", "copying.txt", "copying.md", "notice", "notice.txt", "notice.md",
@@ -243,8 +244,12 @@ class SpdxParser:
         node = self.parse_atom()
         if (self.peek() or "").upper() == "WITH":
             self.take()
-            exception = self.parse_atom()
-            node = ("WITH", node, exception)
+            if node[0] != "ID":
+                raise ValueError("SPDX WITH must follow one license identifier")
+            exception = self.take()
+            if exception in {"(", ")"} or exception.upper() in {"AND", "OR", "WITH"}:
+                raise ValueError("SPDX WITH must be followed by one exception identifier")
+            node = ("WITH", node, ("ID", exception))
         return node
 
     def parse_atom(self) -> Any:
@@ -253,7 +258,7 @@ class SpdxParser:
             node = self.parse_or()
             if self.take() != ")":
                 raise ValueError("Missing closing parenthesis in SPDX expression")
-            return node
+            return ("GROUP", node)
         if token == ")" or token.upper() in {"AND", "OR", "WITH"}:
             raise ValueError(f"Unexpected SPDX operator: {token}")
         return ("ID", token)
@@ -320,6 +325,8 @@ def evaluate_spdx(expression: str | None, policy: dict[str, Any]) -> tuple[str, 
         return "unknown", f"Invalid or non-standard SPDX expression: {exc}"
 
     def visit(node: Any) -> tuple[str, str]:
+        if node[0] == "GROUP":
+            return visit(node[1])
         if node[0] == "ID":
             identifier = node[1]
             if is_forbidden_identifier(identifier, policy):
@@ -330,8 +337,16 @@ def evaluate_spdx(expression: str | None, policy: dict[str, Any]) -> tuple[str, 
                 return "review", identifier
             return "review", f"Unapproved identifier {identifier}"
         if node[0] == "WITH":
+            base = node[1][1]
+            exception = node[2][1]
+            full_expression = f"{base} WITH {exception}"
             status, detail = visit(node[1])
-            exception = node[2][1] if node[2][0] == "ID" else "compound exception"
+            if status == "forbidden":
+                return status, f"{detail} WITH {exception}"
+            if full_expression in allowed:
+                return "allowed", full_expression
+            if status == "allowed":
+                return "review", f"Unapproved SPDX exception clause {full_expression}"
             return status, f"{detail} WITH {exception}"
         left_status, left_detail = visit(node[1])
         right_status, right_detail = visit(node[2])
@@ -396,7 +411,7 @@ def validate_exceptions(exceptions: dict[str, Any]) -> list[dict[str, str]]:
         missing = [key for key, value in values.items() if not value]
         if missing:
             raise ComplianceError(f"License exception #{index + 1} is missing: {', '.join(missing)}")
-        if values["ecosystem"] not in {"cargo", "npm", "deb", "apk"}:
+        if values["ecosystem"] not in {"cargo", "npm"} and not PURL_TYPE.fullmatch(values["ecosystem"]):
             raise ComplianceError(f"License exception #{index + 1} has invalid ecosystem {values['ecosystem']!r}")
         if any(character in values["version"] for character in "*<>=|, "):
             raise ComplianceError(f"License exception #{index + 1} must name one exact version")
@@ -737,6 +752,52 @@ def dockerfile_base_image_scopes() -> dict[str, str]:
     return scopes
 
 
+def container_source_paths(root: Path = ROOT) -> list[Path]:
+    """Return the files that can affect the checked-in container build contexts."""
+    fixed_paths = (
+        "Dockerfile", "frontend/Dockerfile", ".dockerignore", "frontend/.dockerignore",
+        "compose.yaml", "Cargo.toml", "Cargo.lock",
+        "frontend/package.json", "frontend/pnpm-lock.yaml",
+    )
+    paths = {root / item for item in fixed_paths if (root / item).is_file()}
+    ignored_directories = {".git", "node_modules", "dist", ".svelte-kit", "target", "__pycache__"}
+    for context_directory in (root / "src", root / "migrations", root / "frontend"):
+        if not context_directory.is_dir():
+            continue
+        for candidate in context_directory.rglob("*"):
+            if not candidate.is_file():
+                continue
+            relative_parts = candidate.relative_to(context_directory).parts
+            if any(part in ignored_directories for part in relative_parts):
+                continue
+            if candidate.name.startswith("npm-debug.log"):
+                continue
+            paths.add(candidate)
+    return sorted(paths, key=lambda path: path.relative_to(root).as_posix())
+
+
+def container_source_fingerprint(root: Path = ROOT) -> str:
+    """Hash container build inputs so a checkout with new mtimes stays verifiable."""
+    digest = hashlib.sha256()
+    for path in container_source_paths(root):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(format(path.stat().st_mode & 0o777, "o").encode("ascii"))
+        digest.update(b"\0")
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def container_audit_status(
+    missing: list[str], runtime_findings: list[dict[str, Any]],
+    build_findings: list[dict[str, Any]], exception_errors: list[str],
+) -> str:
+    return "fail" if missing or runtime_findings or build_findings or exception_errors else "pass"
+
+
 def load_container_audit(
     policy: dict[str, Any], exceptions: list[dict[str, str]], project_version: str
 ) -> dict[str, Any]:
@@ -747,6 +808,7 @@ def load_container_audit(
         "db": ("db.cdx.json", "runtime-image:db"),
     }
     base_scopes = dockerfile_base_image_scopes()
+    current_source_fingerprint = container_source_fingerprint()
     auxiliary_files = {
         f"base-{image.replace(':', '_').replace('/', '_')}": (
             f"base-{image.replace(':', '_').replace('/', '_')}.cdx.json", scope
@@ -755,24 +817,6 @@ def load_container_audit(
     }
     expected = runtime_files | auxiliary_files
     missing = [name for name, (filename, _scope) in expected.items() if not (image_dir / filename).is_file()]
-    source_paths = [ROOT / item for item in (
-        "Dockerfile", "frontend/Dockerfile", ".dockerignore", "frontend/.dockerignore",
-        "compose.yaml", "Cargo.toml", "Cargo.lock",
-        "frontend/package.json", "frontend/pnpm-lock.yaml",
-    ) if (ROOT / item).exists()]
-    for context_directory in (ROOT / "src", ROOT / "migrations", FRONTEND):
-        if not context_directory.is_dir():
-            continue
-        for candidate in context_directory.rglob("*"):
-            if not candidate.is_file():
-                continue
-            relative_parts = candidate.relative_to(context_directory).parts
-            if any(part in {".git", "node_modules", "dist", ".svelte-kit", "target", "__pycache__"} for part in relative_parts):
-                continue
-            if candidate.name.startswith("npm-debug.log"):
-                continue
-            source_paths.append(candidate)
-    latest_source_mtime = max((path.stat().st_mtime for path in source_paths), default=0)
     image_reports: dict[str, Any] = {}
     runtime_findings: list[dict[str, Any]] = []
     build_findings: list[dict[str, Any]] = []
@@ -796,12 +840,7 @@ def load_container_audit(
         source_image = properties.get("marron:source-image")
         image_id = properties.get("marron:image-id")
         timestamp = metadata.get("timestamp")
-        stale = False
-        try:
-            generated_at = dt.datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
-            stale = generated_at.timestamp() + 5 < latest_source_mtime
-        except (TypeError, ValueError):
-            stale = True
+        stale = properties.get("marron:source-tree-sha256") != current_source_fingerprint
         if properties.get("marron:target-version") != project_version:
             stale = True
         if scope != expected_scope or not source_image or not image_id:
@@ -894,7 +933,7 @@ def load_container_audit(
     # Every container exception must resolve to a package and one of its exact
     # license entries in the freshly scanned image SBOM set.
     for entry in exceptions:
-        if entry["ecosystem"] not in {"deb", "apk"}:
+        if entry["ecosystem"] in {"cargo", "npm"}:
             continue
         package_matches = [record for record in all_scanned_packages
                            if record["ecosystem"] == entry["ecosystem"] and record["name"] == entry["name"]
@@ -910,9 +949,10 @@ def load_container_audit(
             )
 
     return {
-        "status": "fail" if missing or runtime_findings or image_exception_errors else "pass",
+        "status": container_audit_status(missing, runtime_findings, build_findings, image_exception_errors),
         "required_images": len(expected),
         "scanned_images": len(image_reports),
+        "source_tree_sha256": current_source_fingerprint,
         "missing_or_stale_images": missing,
         "runtime_package_components": runtime_package_count,
         "runtime_findings": runtime_findings,
@@ -922,6 +962,122 @@ def load_container_audit(
         "exception_errors": image_exception_errors,
         "note": "Syft license findings are package metadata evidence. Multiple license entries can describe files under one source package and require source-level review before a legal conclusion.",
     }
+
+
+def render_audit_markdown(report: dict[str, Any]) -> str:
+    """Render every finding so the complete human-readable report is retained."""
+    summary = report["summary"]
+    lines = [
+        "# Marron Local License Audit",
+        "",
+        f"- Generated at: {report['generated_at']}",
+        f"- Target version: {report['project']['version']}",
+        f"- Overall result: **{summary['status'].upper()}**",
+        f"- Container source SHA-256: `{report['container_images']['source_tree_sha256']}`",
+        "",
+        "## Summary",
+        "",
+        "| Scope | Packages | Findings |",
+        "| --- | ---: | ---: |",
+        f"| Cargo | {summary['cargo_packages']} | {summary['cargo_errors']} |",
+        f"| Frontend | {summary['frontend_packages']} | {summary['frontend_errors']} |",
+        f"| Container runtime images | {summary['container_runtime_packages']} | {summary['container_runtime_findings']} |",
+        f"| Container build-only images | {summary['container_build_only_packages']} | {summary['container_build_only_findings']} |",
+        f"| Missing or stale image SBOMs | {summary['container_images_missing_or_stale']} | — |",
+        f"| Invalid exceptions | {summary['exception_errors']} | — |",
+        "",
+        "## Cargo findings",
+        "",
+        "| Package | Version | License | Status | Scope | Dependency type | Dependency path |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+
+    def cell(value: Any) -> str:
+        return str(value if value not in (None, "") else "UNKNOWN").replace("|", "\\|").replace("\n", " ")
+
+    cargo_findings = report["cargo"]["findings"]
+    if cargo_findings:
+        for item in cargo_findings:
+            lines.append("| " + " | ".join(cell(value) for value in (
+                item["name"], item["version"], item.get("license"), item["status"],
+                item["dependency_scope"], item["dependency_type"], " → ".join(item.get("dependency_path", [])),
+            )) + " |")
+    else:
+        lines.append("| None | — | — | — | — | — | — |")
+
+    lines.extend([
+        "",
+        "## Cargo tool diagnostics",
+        "",
+    ])
+    if report["cargo"]["diagnostics"]:
+        for item in report["cargo"]["diagnostics"]:
+            lines.append(f"- `{cell(item.get('code'))}` {cell(item.get('message'))}. Packages: {cell(', '.join(item.get('packages', [])))}.")
+    else:
+        lines.append("- None.")
+
+    lines.extend([
+        "",
+        "## Frontend findings",
+        "",
+        "| Package | Version | License | Status | Scope | Dependency type | Dependency path |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ])
+    frontend_findings = report["frontend"]["findings"]
+    if frontend_findings:
+        for item in frontend_findings:
+            lines.append("| " + " | ".join(cell(value) for value in (
+                item["name"], item["version"], item.get("license"), item["status"],
+                item["dependency_scope"], item["dependency_type"], " → ".join(item.get("dependency_path", [])),
+            )) + " |")
+    else:
+        lines.append("| None | — | — | — | — | — | — |")
+
+    for title, finding_key in (
+        ("Container runtime image findings", "runtime_findings"),
+        ("Container build-only image findings", "build_only_findings"),
+    ):
+        lines.extend([
+            "",
+            f"## {title}",
+            "",
+            "| Image | Package | Version | License evidence | Status | Direct/transitive | Required by | Distribution scope |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        findings = report["container_images"][finding_key]
+        if findings:
+            for item in findings:
+                evidence = ", ".join(
+                    f"{entry.get('license') or 'UNKNOWN'} ({entry['status']})"
+                    for entry in item.get("license_evidence", [])
+                )
+                lines.append("| " + " | ".join(cell(value) for value in (
+                    item["image"], item["name"], item.get("version"), evidence, item["status"],
+                    item["dependency_type"], ", ".join(item.get("required_by", [])),
+                    item.get("distribution_scope"),
+                )) + " |")
+        else:
+            lines.append("| None | — | — | — | — | — | — | — |")
+
+    lines.extend(["", "## Image SBOM status", ""])
+    for image_name, item in sorted(report["container_images"]["images"].items()):
+        lines.append(
+            f"- `{image_name}` — {item['package_components']} components, "
+            f"{item['findings']} finding(s), image `{item.get('source_image')}`, "
+            f"ID `{item.get('image_id')}`, scanned `{item.get('generated_at')}`, "
+            f"scope `{item.get('scope')}`, stale `{item['stale_or_incomplete_metadata']}`."
+        )
+    if report["container_images"]["missing_or_stale_images"]:
+        lines.extend(["", "Missing or stale image SBOMs"])
+        lines.extend(f"- {item}" for item in report["container_images"]["missing_or_stale_images"])
+
+    lines.extend(["", "## Exception validation", ""])
+    if report["exception_errors"]:
+        lines.extend(f"- {item}" for item in report["exception_errors"])
+    else:
+        lines.append("- No exception validation errors.")
+    lines.extend(["", "See the JSON report for full metadata and machine-readable evidence.", ""])
+    return "\n".join(lines)
 
 
 def audit(args: argparse.Namespace) -> int:
@@ -1119,6 +1275,9 @@ def audit(args: argparse.Namespace) -> int:
     if not output.is_absolute():
         output = ROOT / output
     save_json(output, report)
+    markdown_output = output.with_suffix(".md")
+    markdown_output.parent.mkdir(parents=True, exist_ok=True)
+    markdown_output.write_text(render_audit_markdown(report), encoding="utf-8")
 
     print("Marron local license audit")
     print(f"  Generated     {report['generated_at']}")
@@ -1132,6 +1291,7 @@ def audit(args: argparse.Namespace) -> int:
             print(f"    {image}")
     print(f"  Exceptions    {len(exception_entries)} recorded, {len(exception_errors)} invalid")
     print(f"  Report        {output}")
+    print(f"  Human report  {markdown_output}")
     for finding in cargo_findings:
         print(f"  CARGO {finding['status'].upper()} {finding['name']}@{finding['version']} "
               f"{finding.get('license') or 'UNKNOWN'} [{finding['dependency_scope']}/{finding['dependency_type']}] - {finding['detail']}")

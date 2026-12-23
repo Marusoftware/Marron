@@ -1,4 +1,5 @@
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -54,6 +55,27 @@ class SpdxPolicyTests(unittest.TestCase):
             LICENSE.evaluate_spdx("GPL-2.0-only WITH Classpath-exception-2.0", POLICY)[0],
             "forbidden",
         )
+        policy = POLICY | {
+            "allowed": POLICY["allowed"] + ["GPL-2.0-only WITH Classpath-exception-2.0"],
+        }
+        self.assertEqual(
+            LICENSE.evaluate_spdx("GPL-2.0-only WITH Classpath-exception-2.0", policy)[0],
+            "forbidden",
+        )
+
+    def test_unknown_exception_clause_requires_review(self):
+        self.assertEqual(LICENSE.evaluate_spdx("MIT WITH Unrecognized-exception", POLICY)[0], "review")
+
+    def test_explicitly_allowlisted_exception_clause_is_allowed(self):
+        policy = POLICY | {"allowed": POLICY["allowed"] + ["Apache-2.0 WITH LLVM-exception"]}
+        self.assertEqual(LICENSE.evaluate_spdx("Apache-2.0 WITH LLVM-exception", policy)[0], "allowed")
+
+    def test_with_cannot_be_applied_to_a_compound_expression(self):
+        self.assertEqual(LICENSE.evaluate_spdx("(MIT OR Apache-2.0) WITH LLVM-exception", POLICY)[0], "unknown")
+        self.assertEqual(LICENSE.evaluate_spdx("MIT WITH (Classpath-exception-2.0)", POLICY)[0], "unknown")
+
+    def test_grouped_spdx_choices_remain_valid(self):
+        self.assertEqual(LICENSE.evaluate_spdx("(MIT OR Apache-2.0)", POLICY)[0], "allowed")
 
     def test_unapproved_license_requires_review(self):
         self.assertEqual(LICENSE.evaluate_spdx("CDLA-Permissive-2.0", POLICY)[0], "review")
@@ -106,6 +128,18 @@ class ExceptionTests(unittest.TestCase):
                         "ecosystem": "npm", "name": "sample", "version": version,
                         "license": "MIT", "reason": "not exact",
                     }]})
+
+    def test_container_purl_ecosystem_is_supported_for_exact_exceptions(self):
+        entries = LICENSE.validate_exceptions({"exceptions": [{
+            "ecosystem": "golang", "name": "golang.org/x/sys", "version": "0.1.0",
+            "license": "BSD-3-Clause", "reason": "Reviewed the exact image package version",
+        }]})
+        self.assertEqual(entries[0]["ecosystem"], "golang")
+        with self.assertRaises(LICENSE.ComplianceError):
+            LICENSE.validate_exceptions({"exceptions": [{
+                "ecosystem": "go lang", "name": "sample", "version": "1.0.0",
+                "license": "MIT", "reason": "invalid ecosystem syntax",
+            }]})
 
     def test_npm_exception_must_match_exact_metadata(self):
         entries = [{
@@ -197,6 +231,27 @@ class CargoMetadataTests(unittest.TestCase):
         self.assertEqual(review_finding["dependency_type"], "direct")
         unknown_finding = next(item for item in findings if item["name"] == "unknown")
         self.assertEqual(unknown_finding["dependency_scope"], "development/build-or-target-specific")
+
+
+class ContainerAuditTests(unittest.TestCase):
+    def test_build_only_findings_fail_the_audit(self):
+        finding = {"status": "forbidden", "name": "bash"}
+        self.assertEqual(LICENSE.container_audit_status([], [], [finding], []), "fail")
+        self.assertEqual(LICENSE.container_audit_status([], [], [], []), "pass")
+
+    def test_source_fingerprint_ignores_mtime_but_tracks_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "frontend").mkdir()
+            (root / "src").mkdir()
+            (root / "migrations").mkdir()
+            source = root / "src" / "main.rs"
+            source.write_text("fn main() {}\n", encoding="utf-8")
+            first = LICENSE.container_source_fingerprint(root)
+            source.touch()
+            self.assertEqual(LICENSE.container_source_fingerprint(root), first)
+            source.write_text("fn main() { println!(\"changed\"); }\n", encoding="utf-8")
+            self.assertNotEqual(LICENSE.container_source_fingerprint(root), first)
 
 
 if __name__ == "__main__":
