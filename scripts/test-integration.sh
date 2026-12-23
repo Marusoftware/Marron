@@ -119,11 +119,13 @@ integration_tests=(
   reconciliation_plan_authorization_target_change_invalidates_approval
   reconciliation_plan_protection_change_invalidates_approval
   reconciliation_plan_content_tampering_invalidates_approval
+  reconciliation_plan_execution_control_tampering_invalidates_approval
   reconciliation_plan_authorization_permission_change_invalidates_approval
   reconciliation_plan_disabled_requester_invalidates_approval
   reconciliation_plan_newer_observation_invalidates_approval
   reconciliation_plan_preview_refresh_outbox_failure_is_atomic
   reconciliation_plan_approval_outbox_failure_rolls_back_all_records
+  reconciliation_plan_invalidation_process_interruption_rolls_back_and_recovers
 )
 
 if [[ -n "${MARRON_TEST_FILTERS:-}" ]]; then

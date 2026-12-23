@@ -2,8 +2,11 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::time::Duration;
+    use std::{
+        collections::BTreeMap,
+        process::{Command, Stdio},
+    };
 
     use async_trait::async_trait;
     use chrono::Utc;
@@ -27,6 +30,7 @@ mod tests {
     struct Fixture {
         db: DatabaseConnection,
         peer_db: DatabaseConnection,
+        scoped_database_url: String,
         tenant_id: Uuid,
         principal_id: Uuid,
         approver_id: Uuid,
@@ -293,6 +297,7 @@ mod tests {
         Fixture {
             db,
             peer_db,
+            scoped_database_url: scoped_url,
             tenant_id,
             principal_id,
             approver_id,
@@ -901,6 +906,39 @@ mod tests {
         )
         .await;
         assert!(apply.is_err(), "modified Plan content must block Apply");
+        assert_approval_invalidated(&fixture, plan_id, "plan_content_changed").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_plan_execution_control_tampering_invalidates_approval() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        let (plan_id, digest) = preview_and_approve(&fixture).await;
+        fixture
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE operation_plans SET approval_required=false WHERE tenant_id=$1 AND id=$2",
+                vec![fixture.tenant_id.into(), plan_id.into()],
+            ))
+            .await
+            .expect("simulate tampering with the required Approval control");
+
+        let apply = operations::apply_plan(
+            &fixture.db,
+            &PreviewOnlyBridge,
+            fixture.tenant_id,
+            fixture.principal_id,
+            plan_id,
+            operations::ExecutePlan {
+                plan_digest: digest,
+            },
+        )
+        .await;
+        assert!(
+            apply.is_err(),
+            "modified Plan execution controls must block Apply"
+        );
         assert_approval_invalidated(&fixture, plan_id, "plan_content_changed").await;
     }
 
@@ -1595,5 +1633,236 @@ mod tests {
         assert!(current.plan.preview_id.is_some());
         assert_eq!(current.approvals.len(), 1);
         assert!(current.approvals[0].currently_valid);
+    }
+
+    #[tokio::test]
+    #[ignore = "subprocess helper for the Phase 3.3-D invalidation process-interruption test"]
+    async fn reconciliation_plan_invalidation_process_child() {
+        let database_url = std::env::var("MARRON_PHASE33D_CHILD_DATABASE_URL")
+            .expect("parent supplies an isolated disposable PostgreSQL schema URL");
+        let tenant_id = Uuid::parse_str(
+            &std::env::var("MARRON_PHASE33D_CHILD_TENANT_ID")
+                .expect("parent supplies the fixture Tenant ID"),
+        )
+        .expect("Tenant ID is a UUID");
+        let principal_id = Uuid::parse_str(
+            &std::env::var("MARRON_PHASE33D_CHILD_PRINCIPAL_ID")
+                .expect("parent supplies the requester Principal ID"),
+        )
+        .expect("requester Principal ID is a UUID");
+        let plan_id = Uuid::parse_str(
+            &std::env::var("MARRON_PHASE33D_CHILD_PLAN_ID").expect("parent supplies the Plan ID"),
+        )
+        .expect("Plan ID is a UUID");
+        let plan_digest = std::env::var("MARRON_PHASE33D_CHILD_PLAN_DIGEST")
+            .expect("parent supplies the current Plan Digest");
+        let db = connect(&database_url, 2).await;
+        let _ = operations::apply_plan(
+            &db,
+            &PreviewOnlyBridge,
+            tenant_id,
+            principal_id,
+            plan_id,
+            operations::ExecutePlan { plan_digest },
+        )
+        .await;
+        db.close()
+            .await
+            .expect("close invalidation child database connection");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database and starts a child process"]
+    async fn reconciliation_plan_invalidation_process_interruption_rolls_back_and_recovers() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        let (plan_id, digest) = preview_and_approve(&fixture).await;
+        fixture
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE local_users SET disabled_at=clock_timestamp() WHERE principal_id=$1",
+                vec![fixture.approver_id.into()],
+            ))
+            .await
+            .expect("disable the approver so Apply must atomically invalidate the Approval");
+
+        fixture
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION pause_phase33d_invalidation_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_type='operations.plan_approvals_invalidated' THEN PERFORM pg_sleep(45); END IF; RETURN NEW; END $$; CREATE TRIGGER pause_phase33d_invalidation_outbox BEFORE INSERT ON event_outbox FOR EACH ROW EXECUTE FUNCTION pause_phase33d_invalidation_outbox()",
+            )
+            .await
+            .expect("install a process-interruption gate on the disposable Outbox");
+
+        let child_database_url = format!(
+            "{}&application_name=marron-phase33d-invalidation-child",
+            fixture.scoped_database_url
+        );
+        let executable =
+            std::env::current_exe().expect("locate the Rust integration test executable");
+        let mut child = Command::new(executable)
+            .args([
+                "--exact",
+                "reconciliation_plan_integration_tests::tests::reconciliation_plan_invalidation_process_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MARRON_PHASE33D_CHILD_DATABASE_URL", child_database_url)
+            .env(
+                "MARRON_PHASE33D_CHILD_TENANT_ID",
+                fixture.tenant_id.to_string(),
+            )
+            .env(
+                "MARRON_PHASE33D_CHILD_PRINCIPAL_ID",
+                fixture.principal_id.to_string(),
+            )
+            .env("MARRON_PHASE33D_CHILD_PLAN_ID", plan_id.to_string())
+            .env("MARRON_PHASE33D_CHILD_PLAN_DIGEST", &digest)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn a separate Core-process test executor");
+        let child_pid = child.id();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let backend_pid = loop {
+            let backend = fixture
+                .db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT pid FROM pg_stat_activity WHERE application_name='marron-phase33d-invalidation-child' AND wait_event='PgSleep' AND query ILIKE '%INSERT INTO event_outbox%' LIMIT 1",
+                    vec![],
+                ))
+                .await
+                .expect("observe the child backend in the invalidation Outbox trigger");
+            if let Some(row) = backend {
+                break row
+                    .try_get_by::<i32, _>("pid")
+                    .expect("read child PostgreSQL backend PID");
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child Core did not reach the invalidation Outbox transaction");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let killed = Command::new("kill")
+            .args(["-KILL", &child_pid.to_string()])
+            .status()
+            .expect("send SIGKILL to the child Core during Approval invalidation");
+        assert!(
+            killed.success(),
+            "the invalidation child must receive SIGKILL"
+        );
+
+        // PostgreSQL can remain in pg_sleep after the client process exits.
+        // Terminate only the observed child backend to force its transaction
+        // rollback and release the Plan lock promptly.
+        let terminated: bool = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_terminate_backend($1) AS terminated",
+                vec![backend_pid.into()],
+            ))
+            .await
+            .expect("terminate the child backend after its process death")
+            .expect("backend termination result row")
+            .try_get_by("terminated")
+            .expect("decode backend termination result");
+        assert!(
+            terminated,
+            "the interrupted invalidation backend must be terminated"
+        );
+        let _child_status = child
+            .wait()
+            .expect("reap the interrupted child Core process");
+
+        fixture
+            .db
+            .execute_unprepared(
+                "DROP TRIGGER pause_phase33d_invalidation_outbox ON event_outbox; DROP FUNCTION pause_phase33d_invalidation_outbox()",
+            )
+            .await
+            .expect("remove the disposable process-interruption trigger");
+
+        let after_crash = operations::get_plan(&fixture.db, fixture.tenant_id, plan_id)
+            .await
+            .expect("read Approval history after the interrupted invalidation transaction");
+        assert_eq!(after_crash.approvals.len(), 1);
+        assert!(after_crash.approvals[0].invalidated_at.is_none());
+        assert!(after_crash.approvals[0].invalidation_reason.is_none());
+        assert_eq!(
+            after_crash.approvals[0].decision, "approved",
+            "the killed transaction must not leave a partial Approval invalidation"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type='operations.plan_approvals_invalidated'",
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "the interrupted invalidation Audit must roll back"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND event_type='operations.plan_approvals_invalidated'",
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "the interrupted invalidation Outbox must roll back"
+        );
+
+        let retry = operations::apply_plan(
+            &fixture.db,
+            &PreviewOnlyBridge,
+            fixture.tenant_id,
+            fixture.principal_id,
+            plan_id,
+            operations::ExecutePlan {
+                plan_digest: digest,
+            },
+        )
+        .await;
+        assert!(
+            retry.is_err(),
+            "a disabled approver must still block Apply after recovery"
+        );
+        assert_approval_invalidated(&fixture, plan_id, "principal_or_approval_authority_changed")
+            .await;
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "Phase 3.3-D recovery must never start an Operation Run"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM audit_events WHERE tenant_id=$1 AND event_type='operations.plan_approvals_invalidated'",
+                fixture.tenant_id,
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM event_outbox WHERE tenant_id=$1 AND event_type='operations.plan_approvals_invalidated'",
+                fixture.tenant_id,
+            )
+            .await,
+            1
+        );
     }
 }

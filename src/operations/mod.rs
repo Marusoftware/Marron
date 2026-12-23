@@ -729,6 +729,11 @@ pub async fn preview_plan(
         "could not establish Preview expiry",
     ))?;
     let mut digest_plan = details.plan.clone();
+    digest_plan.risk_level = adapter_plan.risk_level.clone();
+    digest_plan.backup_supported = backup_supported;
+    digest_plan.rollback_supported = rollback_supported;
+    digest_plan.management_connection_risk = management_connection_risk;
+    digest_plan.approval_required = approval_required;
     digest_plan.preview_id = Some(preview_id);
     digest_plan.preview_revision = preview_revision;
     digest_plan.expires_at = Some(expiry.expires_at);
@@ -6519,6 +6524,13 @@ fn plan_digest(
         canonical["reconciliation_id"] = json!(plan.reconciliation_id);
         canonical["requester_principal_id"] = json!(plan.requested_by_principal_id);
         canonical["reconciliation_binding"] = binding.clone();
+        canonical["execution_controls"] = json!({
+            "risk_level": plan.risk_level,
+            "backup_supported": plan.backup_supported,
+            "rollback_supported": plan.rollback_supported,
+            "management_connection_risk": plan.management_connection_risk,
+            "approval_required": plan.approval_required,
+        });
         canonical["preview_identity"] = json!({
             "preview_id": plan.preview_id,
             "preview_revision": plan.preview_revision,
@@ -6933,6 +6945,51 @@ mod tests {
             )
             .unwrap(),
             "a refreshed Preview identity cannot reuse the previous digest"
+        );
+
+        let mut approval_optional = plan.clone();
+        approval_optional.approval_required = false;
+        assert_ne!(
+            digest,
+            plan_digest(
+                &approval_optional,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "the Approval requirement is part of the Reconciliation Plan Digest"
+        );
+
+        let mut changed_rollback = plan.clone();
+        changed_rollback.rollback_supported = true;
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_rollback,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "the Rollback capability is part of the Reconciliation Plan Digest"
+        );
+
+        let mut changed_management_risk = plan.clone();
+        changed_management_risk.management_connection_risk = true;
+        assert_ne!(
+            digest,
+            plan_digest(
+                &changed_management_risk,
+                &resources,
+                &adapter_preview,
+                &capabilities,
+                &preconditions,
+            )
+            .unwrap(),
+            "management connection risk is part of the Reconciliation Plan Digest"
         );
 
         plan.reconciliation_id = None;
