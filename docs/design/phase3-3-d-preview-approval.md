@@ -1,7 +1,8 @@
 # Phase 3.3-D — Preview, Digest, Approval, and Invalidation
 
-**Status:** Implemented on `codex/phase3-3-d-preview-approval`. PostgreSQL integration, Rust, formatting, and lint checks passed. Draft PR publication is pending.
+**Status:** Implemented and verified. [Draft PR #21](https://github.com/Marusoftware/Marron/pull/21) is open for review.
 **Base:** `810fe9a00143015474c82fb9975ba67b24f7ea18` (Phase 3.3-C PR #19 merge).
+**Branch:** `codex/phase3-3-d-preview-approval`.
 **Scope:** One Tenant, one Resource, one Linux Native Interface, one `configure-interface` MTU mutation represented by the existing `resource.interface.mtu.set` Handler contract.
 
 ## 1. Implemented
@@ -49,7 +50,7 @@ The migration has a matching Down migration and is included in the migration reg
 
 ## 4. Test evidence
 
-The following verification completed successfully.
+The following verification completed successfully for the current implementation commit. The internal design-record update is included in the same Draft PR.
 
 - `cargo fmt --all -- --check`
 - `bash -n scripts/test-integration.sh`
