@@ -1711,7 +1711,14 @@ async fn phase3_workplan_http_api_integration() {
         "expected transactional WorkPlan Audit records"
     );
 
-    let down_is_blocked = Migrator::down(&db, Some(4)).await;
+    let applied_migrations = Migrator::get_applied_migrations(&db)
+        .await
+        .expect("read migration history before checking WorkPlan rollback protection");
+    let workplan_and_later_steps = applied_migrations
+        .iter()
+        .filter(|migration| migration.name() >= "m20261204_000018_phase3_workplans")
+        .count();
+    let down_is_blocked = Migrator::down(&db, Some(workplan_and_later_steps as u32)).await;
     assert!(
         down_is_blocked.is_err(),
         "Down must refuse while WorkPlan data exists"

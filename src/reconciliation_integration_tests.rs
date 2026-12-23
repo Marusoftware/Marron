@@ -1986,11 +1986,11 @@ mod tests {
         Migrator::up(&db, None)
             .await
             .expect("initial migration Up including reconciliation");
-        // Remove Phase 3.3-C (0027), Phase 3.3-B (0026), and Phase 3.3-A
-        // (0025) so the aggregate introduced by A is absent before re-Up.
-        Migrator::down(&db, Some(3))
+        // Remove Phase 3.3-D/C/B/A (0028 through 0025) so the aggregate
+        // introduced by A is absent before re-Up.
+        Migrator::down(&db, Some(4))
             .await
-            .expect("Phase 3.3-B and 3.3-A migrations Down");
+            .expect("Phase 3.3-D/C/B/A migrations Down");
         let absent = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,

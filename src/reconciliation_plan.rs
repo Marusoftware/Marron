@@ -101,6 +101,7 @@ struct ReconciliationPlanBinding {
     current_observation_json_pointer: String,
     authorization_id: Uuid,
     authorization_fingerprint: String,
+    authorization_revision: chrono::DateTime<Utc>,
     interface_id: Uuid,
     interface_name: String,
 }
@@ -622,6 +623,7 @@ pub async fn create_typed_mtu_plan(
         current_observation_json_pointer: interface_evidence.pointer,
         authorization_id: source_authorization.id,
         authorization_fingerprint: authorization_fingerprint.clone(),
+        authorization_revision: source_authorization.updated_at,
         interface_id,
         interface_name: interface_name.clone(),
     };

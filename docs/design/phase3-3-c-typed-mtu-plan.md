@@ -1,7 +1,7 @@
 # Phase 3.3-C — Drift to Typed MTU Operations Plan Mapping
 
-**Status:** Implemented in the Phase 3.3-C Draft PR.
-**Updated:** 2026-12-22
+**Status:** Merged into `main` through PR #19 (`810fe9a00143015474c82fb9975ba67b24f7ea18`).
+**Updated:** 2026-12-23
 **Scope:** One Tenant, one Resource, one Linux Native Interface, one MTU change. This increment creates an Operations Plan and links it to immutable Reconciliation evidence. It does not Preview, approve, enqueue, or execute the Plan.
 
 ## 1. Adapter observation contract
@@ -130,3 +130,5 @@ PR #18 has since merged the Phase 3.3-B PostgreSQL recovery coverage and repaire
 - `git diff --check` and `bash -n scripts/test-integration.sh` — passed.
 
 The integration runner now includes all eight Phase 3.3-C cases alongside the Phase 3.3-A/B suite. These tests create isolated schemas in the disposable container; they do not use project Compose volumes, production databases, or real network configuration.
+
+PR #19 merged this implementation into `main` at `810fe9a00143015474c82fb9975ba67b24f7ea18`. Preview / Digest / Approval behavior is specified in [Phase 3.3-D — Preview, Digest, Approval, and Invalidation](./phase3-3-d-preview-approval.md).
