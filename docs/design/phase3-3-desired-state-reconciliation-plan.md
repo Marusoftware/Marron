@@ -6,7 +6,7 @@
 **Latest verified `main`:** `810fe9a00143015474c82fb9975ba67b24f7ea18` (PR #19 merge, 2026-12-22)
 **PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`; **PR #17 merge commit:** `3c16aeb6bb6dfba35321461793c4c24518c7f646`; **PR #18 merge commit:** `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`; **PR #19 merge commit:** `810fe9a00143015474c82fb9975ba67b24f7ea18`
 **Push status:** PR #19 merged Phase 3.3-C into `main`. Phase 3.3-D is published as [Draft PR #21](https://github.com/Marusoftware/Marron/pull/21) from `codex/phase3-3-d-preview-approval`. The final pushed Head SHA is recorded after this design-record update.
-**Updated:** 2026-12-23
+**Updated:** 2026-12-24
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
 ## 1. Repository status and evidence boundary
@@ -23,7 +23,7 @@ The initial repository review was performed on 2026-12-21. PRs #16 through #18 m
 | Phase 3.3-A | Merged through PR #16, including Reconciliation model/API, migration 0025, atomic Desired State version increments, Drift Accept locking, and PostgreSQL regression tests. |
 | Phase 3.3-B | Runtime behavior is merged through PR #17, including migration 0026, atomic request intake, fingerprint deduplication, a fenced Worker, startup/shutdown integration, and source-evidence revalidation. PR #18's PostgreSQL recovery, concurrency, and worker-process coverage is also merged. |
 | Phase 3.3-C | Merged through PR #19 at `810fe9a00143015474c82fb9975ba67b24f7ea18`. Migration 0027 and the immutable typed MTU Plan provenance are now part of `main`. |
-| Phase 3.3-D | Preview, canonical Digest, Approval binding, expiry, invalidation, and execution-boundary revalidation are implemented and verified. Draft PR #21 is open for review. Reconciliation Apply remains disabled. |
+| Phase 3.3-D | Preview, canonical Digest, Approval binding, expiry, read-only live Approval validity evaluation, persisted Apply-time invalidation, and execution-boundary revalidation are implemented and verified. Draft PR #21 is open for review. Reconciliation Apply remains disabled. |
 | `docs/README.md` | Already contains a link to this plan. The link is retained. |
 
 The original Phase 3.3-B implementation branch was based on the verified PR #16 merge. Its runtime implementation is now in `main` through PR #17. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
@@ -306,6 +306,8 @@ Close the current expired-Preview approval gap. Approval must be rejected after 
 
 **Test approach:** Digest determinism and invalidation tests. Desired State changes that change the MTU and changes that preserve the MTU value but increment its version. Observation / Snapshot replacement. Authorization disablement and target change. Principal disablement and Policy revocation. Preview expiry before Approval and before Apply. Preview refresh with an identical Adapter preview. Same-Principal Approval rejection.
 
+**Implemented Approval validity behavior:** `get_plan` derives `currently_valid` for Reconciliation Approvals from the current Plan Digest and Preview, both Principal states, the requester's Plan / Apply permissions, the approver's `operations:approve` permission, current Discovery Authorization state / permissions / target fingerprint, Reconciliation and Desired State revisions, source Drift / Observation / Snapshot evidence, Inventory Interface identity, and effective Resource Protection. This is a read-only projection. It can report `currently_valid: false` before an Apply attempt writes `invalidated_at`, `invalidation_reason`, Audit, and Outbox records. Apply repeats the checks in the existing transaction while holding Plan, Resource, and policy-subject locks. Database errors propagate from listing and do not become a false validity result. Non-Reconciliation Operations retain their existing behavior. The integration suite verifies requester / approver disablement, approver Policy revocation, requester Plan / Apply permission revocation, Authorization and Protection changes, Desired State / Observation evidence changes, and database-error propagation.
+
 ### 3.3-E — WorkPlan Task, Job, and MTU Handler Integration
 
 **Dependencies:** 3.3-D and PR #14 integration. This increment must not begin execution integration against a `main` branch that lacks the MTU Handler contract.
@@ -407,7 +409,7 @@ Every state transition from earlier increments must already write its Audit / Ou
 
 The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. Frontend work for the durable states may proceed in parallel after their API contracts stabilize. The final end-to-end UI and 3.3-H acceptance depend on the full state model.
 
-3.3-A through 3.3-C are merged and provide the shared evidence model, atomic request intake, fenced non-mutating Worker, and typed MTU Plan mapping. Phase 3.3-D adds Preview, Digest, and human Approval, with PostgreSQL and Rust verification complete. It does not start Reconciliation Apply or create WorkPlan Tasks / Jobs. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
+3.3-A through 3.3-C are merged and provide the shared evidence model, atomic request intake, fenced non-mutating Worker, and typed MTU Plan mapping. Phase 3.3-D adds Preview, Digest, human Approval, a read-only live `currently_valid` projection, and Apply-time persisted invalidation. Its Rust suite reports 77 passed and 100 PostgreSQL-backed tests ignored by the default harness. The full disposable PostgreSQL runner passes all 84 registered integration cases, including 22 Phase 3.3-D cases and Migration Up / Down / Re-Up. It does not start Reconciliation Apply or create WorkPlan Tasks / Jobs. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
 
 ## 8. PR #14 dependency and integration requirements
 

@@ -496,7 +496,7 @@ pub async fn preview_plan(
     plan_id: Uuid,
 ) -> Result<PlanDetails, OperationsError> {
     let details = get_plan(db, tenant_id, plan_id).await?;
-    validate_reconciliation_mtu_evidence(db, &details).await?;
+    validate_reconciliation_mtu_evidence(db, &details, true).await?;
     let authorization_ids: BTreeMap<Uuid, Uuid> =
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             OperationsError::Conflict("the saved Discovery authorization mapping is invalid")
@@ -689,7 +689,7 @@ pub async fn preview_plan(
     }
     lock_resources(&tx, tenant_id, &details.resource_ids).await?;
     ensure_action_allowed(&tx, tenant_id, &details.resource_ids, "operations:preview").await?;
-    validate_reconciliation_mtu_evidence(&tx, &details).await?;
+    validate_reconciliation_mtu_evidence(&tx, &details, true).await?;
     if details.plan.reconciliation_id.is_some() {
         authorize_human_principal(
             &tx,
@@ -937,14 +937,126 @@ pub async fn get_plan(
     )
     .await?;
     let warnings = plan_warnings(&plan);
-    Ok(PlanDetails {
+    let mut details = PlanDetails {
         plan,
         resource_ids,
         steps,
         approvals,
         runs,
         warnings,
-    })
+    };
+    if details.plan.reconciliation_id.is_some()
+        && details
+            .approvals
+            .iter()
+            .any(|approval| approval.currently_valid)
+    {
+        let plan_current = reconciliation_approval_plan_is_current(db, &details).await?;
+        let mut approval_validity = Vec::with_capacity(details.approvals.len());
+        for approval in &details.approvals {
+            if !approval.currently_valid || !plan_current {
+                approval_validity.push(false);
+                continue;
+            }
+            match validate_reconciliation_approval_authority(db, &details, approval, false).await {
+                Ok(()) => approval_validity.push(true),
+                Err(error) if is_approval_state_failure(&error) => approval_validity.push(false),
+                Err(error) => return Err(error),
+            }
+        }
+        for (approval, currently_valid) in details.approvals.iter_mut().zip(approval_validity) {
+            approval.currently_valid = currently_valid;
+        }
+    }
+    Ok(details)
+}
+
+fn is_approval_state_failure(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::Invalid(_)
+            | OperationsError::NotFound
+            | OperationsError::PermissionDenied
+            | OperationsError::Conflict(_)
+            | OperationsError::Protected(_, _)
+    )
+}
+
+async fn reconciliation_approval_plan_is_current(
+    db: &impl ConnectionTrait,
+    details: &PlanDetails,
+) -> Result<bool, OperationsError> {
+    let Some(stored_digest) = details.plan.plan_digest.as_deref() else {
+        return Ok(false);
+    };
+    match plan_digest(
+        &details.plan,
+        &details.resource_ids,
+        &details.plan.adapter_preview,
+        &details.plan.capabilities,
+        &details.plan.preconditions,
+    ) {
+        Ok(digest) if digest == stored_digest => {}
+        Ok(_) | Err(OperationsError::Invalid(_)) | Err(OperationsError::Conflict(_)) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+
+    match validate_reconciliation_mtu_evidence(db, details, false).await {
+        Ok(()) => {}
+        Err(error) if is_approval_state_failure(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+
+    let authorization_ids: BTreeMap<Uuid, Uuid> =
+        match serde_json::from_value(details.plan.adapter_authorizations.clone()) {
+            Ok(value) => value,
+            Err(_) => return Ok(false),
+        };
+    let expected_fingerprints: BTreeMap<Uuid, String> = match details
+        .plan
+        .preconditions
+        .get("authorization_target_fingerprints")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+    {
+        Ok(Some(value)) => value,
+        Ok(None) => BTreeMap::new(),
+        Err(_) => return Ok(false),
+    };
+    let authorization_snapshot = match authorization_target_snapshot_inner(
+        db,
+        details.plan.tenant_id,
+        &details.plan.adapter_id,
+        true,
+        &details.resource_ids,
+        &authorization_ids,
+        false,
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) if is_approval_state_failure(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if authorization_snapshot.fingerprints != expected_fingerprints {
+        return Ok(false);
+    }
+
+    match ensure_action_allowed(
+        db,
+        details.plan.tenant_id,
+        &details.resource_ids,
+        "operations:apply",
+    )
+    .await
+    {
+        Ok(()) => Ok(true),
+        Err(error) if is_approval_state_failure(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn approve_plan(
@@ -1050,7 +1162,7 @@ pub async fn approve_plan(
         ));
     }
     if details.plan.reconciliation_id.is_some() {
-        validate_reconciliation_mtu_evidence(&tx, &details).await?;
+        validate_reconciliation_mtu_evidence(&tx, &details, true).await?;
         let mut principal_ids = [principal_id, plan.requested_by_principal_id];
         principal_ids.sort_unstable();
         for subject_id in principal_ids {
@@ -1237,6 +1349,7 @@ struct PrincipalAuthority {
 async fn validate_reconciliation_mtu_evidence(
     db: &impl ConnectionTrait,
     details: &PlanDetails,
+    lock_rows: bool,
 ) -> Result<(), OperationsError> {
     let Some(reconciliation_id) = details.plan.reconciliation_id else {
         if details.plan.reconciliation_binding.is_some() {
@@ -1286,14 +1399,21 @@ async fn validate_reconciliation_mtu_evidence(
         ));
     }
 
-    let reconciliation = resource_reconciliation::Entity::find_by_id(reconciliation_id)
-        .filter(resource_reconciliation::Column::TenantId.eq(details.plan.tenant_id))
-        .lock_exclusive()
-        .one(db)
-        .await?
-        .ok_or(OperationsError::Conflict(
-            "the source Reconciliation no longer exists",
-        ))?;
+    let reconciliation = if lock_rows {
+        resource_reconciliation::Entity::find_by_id(reconciliation_id)
+            .filter(resource_reconciliation::Column::TenantId.eq(details.plan.tenant_id))
+            .lock_exclusive()
+            .one(db)
+            .await?
+    } else {
+        resource_reconciliation::Entity::find_by_id(reconciliation_id)
+            .filter(resource_reconciliation::Column::TenantId.eq(details.plan.tenant_id))
+            .one(db)
+            .await?
+    }
+    .ok_or(OperationsError::Conflict(
+        "the source Reconciliation no longer exists",
+    ))?;
     let resource_id = details.resource_ids[0];
     if reconciliation.resource_id != resource_id
         || reconciliation.plan_id != Some(details.plan.id)
@@ -1317,15 +1437,23 @@ async fn validate_reconciliation_mtu_evidence(
         ));
     }
 
-    let desired = resource_desired_state::Entity::find_by_id(binding.desired_state_id)
-        .filter(resource_desired_state::Column::TenantId.eq(details.plan.tenant_id))
-        .filter(resource_desired_state::Column::ResourceId.eq(resource_id))
-        .lock_exclusive()
-        .one(db)
-        .await?
-        .ok_or(OperationsError::Conflict(
-            "the Plan Desired State no longer exists",
-        ))?;
+    let desired = if lock_rows {
+        resource_desired_state::Entity::find_by_id(binding.desired_state_id)
+            .filter(resource_desired_state::Column::TenantId.eq(details.plan.tenant_id))
+            .filter(resource_desired_state::Column::ResourceId.eq(resource_id))
+            .lock_exclusive()
+            .one(db)
+            .await?
+    } else {
+        resource_desired_state::Entity::find_by_id(binding.desired_state_id)
+            .filter(resource_desired_state::Column::TenantId.eq(details.plan.tenant_id))
+            .filter(resource_desired_state::Column::ResourceId.eq(resource_id))
+            .one(db)
+            .await?
+    }
+    .ok_or(OperationsError::Conflict(
+        "the Plan Desired State no longer exists",
+    ))?;
     let desired_digest = crate::reconciliation::digest_json(&desired.state)
         .map_err(|_| OperationsError::Conflict("the current Desired State cannot be digested"))?;
     if desired.id != binding.desired_state_id
@@ -1345,15 +1473,23 @@ async fn validate_reconciliation_mtu_evidence(
         ));
     }
 
-    let authorization = discovery_authorization::Entity::find_by_id(binding.authorization_id)
-        .filter(discovery_authorization::Column::TenantId.eq(details.plan.tenant_id))
-        .filter(discovery_authorization::Column::ResourceId.eq(resource_id))
-        .lock_exclusive()
-        .one(db)
-        .await?
-        .ok_or(OperationsError::Conflict(
-            "the source Discovery Authorization no longer exists",
-        ))?;
+    let authorization = if lock_rows {
+        discovery_authorization::Entity::find_by_id(binding.authorization_id)
+            .filter(discovery_authorization::Column::TenantId.eq(details.plan.tenant_id))
+            .filter(discovery_authorization::Column::ResourceId.eq(resource_id))
+            .lock_exclusive()
+            .one(db)
+            .await?
+    } else {
+        discovery_authorization::Entity::find_by_id(binding.authorization_id)
+            .filter(discovery_authorization::Column::TenantId.eq(details.plan.tenant_id))
+            .filter(discovery_authorization::Column::ResourceId.eq(resource_id))
+            .one(db)
+            .await?
+    }
+    .ok_or(OperationsError::Conflict(
+        "the source Discovery Authorization no longer exists",
+    ))?;
     let authorization_fingerprint =
         crate::reconciliation::authorization_fingerprint(&authorization).map_err(|_| {
             OperationsError::Conflict("the current Authorization cannot be fingerprinted")
@@ -1377,10 +1513,16 @@ async fn validate_reconciliation_mtu_evidence(
         ));
     }
 
+    let drift_query = if lock_rows {
+        "SELECT observation_id, snapshot_id, path, desired_value, observed_value \
+         FROM drift_candidates WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE"
+    } else {
+        "SELECT observation_id, snapshot_id, path, desired_value, observed_value \
+         FROM drift_candidates WHERE tenant_id=$1 AND resource_id=$2 AND id=$3"
+    };
     let drift: Option<DriftMtuEvidence> = fetch_one(
         db,
-        "SELECT observation_id, snapshot_id, path, desired_value, observed_value \
-         FROM drift_candidates WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE",
+        drift_query,
         vec![
             details.plan.tenant_id.into(),
             resource_id.into(),
@@ -1482,10 +1624,16 @@ async fn validate_reconciliation_mtu_evidence(
         ));
     }
 
+    let interface_query = if lock_rows {
+        "SELECT id, resource_id, name FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE"
+    } else {
+        "SELECT id, resource_id, name FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND id=$3"
+    };
     let interface: Option<InventoryMtuInterface> = fetch_one(
         db,
-        "SELECT id, resource_id, name FROM interfaces \
-         WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE",
+        interface_query,
         vec![
             details.plan.tenant_id.into(),
             resource_id.into(),
@@ -1650,28 +1798,85 @@ async fn invalidate_reconciliation_approvals_after_abort(
 async fn validate_reconciliation_apply_approval(
     tx: &impl ConnectionTrait,
     details: &PlanDetails,
+    lock_policy_subjects: bool,
 ) -> Result<(), OperationsError> {
-    let requester_id = details.plan.requested_by_principal_id;
-    let approval = details
+    let mut last_state_error = None;
+    for approval in details
         .approvals
         .iter()
-        .find(|approval| {
-            approval.currently_valid
-                && approval.decision == "approved"
-                && approval.approver_principal_id != requester_id
-                && Some(approval.preview_id) == details.plan.preview_id
-                && approval.preview_revision == details.plan.preview_revision
-                && Some(approval.plan_digest.as_str())
-                    == details.plan.plan_digest.as_deref()
-        })
-        .ok_or(OperationsError::Conflict(
-            "Reconciliation Plan requires an unexpired Approval for the current Preview identity and digest",
-        ))?;
-    let mut principal_ids = vec![requester_id, approval.approver_principal_id];
-    principal_ids.sort_unstable();
-    principal_ids.dedup();
-    for principal_id in &principal_ids {
-        auth::lock_policy_subject_for_execution(tx, details.plan.tenant_id, *principal_id).await?;
+        .filter(|approval| approval.decision == "approved")
+    {
+        match validate_reconciliation_approval_authority(
+            tx,
+            details,
+            approval,
+            lock_policy_subjects,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if is_approval_state_failure(&error) => {
+                last_state_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(error) = last_state_error {
+        return Err(error);
+    }
+    Err(OperationsError::Conflict(
+        "Reconciliation Plan requires an unexpired Approval for the current Preview identity and digest",
+    ))
+}
+
+async fn validate_reconciliation_approval_authority(
+    tx: &impl ConnectionTrait,
+    details: &PlanDetails,
+    approval: &PlanApproval,
+    lock_policy_subjects: bool,
+) -> Result<(), OperationsError> {
+    let requester_id = details.plan.requested_by_principal_id;
+    if approval.decision != "approved" || approval.approver_principal_id == requester_id {
+        return Err(OperationsError::Conflict(
+            "Reconciliation Plan requires Approval from a different Principal",
+        ));
+    }
+    let approval_current: Option<Exists> = fetch_one(
+        tx,
+        "SELECT EXISTS(SELECT 1 FROM operation_approvals approval \
+          JOIN operation_plans plan ON plan.tenant_id=approval.tenant_id AND plan.id=approval.plan_id \
+          WHERE approval.tenant_id=$1 AND approval.plan_id=$2 AND approval.id=$3 \
+            AND approval.decision='approved' AND approval.invalidated_at IS NULL \
+            AND approval.preview_id=$4 AND approval.preview_revision=$5 \
+            AND approval.plan_digest=$6 AND approval.expires_at>clock_timestamp() \
+            AND plan.expires_at>clock_timestamp() AND approval.expires_at<=plan.expires_at \
+            AND plan.preview_id=approval.preview_id AND plan.preview_revision=approval.preview_revision \
+            AND plan.plan_digest=approval.plan_digest \
+        ) AS exists",
+        vec![
+            details.plan.tenant_id.into(),
+            details.plan.id.into(),
+            approval.id.into(),
+            approval.preview_id.into(),
+            approval.preview_revision.into(),
+            approval.plan_digest.clone().into(),
+        ],
+    )
+    .await?;
+    if !approval_current.is_some_and(|row| row.exists) {
+        return Err(OperationsError::Conflict(
+            "the Approval expired or was invalidated before the execution boundary",
+        ));
+    }
+
+    if lock_policy_subjects {
+        let mut principal_ids = vec![requester_id, approval.approver_principal_id];
+        principal_ids.sort_unstable();
+        principal_ids.dedup();
+        for principal_id in &principal_ids {
+            auth::lock_policy_subject_for_execution(tx, details.plan.tenant_id, *principal_id)
+                .await?;
+        }
     }
     authorize_human_principal_without_relocking(
         tx,
@@ -1696,30 +1901,6 @@ async fn validate_reconciliation_apply_approval(
         &details.resource_ids,
     )
     .await?;
-    let approval_current: Option<Exists> = fetch_one(
-        tx,
-        "SELECT EXISTS(SELECT 1 FROM operation_approvals approval \
-          WHERE approval.tenant_id=$1 AND approval.plan_id=$2 AND approval.id=$3 \
-            AND approval.decision='approved' AND approval.invalidated_at IS NULL \
-            AND approval.preview_id=$4 AND approval.preview_revision=$5 \
-            AND approval.plan_digest=$6 AND approval.expires_at>clock_timestamp() \
-            AND approval.expires_at<=(SELECT expires_at FROM operation_plans WHERE tenant_id=$1 AND id=$2) \
-        ) AS exists",
-        vec![
-            details.plan.tenant_id.into(),
-            details.plan.id.into(),
-            approval.id.into(),
-            approval.preview_id.into(),
-            approval.preview_revision.into(),
-            approval.plan_digest.clone().into(),
-        ],
-    )
-    .await?;
-    if !approval_current.is_some_and(|row| row.exists) {
-        return Err(OperationsError::Conflict(
-            "the Approval expired or was invalidated before the execution boundary",
-        ));
-    }
     Ok(())
 }
 
@@ -1776,6 +1957,27 @@ async fn authorization_target_snapshot(
     resource_ids: &[Uuid],
     authorization_ids: &BTreeMap<Uuid, Uuid>,
 ) -> Result<AuthorizationTargetSnapshot, OperationsError> {
+    authorization_target_snapshot_inner(
+        db,
+        tenant_id,
+        adapter_id,
+        require_config_change,
+        resource_ids,
+        authorization_ids,
+        true,
+    )
+    .await
+}
+
+async fn authorization_target_snapshot_inner(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    adapter_id: &str,
+    require_config_change: bool,
+    resource_ids: &[Uuid],
+    authorization_ids: &BTreeMap<Uuid, Uuid>,
+    lock_rows: bool,
+) -> Result<AuthorizationTargetSnapshot, OperationsError> {
     let mut targets = BTreeMap::new();
     let mut fingerprints = BTreeMap::new();
     for (resource_id, authorization_id) in authorization_ids {
@@ -1789,10 +1991,16 @@ async fn authorization_target_snapshot(
         // after locking Resources, so a concurrent retarget / revoke cannot
         // slip between the final check and the Plan or Run commit. The
         // BTreeMap iteration above gives multi-Resource callers one lock order.
+        let authorization_query = if lock_rows {
+            "SELECT resource_id, adapter_id, target, enabled, read_allowed, config_change_allowed FROM discovery_authorizations \
+             WHERE tenant_id = $1 AND id = $2 AND resource_id = $3 FOR SHARE"
+        } else {
+            "SELECT resource_id, adapter_id, target, enabled, read_allowed, config_change_allowed FROM discovery_authorizations \
+             WHERE tenant_id = $1 AND id = $2 AND resource_id = $3"
+        };
         let row: Option<AuthorizationTargetRow> = fetch_one(
             db,
-            "SELECT resource_id, adapter_id, target, enabled, read_allowed, config_change_allowed FROM discovery_authorizations \
-             WHERE tenant_id = $1 AND id = $2 AND resource_id = $3 FOR SHARE",
+            authorization_query,
             vec![
                 tenant_id.into(),
                 (*authorization_id).into(),
@@ -2476,14 +2684,27 @@ async fn start_run(
     }
     if phase == "apply" {
         if details.plan.approval_required {
-            let approved = details.approvals.iter().any(|approval| {
-                approval.currently_valid
-                    && approval.decision == "approved"
-                    && approval.plan_digest == digest
-                    && approval.approver_principal_id != details.plan.requested_by_principal_id
-                    && Some(approval.preview_id) == details.plan.preview_id
-                    && approval.preview_revision == details.plan.preview_revision
-            });
+            let mut invalidation_reason = "approval_not_current";
+            let approved = if details.plan.reconciliation_id.is_some() {
+                match validate_reconciliation_apply_approval(&tx, &details, false).await {
+                    Ok(()) => true,
+                    Err(OperationsError::PermissionDenied) => {
+                        invalidation_reason = "principal_or_approval_authority_changed";
+                        false
+                    }
+                    Err(error) if is_approval_state_failure(&error) => false,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                details.approvals.iter().any(|approval| {
+                    approval.currently_valid
+                        && approval.decision == "approved"
+                        && approval.plan_digest == digest
+                        && approval.approver_principal_id != details.plan.requested_by_principal_id
+                        && Some(approval.preview_id) == details.plan.preview_id
+                        && approval.preview_revision == details.plan.preview_revision
+                })
+            };
             if !approved || details.plan.status != "approved" {
                 if details.plan.reconciliation_id.is_some() {
                     invalidate_plan_approvals_in(
@@ -2493,7 +2714,7 @@ async fn start_run(
                         ApprovalInvalidation {
                             actor_principal_id: Some(principal_id),
                             resource_id: details.resource_ids.first().copied(),
-                            reason: "approval_not_current",
+                            reason: invalidation_reason,
                             replacement_preview_id: details.plan.preview_id,
                             replacement_preview_revision: details.plan.preview_revision,
                         },
@@ -2641,7 +2862,7 @@ async fn start_run(
         ));
     }
     if phase == "apply" && details.plan.reconciliation_id.is_some() {
-        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &details).await {
+        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &details, true).await {
             invalidate_plan_approvals_in(
                 &tx,
                 tenant_id,
@@ -2658,7 +2879,7 @@ async fn start_run(
             tx.commit().await?;
             return Err(error);
         }
-        if let Err(error) = validate_reconciliation_apply_approval(&tx, &details).await {
+        if let Err(error) = validate_reconciliation_apply_approval(&tx, &details, true).await {
             invalidate_plan_approvals_in(
                 &tx,
                 tenant_id,
@@ -3093,14 +3314,27 @@ async fn start_job_run(
     }
     if phase == "apply" {
         if details.plan.approval_required {
-            let approved = details.approvals.iter().any(|approval| {
-                approval.currently_valid
-                    && approval.decision == "approved"
-                    && approval.plan_digest == digest
-                    && approval.approver_principal_id != details.plan.requested_by_principal_id
-                    && Some(approval.preview_id) == details.plan.preview_id
-                    && approval.preview_revision == details.plan.preview_revision
-            });
+            let mut invalidation_reason = "approval_not_current";
+            let approved = if details.plan.reconciliation_id.is_some() {
+                match validate_reconciliation_apply_approval(&tx, &details, false).await {
+                    Ok(()) => true,
+                    Err(OperationsError::PermissionDenied) => {
+                        invalidation_reason = "principal_or_approval_authority_changed";
+                        false
+                    }
+                    Err(error) if is_approval_state_failure(&error) => false,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                details.approvals.iter().any(|approval| {
+                    approval.currently_valid
+                        && approval.decision == "approved"
+                        && approval.plan_digest == digest
+                        && approval.approver_principal_id != details.plan.requested_by_principal_id
+                        && Some(approval.preview_id) == details.plan.preview_id
+                        && approval.preview_revision == details.plan.preview_revision
+                })
+            };
             if !approved || details.plan.status != "approved" {
                 if details.plan.reconciliation_id.is_some() {
                     invalidate_plan_approvals_in(
@@ -3110,7 +3344,7 @@ async fn start_job_run(
                         ApprovalInvalidation {
                             actor_principal_id: None,
                             resource_id: details.resource_ids.first().copied(),
-                            reason: "approval_not_current",
+                            reason: invalidation_reason,
                             replacement_preview_id: details.plan.preview_id,
                             replacement_preview_revision: details.plan.preview_revision,
                         },
@@ -3152,6 +3386,13 @@ async fn start_job_run(
                 return Err(OperationsError::PermissionDenied);
             }
         }
+    }
+
+    // Resource rows serialize Job / direct Operations acquisition. The
+    // Registry check happens only after these locks have been acquired.
+    lock_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+    ensure_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
+    for resource_id in &details.resource_ids {
         let maintenance: Option<ActiveMaintenanceRoot> = fetch_one(
             &tx,
             "SELECT m.id FROM maintenances m JOIN protection_request_owners owner \
@@ -3161,7 +3402,11 @@ async fn start_job_run(
                AND request.status='active' AND request.effective_from<=clock_timestamp() \
                AND (request.expires_at IS NULL OR request.expires_at>clock_timestamp()) \
              ORDER BY m.id LIMIT 1",
-            vec![lease.tenant_id.into(), binding.work_plan_id.into(), (*resource_id).into()],
+            vec![
+                lease.tenant_id.into(),
+                binding.work_plan_id.into(),
+                (*resource_id).into(),
+            ],
         )
         .await?;
         let protection_action = if maintenance.is_some() {
@@ -3169,15 +3414,33 @@ async fn start_job_run(
         } else {
             action
         };
-        ensure_action_allowed(&tx, lease.tenant_id, &[*resource_id], protection_action).await?;
+        if let Err(error) =
+            ensure_action_allowed(&tx, lease.tenant_id, &[*resource_id], protection_action).await
+        {
+            if phase == "apply"
+                && details.plan.reconciliation_id.is_some()
+                && is_approval_state_failure(&error)
+            {
+                invalidate_plan_approvals_in(
+                    &tx,
+                    lease.tenant_id,
+                    plan_id,
+                    ApprovalInvalidation {
+                        actor_principal_id: None,
+                        resource_id: Some(*resource_id),
+                        reason: "resource_protection_changed",
+                        replacement_preview_id: details.plan.preview_id,
+                        replacement_preview_revision: details.plan.preview_revision,
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+            }
+            return Err(error);
+        }
     }
-
-    // Resource rows serialize Job / direct Operations acquisition. The
-    // Registry check happens only after these locks have been acquired.
-    lock_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
-    ensure_resources(&tx, lease.tenant_id, &details.resource_ids).await?;
     if phase == "apply" && details.plan.reconciliation_id.is_some() {
-        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &details).await {
+        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &details, true).await {
             invalidate_plan_approvals_in(
                 &tx,
                 lease.tenant_id,
@@ -3194,7 +3457,7 @@ async fn start_job_run(
             tx.commit().await?;
             return Err(error);
         }
-        if let Err(error) = validate_reconciliation_apply_approval(&tx, &details).await {
+        if let Err(error) = validate_reconciliation_apply_approval(&tx, &details, true).await {
             invalidate_plan_approvals_in(
                 &tx,
                 lease.tenant_id,
@@ -3981,7 +4244,8 @@ async fn mark_external_start(
     }
     lock_resources(&tx, active.plan.tenant_id, &active.resource_ids).await?;
     if active.phase == "apply" && current_details.plan.reconciliation_id.is_some() {
-        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &current_details).await {
+        if let Err(error) = validate_reconciliation_mtu_evidence(&tx, &current_details, true).await
+        {
             invalidate_plan_approvals_in(
                 &tx,
                 active.plan.tenant_id,
@@ -3998,7 +4262,9 @@ async fn mark_external_start(
             tx.commit().await?;
             return Err(error);
         }
-        if let Err(error) = validate_reconciliation_apply_approval(&tx, &current_details).await {
+        if let Err(error) =
+            validate_reconciliation_apply_approval(&tx, &current_details, true).await
+        {
             invalidate_plan_approvals_in(
                 &tx,
                 active.plan.tenant_id,
@@ -4717,6 +4983,7 @@ async fn revalidate_job_run_authority(
     }
     if active.phase == "apply" {
         if details.plan.approval_required
+            && details.plan.reconciliation_id.is_none()
             && !details.approvals.iter().any(|approval| {
                 approval.currently_valid
                     && approval.decision == "approved"
@@ -4731,8 +4998,8 @@ async fn revalidate_job_run_authority(
             ));
         }
         if details.plan.reconciliation_id.is_some() {
-            validate_reconciliation_mtu_evidence(tx, &details).await?;
-            validate_reconciliation_apply_approval(tx, &details).await?;
+            validate_reconciliation_mtu_evidence(tx, &details, true).await?;
+            validate_reconciliation_apply_approval(tx, &details, true).await?;
             let current_principal: OperationsJobPrincipal = fetch_one(
                 tx,
                 "SELECT principal.kind,principal.is_system_admin, \

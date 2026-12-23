@@ -12,7 +12,7 @@ mod tests {
     use chrono::Utc;
     use sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
-        EntityTrait, Statement,
+        EntityTrait, Statement, TransactionTrait,
     };
     use sea_orm_migration::MigratorTrait;
     use serde_json::json;
@@ -368,6 +368,30 @@ mod tests {
         assert_eq!(approval.invalidation_reason.as_deref(), Some(reason));
     }
 
+    async fn assert_approval_not_current_without_invalidation(fixture: &Fixture, plan_id: Uuid) {
+        let details = operations::get_plan(&fixture.db, fixture.tenant_id, plan_id)
+            .await
+            .expect("read Approval currentness after an authority or evidence change");
+        let approval = details
+            .approvals
+            .iter()
+            .rev()
+            .find(|approval| {
+                approval.approver_principal_id == fixture.approver_id
+                    && approval.invalidated_at.is_none()
+            })
+            .expect("the current historical Approval row remains visible");
+        assert!(!approval.currently_valid);
+        assert!(
+            approval.invalidated_at.is_none(),
+            "read-only currentness evaluation must not mutate Approval history"
+        );
+        assert!(
+            approval.invalidation_reason.is_none(),
+            "read-only currentness evaluation must not fabricate an invalidation reason"
+        );
+    }
+
     async fn after_count(db: &DatabaseConnection, sql: &str, tenant_id: Uuid) -> i64 {
         db.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -535,6 +559,7 @@ mod tests {
             ))
             .await
             .expect("increment Desired State version while retaining the same MTU value");
+        assert_approval_not_current_without_invalidation(&fixture, typed_plan.plan.id).await;
         let stale_state_apply = operations::apply_plan(
             &fixture.db,
             &PreviewOnlyBridge,
@@ -746,6 +771,7 @@ mod tests {
             ))
             .await
             .expect("disable the approver Principal");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -773,6 +799,7 @@ mod tests {
             "DELETE FROM policy_rules WHERE tenant_id=$1 AND principal_id=$2 AND action='operations:approve'",
             vec![fixture.tenant_id.into(), fixture.approver_id.into()],
         )).await.expect("revoke approver Policy");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -800,6 +827,7 @@ mod tests {
             "UPDATE discovery_authorizations SET enabled=false,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
             vec![fixture.tenant_id.into(), fixture.authorization_id.into()],
         )).await.expect("disable Discovery Authorization");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -829,6 +857,7 @@ mod tests {
             "UPDATE discovery_authorizations SET target=jsonb_set(target,'{host}','\"192.0.2.11\"'::jsonb),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
             vec![fixture.tenant_id.into(), fixture.authorization_id.into()],
         )).await.expect("retarget Discovery Authorization");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -867,6 +896,7 @@ mod tests {
         )
         .await
         .expect("create Resource Protection after Approval");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -956,6 +986,7 @@ mod tests {
             ))
             .await
             .expect("revoke Discovery Authorization mutation permission");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -989,6 +1020,7 @@ mod tests {
             ))
             .await
             .expect("disable Plan requester after Approval");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
@@ -1004,6 +1036,65 @@ mod tests {
         assert!(apply.is_err(), "disabled requester must block Apply");
         assert_approval_invalidated(&fixture, plan_id, "principal_or_approval_authority_changed")
             .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_plan_revoked_requester_apply_policy_invalidates_approval() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        let (plan_id, digest) = preview_and_approve(&fixture).await;
+        fixture
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE principals SET is_system_admin=false WHERE tenant_id=$1 AND id=$2",
+                vec![fixture.tenant_id.into(), fixture.principal_id.into()],
+            ))
+            .await
+            .expect("revoke the requester's implicit Plan and Apply authority");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
+
+        let apply = operations::apply_plan(
+            &fixture.db,
+            &PreviewOnlyBridge,
+            fixture.tenant_id,
+            fixture.principal_id,
+            plan_id,
+            operations::ExecutePlan {
+                plan_digest: digest,
+            },
+        )
+        .await;
+        assert!(
+            apply.is_err(),
+            "revoked requester Apply authority must block Apply"
+        );
+        assert_approval_invalidated(&fixture, plan_id, "principal_or_approval_authority_changed")
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_plan_approval_projection_surfaces_database_errors() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        let (plan_id, _) = preview_and_approve(&fixture).await;
+        let tx = fixture
+            .db
+            .begin()
+            .await
+            .expect("begin a connection-scoped failure injection transaction");
+        tx.execute_unprepared("CREATE TEMP TABLE discovery_authorizations (id uuid)")
+            .await
+            .expect("shadow Discovery Authorization with an incomplete temporary table");
+
+        let result = operations::get_plan(&tx, fixture.tenant_id, plan_id).await;
+        assert!(
+            matches!(result, Err(operations::OperationsError::Database(_))),
+            "a transient database/schema error must be surfaced, never projected as invalid Approval"
+        );
+        tx.rollback()
+            .await
+            .expect("rollback the connection-scoped failure injection");
     }
 
     #[tokio::test]
@@ -1034,6 +1125,7 @@ mod tests {
             ))
             .await
             .expect("persist Snapshot for the newer Observation");
+        assert_approval_not_current_without_invalidation(&fixture, plan_id).await;
 
         let apply = operations::apply_plan(
             &fixture.db,
