@@ -2013,6 +2013,159 @@ mod tests {
             .expect("drop isolated migration schema");
     }
 
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_ui_read_projections_are_tenant_scoped_paginated_and_event_complete() {
+        let (_url, _schema, db) = test_database().await;
+        let source = fixture(&db, true, "plan_requested").await;
+        let request_id = source
+            .request_id
+            .expect("fixture includes a Device Plan Request");
+        let created = create_from_device_plan_request(&db, source.tenant_id, request_id)
+            .await
+            .expect("create Reconciliation for UI projection");
+
+        let page = crate::reconciliation_read::list(
+            &db,
+            source.tenant_id,
+            crate::reconciliation_read::ReconciliationListQuery {
+                limit: 1,
+                offset: 0,
+                status: Some("pending".into()),
+                resource_id: Some(source.resource_id),
+            },
+        )
+        .await
+        .expect("list tenant Reconciliations for UI");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, created.id);
+        assert_eq!(page.items[0].resource_id, source.resource_id);
+        assert_eq!(page.items[0].status, "pending");
+
+        let next_page = crate::reconciliation_read::list(
+            &db,
+            source.tenant_id,
+            crate::reconciliation_read::ReconciliationListQuery {
+                limit: 1,
+                offset: 1,
+                status: None,
+                resource_id: None,
+            },
+        )
+        .await
+        .expect("read empty second page");
+        assert_eq!(next_page.total, 1);
+        assert!(next_page.items.is_empty());
+
+        let other_tenant = fixture(&db, false, "pending").await;
+        let other_page = crate::reconciliation_read::list(
+            &db,
+            other_tenant.tenant_id,
+            crate::reconciliation_read::ReconciliationListQuery {
+                limit: 100,
+                offset: 0,
+                status: None,
+                resource_id: None,
+            },
+        )
+        .await
+        .expect("list the other Tenant's own Reconciliations");
+        assert_eq!(other_page.total, 0);
+        assert!(other_page.items.is_empty());
+        assert!(matches!(
+            crate::reconciliation_read::get(&db, other_tenant.tenant_id, created.id).await,
+            Err(crate::reconciliation_read::ReconciliationReadError::NotFound)
+        ));
+        assert!(matches!(
+            crate::reconciliation_read::events(&db, other_tenant.tenant_id, created.id).await,
+            Err(crate::reconciliation_read::ReconciliationReadError::NotFound)
+        ));
+
+        let detail = crate::reconciliation_read::get(&db, source.tenant_id, created.id)
+            .await
+            .expect("load full Reconciliation detail projection");
+        assert_eq!(detail["reconciliation"]["id"], created.id.to_string());
+        assert_eq!(detail["reconciliation"]["status"], "pending");
+        assert_eq!(detail["resource"]["id"], source.resource_id.to_string());
+        assert_eq!(detail["request"]["id"], request_id.to_string());
+        assert_eq!(
+            detail["source_observation"]["id"],
+            source.observation_id.to_string()
+        );
+        assert_eq!(
+            detail["source_snapshot"]["id"],
+            source.snapshot_id.to_string()
+        );
+        assert_eq!(detail["desired_state"]["version"], 1);
+        assert_eq!(detail["desired_state"]["is_current_revision"], true);
+        assert_eq!(
+            detail["authorization"]["matches_captured_fingerprint"],
+            true
+        );
+        assert_eq!(detail["history"].as_array().map(Vec::len), Some(1));
+
+        let events = crate::reconciliation_read::events(&db, source.tenant_id, created.id)
+            .await
+            .expect("load Audit, transition, Outbox and receipt projection");
+        assert_eq!(events["transitions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(events["transitions"][0]["to_state"], "pending");
+        assert!(
+            events["audit"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        );
+        assert_eq!(events["outbox"].as_array().map(Vec::len), Some(1));
+
+        let cancelled = crate::reconciliation_read::cancel_before_execution(
+            &db,
+            source.tenant_id,
+            source.principal_id,
+            created.id,
+            created.revision,
+            "operator requested cancellation".into(),
+        )
+        .await
+        .expect("cancel pending Reconciliation before execution");
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.revision, created.revision + 1);
+        assert!(matches!(
+            crate::reconciliation_read::cancel_before_execution(
+                &db,
+                source.tenant_id,
+                source.principal_id,
+                created.id,
+                created.revision,
+                "stale cancellation".into(),
+            )
+            .await,
+            Err(crate::reconciliation_read::ReconciliationReadError::Conflict(_))
+        ));
+        let final_events = crate::reconciliation_read::events(&db, source.tenant_id, created.id)
+            .await
+            .expect("read cancellation Audit / Outbox projection");
+        assert_eq!(
+            final_events["transitions"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(final_events["outbox"].as_array().map(Vec::len), Some(2));
+
+        assert!(matches!(
+            crate::reconciliation_read::list(
+                &db,
+                source.tenant_id,
+                crate::reconciliation_read::ReconciliationListQuery {
+                    limit: 1,
+                    offset: 0,
+                    status: Some("arbitrary_mutation".into()),
+                    resource_id: None,
+                },
+            )
+            .await,
+            Err(crate::reconciliation_read::ReconciliationReadError::Invalid(_))
+        ));
+    }
+
     #[allow(dead_code)]
     async fn _assert_entity_modules_are_linked(db: &DatabaseConnection, fixture: &Fixture) {
         let _ = device_plan_request::Entity::find_by_id(fixture.request_id.unwrap_or_default())

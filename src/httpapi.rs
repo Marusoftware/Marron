@@ -120,6 +120,21 @@ struct ListQuery {
 }
 
 #[derive(Deserialize)]
+struct ReconciliationListQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    status: Option<String>,
+    resource_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelReconciliationInput {
+    expected_revision: i64,
+    reason: String,
+}
+
+#[derive(Deserialize)]
 struct EffectiveProtectionQuery {
     resource_id: Uuid,
     action: String,
@@ -438,6 +453,19 @@ pub fn router_with_components_and_job_registry(
         .route("/api/v1/policies", get(list_policies).post(create_policy))
         .route("/api/v1/policies/{policy_id}", delete(delete_policy))
         .route("/api/v1/audit", get(list_audit_events))
+        .route("/api/v1/reconciliations", get(list_reconciliations))
+        .route(
+            "/api/v1/reconciliations/{reconciliation_id}",
+            get(get_reconciliation),
+        )
+        .route(
+            "/api/v1/reconciliations/{reconciliation_id}/events",
+            get(list_reconciliation_events),
+        )
+        .route(
+            "/api/v1/reconciliations/{reconciliation_id}/cancel",
+            post(cancel_reconciliation),
+        )
         .route("/api/v1/adapters", get(list_adapters))
         .route(
             "/api/v1/adapters/{adapter_id}/capabilities",
@@ -2678,6 +2706,168 @@ async fn list_audit_events(
     Ok(Json(AuditList { items }))
 }
 
+async fn list_reconciliations(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<ReconciliationListQuery>,
+) -> Result<Json<crate::reconciliation_read::ReconciliationPage>, ApiError> {
+    require_action(&state.db, &context, "operations:read", None).await?;
+    if let Some(resource_id) = query.resource_id {
+        require_action(&state.db, &context, "discovery:read", Some(resource_id)).await?;
+    }
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    if !(1..=100).contains(&limit) || offset < 0 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "limit must be 1..100 and offset must be non-negative".into(),
+        ));
+    }
+    let page = crate::reconciliation_read::list(
+        &state.db,
+        context.tenant_id,
+        crate::reconciliation_read::ReconciliationListQuery {
+            limit: limit as u64,
+            offset: offset as u64,
+            status: query.status.filter(|status| !status.trim().is_empty()),
+            resource_id: query.resource_id,
+        },
+    )
+    .await
+    .map_err(reconciliation_read_api_error)?;
+    for item in &page.items {
+        require_action(
+            &state.db,
+            &context,
+            "discovery:read",
+            Some(item.resource_id),
+        )
+        .await?;
+        if item.work_plan_id.is_some() {
+            require_action(
+                &state.db,
+                &context,
+                "workplans:read",
+                Some(item.resource_id),
+            )
+            .await?;
+        }
+        if item.work_plan_task_id.is_some() || item.job_id.is_some() {
+            require_action(&state.db, &context, "jobs:read", Some(item.resource_id)).await?;
+        }
+    }
+    Ok(Json(page))
+}
+
+async fn get_reconciliation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(reconciliation_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "operations:read", None).await?;
+    let current = crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id)
+        .await
+        .map_err(reconciliation_api_error)?;
+    require_action(
+        &state.db,
+        &context,
+        "discovery:read",
+        Some(current.resource_id),
+    )
+    .await?;
+    if current.work_plan_id.is_some() {
+        require_action(
+            &state.db,
+            &context,
+            "workplans:read",
+            Some(current.resource_id),
+        )
+        .await?;
+    }
+    if current.work_plan_task_id.is_some() || current.job_id.is_some() {
+        require_action(&state.db, &context, "jobs:read", Some(current.resource_id)).await?;
+    }
+    let detail = crate::reconciliation_read::get(&state.db, context.tenant_id, reconciliation_id)
+        .await
+        .map_err(reconciliation_read_api_error)?;
+    Ok(Json(detail))
+}
+
+async fn list_reconciliation_events(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(reconciliation_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_action(&state.db, &context, "audit:read", None).await?;
+    require_action(&state.db, &context, "operations:read", None).await?;
+    let current = crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id)
+        .await
+        .map_err(reconciliation_api_error)?;
+    require_action(
+        &state.db,
+        &context,
+        "discovery:read",
+        Some(current.resource_id),
+    )
+    .await?;
+    if current.work_plan_id.is_some() {
+        require_action(
+            &state.db,
+            &context,
+            "workplans:read",
+            Some(current.resource_id),
+        )
+        .await?;
+    }
+    if current.work_plan_task_id.is_some() || current.job_id.is_some() {
+        require_action(&state.db, &context, "jobs:read", Some(current.resource_id)).await?;
+    }
+    let events =
+        crate::reconciliation_read::events(&state.db, context.tenant_id, reconciliation_id)
+            .await
+            .map_err(reconciliation_read_api_error)?;
+    Ok(Json(events))
+}
+
+async fn cancel_reconciliation(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(reconciliation_id): Path<Uuid>,
+    Json(input): Json<CancelReconciliationInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let current = crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id)
+        .await
+        .map_err(reconciliation_api_error)?;
+    require_action(
+        &state.db,
+        &context,
+        "operations:approve",
+        Some(current.resource_id),
+    )
+    .await?;
+    require_action(
+        &state.db,
+        &context,
+        "discovery:read",
+        Some(current.resource_id),
+    )
+    .await?;
+    crate::reconciliation_read::cancel_before_execution(
+        &state.db,
+        context.tenant_id,
+        context.principal_id,
+        reconciliation_id,
+        input.expected_revision,
+        input.reason,
+    )
+    .await
+    .map_err(reconciliation_read_api_error)?;
+    let detail = crate::reconciliation_read::get(&state.db, context.tenant_id, reconciliation_id)
+        .await
+        .map_err(reconciliation_read_api_error)?;
+    Ok(Json(detail))
+}
+
 async fn list_operation_plans(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -4169,6 +4359,79 @@ fn operations_api_error(error: operations::OperationsError) -> ApiError {
         operations::OperationsError::Database(database_error) => {
             database_api_error(database_error, "Operations request failed")
         }
+    }
+}
+
+fn reconciliation_api_error(error: crate::reconciliation::ReconciliationError) -> ApiError {
+    use crate::reconciliation::ReconciliationError as Error;
+    match error {
+        Error::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),
+        Error::NotFound => ApiError(StatusCode::NOT_FOUND, "Reconciliation not found".into()),
+        Error::Conflict(message) | Error::Unsupported(message) => {
+            ApiError(StatusCode::CONFLICT, message)
+        }
+        Error::StaleRevision | Error::AlreadyActive => {
+            ApiError(StatusCode::CONFLICT, error.to_string())
+        }
+        Error::Database(database_error) => {
+            database_api_error(database_error, "Reconciliation request failed")
+        }
+    }
+}
+
+fn reconciliation_read_api_error(
+    error: crate::reconciliation_read::ReconciliationReadError,
+) -> ApiError {
+    use crate::reconciliation_read::ReconciliationReadError as Error;
+    match error {
+        Error::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message.into()),
+        Error::Conflict(message) => ApiError(StatusCode::CONFLICT, message.into()),
+        Error::NotFound => ApiError(StatusCode::NOT_FOUND, "Reconciliation not found".into()),
+        Error::Database(database_error) => {
+            database_api_error(database_error, "Reconciliation read failed")
+        }
+        Error::Reconciliation(error) => reconciliation_api_error(error),
+        Error::Operations(error) => operations_api_error(error),
+        Error::WorkPlan(error) => match error {
+            crate::workplans::WorkPlanError::Invalid(message) => {
+                ApiError(StatusCode::BAD_REQUEST, message.into())
+            }
+            crate::workplans::WorkPlanError::NotFound => {
+                ApiError(StatusCode::NOT_FOUND, "WorkPlan or Task not found".into())
+            }
+            crate::workplans::WorkPlanError::Conflict(message) => {
+                ApiError(StatusCode::CONFLICT, message.into())
+            }
+            crate::workplans::WorkPlanError::Database(database_error) => {
+                database_api_error(database_error, "WorkPlan read failed")
+            }
+            crate::workplans::WorkPlanError::Reconciliation(error) => {
+                reconciliation_api_error(error)
+            }
+        },
+        Error::Jobs(error) => match error {
+            crate::jobs::JobsError::Invalid(message) => {
+                ApiError(StatusCode::BAD_REQUEST, message.into())
+            }
+            crate::jobs::JobsError::NotFound => {
+                ApiError(StatusCode::NOT_FOUND, "Job not found".into())
+            }
+            crate::jobs::JobsError::PermissionDenied => {
+                ApiError(StatusCode::FORBIDDEN, "permission denied".into())
+            }
+            crate::jobs::JobsError::ResourceProtected(resource_id, reason) => ApiError(
+                StatusCode::CONFLICT,
+                format!("Resource {resource_id} is protected: {reason}"),
+            ),
+            crate::jobs::JobsError::LeaseLost
+            | crate::jobs::JobsError::IdempotencyConflict
+            | crate::jobs::JobsError::EventKeyConflict => {
+                ApiError(StatusCode::CONFLICT, error.to_string())
+            }
+            crate::jobs::JobsError::Database(database_error) => {
+                database_api_error(database_error, "Job read failed")
+            }
+        },
     }
 }
 

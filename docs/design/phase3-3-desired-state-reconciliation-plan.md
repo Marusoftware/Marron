@@ -1,29 +1,32 @@
 # Phase 3.3 — Desired State Reconciliation Foundation
 
-**Status:** Phase 3.3-A through Phase 3.3-C are merged. Phase 3.3-D implementation and verification are complete and published as Draft PR #21. Phase 3.3-E onward remains planned.
+**Status:** Phase 3.3-A through Phase 3.3-E are merged. Phase 3.3-F (fresh Observation and convergence) was delivered as part of Phase 3.3-E and its post-Apply recovery follow-up. Phase 3.3-G implementation and focused verification are complete on a dedicated branch. Phase 3.3-H remains.
 **Prepared:** 2026-12-21
-**Implementation branch:** `codex/phase3-3-d-preview-approval` (dedicated worktree based on the latest verified `main`)
-**Latest verified `main`:** `810fe9a00143015474c82fb9975ba67b24f7ea18` (PR #19 merge, 2026-12-22)
-**PR #14 merge commit:** `37b4ff6`; **PR #16 merge commit:** `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`; **PR #17 merge commit:** `3c16aeb6bb6dfba35321461793c4c24518c7f646`; **PR #18 merge commit:** `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`; **PR #19 merge commit:** `810fe9a00143015474c82fb9975ba67b24f7ea18`
-**Push status:** PR #19 merged Phase 3.3-C into `main`. Phase 3.3-D is published as [Draft PR #21](https://github.com/Marusoftware/Marron/pull/21) from `codex/phase3-3-d-preview-approval`. The final pushed Head SHA is recorded after this design-record update.
+**Current implementation branch:** `codex/phase3-3-g-reconciliation-ui` (dedicated worktree based on verified `origin/main`)
+**Current verified base:** `a938b5e7c273c6176b281e699dc7e16406d82380` (2026-12-24)
+**Merged increments:** PR #16 (A), #17 and #18 (B and recovery coverage), #19 (C), #21 (D), and #22 (E, including F).
 **Updated:** 2026-12-24
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
 ## 1. Repository status and evidence boundary
 
-The initial repository review was performed on 2026-12-21. PRs #16 through #18 merged the Phase 3.3-A/B foundations and recovery coverage. PR #19 merged Phase 3.3-C on 2026-12-22. Phase 3.3-D starts from main commit `810fe9a00143015474c82fb9975ba67b24f7ea18`, verified through GitHub immediately before implementation.
+The initial repository review was performed on 2026-12-21. PRs #16 through #18 merged the Phase 3.3-A/B foundations and recovery coverage. PR #19 merged Phase 3.3-C, PR #21 merged Phase 3.3-D, and PR #22 merged Phase 3.3-E plus the post-Apply read-back / convergence work. Phase 3.3-G starts from `origin/main` commit `a938b5e7c273c6176b281e699dc7e16406d82380`, fetched immediately before implementation.
 
 | Item | Observed state |
 |---|---|
-| `main` | `810fe9a00143015474c82fb9975ba67b24f7ea18`, the PR #19 merge commit dated 2026-12-22. It includes Phase 3.3-A/B and the typed MTU Plan mapping from Phase 3.3-C. |
-| Implementation branch | `codex/phase3-3-d-preview-approval`, based on the verified PR #19 merge commit `810fe9a00143015474c82fb9975ba67b24f7ea18`. |
+| `main` | `a938b5e7c273c6176b281e699dc7e16406d82380`, fetched on 2026-12-24. It includes Phase 3.3-A through E and the F read-back / convergence implementation. |
+| Implementation branch | `codex/phase3-3-g-reconciliation-ui`, based on the verified `origin/main` commit `a938b5e7c273c6176b281e699dc7e16406d82380`. |
 | PR #14 | Merged into `main` by merge commit `37b4ff6`. Phase 3.3-A / B preserve its Handler and Device Agent contracts and do not enable mutation. |
 | PR #16 | Merged into `main` by merge commit `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` before B work began. |
 | PR #17 | Phase 3.3-B merged into `main` by merge commit `3c16aeb6bb6dfba35321461793c4c24518c7f646`. |
 | Phase 3.3-A | Merged through PR #16, including Reconciliation model/API, migration 0025, atomic Desired State version increments, Drift Accept locking, and PostgreSQL regression tests. |
 | Phase 3.3-B | Runtime behavior is merged through PR #17, including migration 0026, atomic request intake, fingerprint deduplication, a fenced Worker, startup/shutdown integration, and source-evidence revalidation. PR #18's PostgreSQL recovery, concurrency, and worker-process coverage is also merged. |
 | Phase 3.3-C | Merged through PR #19 at `810fe9a00143015474c82fb9975ba67b24f7ea18`. Migration 0027 and the immutable typed MTU Plan provenance are now part of `main`. |
-| Phase 3.3-D | Preview, canonical Digest, Approval binding, expiry, read-only live Approval validity evaluation, persisted Apply-time invalidation, and execution-boundary revalidation are implemented and verified. Draft PR #21 is open for review. Reconciliation Apply remains disabled. |
+| Phase 3.3-D | Preview, canonical Digest, Approval binding, expiry, read-only live Approval validity evaluation, persisted Apply-time invalidation, and execution-boundary revalidation are merged through PR #21. |
+| Phase 3.3-E | WorkPlan Task / Job binding, the single-Resource MTU handler integration, cancellation handling, and post-Apply recovery are merged through PR #22. |
+| Phase 3.3-F | Fresh post-Apply Observation / Snapshot, durable read-back lease, and evidence-based convergence are integrated into Phase 3.3-E. There is no separate F implementation branch or additional mutation path. |
+| Phase 3.3-G | Tenant-scoped read APIs, the Reconciliation UI, evidence and lifecycle projections, and Audit / Outbox / Consumer Receipt inspection are implemented on `codex/phase3-3-g-reconciliation-ui`. Rust, frontend, Clippy, and focused disposable-PostgreSQL verification pass. Publication is pending. |
+| Phase 3.3-H | End-to-end, multi-Core, Agent namespace, and recovery acceptance verification remains planned. |
 | `docs/README.md` | Already contains a link to this plan. The link is retained. |
 
 The original Phase 3.3-B implementation branch was based on the verified PR #16 merge. Its runtime implementation is now in `main` through PR #17. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
@@ -328,7 +331,7 @@ Keep the Handler NonReplayable and preserve existing Apply / Verify / Rollback a
 
 **Test approach:** Existing PR #14 real-Agent and isolated namespace suites, plus Reconciliation-specific binding tests. Duplicate enqueue and repeated Worker delivery. Desired State change before enqueue, before Job claim, and immediately before the external boundary. Two-Core Resource contention. Lost Agent response, Core stop, Apply result persistence failure, Verify mismatch / compensation, and Indeterminate Resolution. Run mutation tests only with disposable PostgreSQL and dummy interfaces in a temporary namespace, with explicit test-process opt-in.
 
-### 3.3-F — Fresh Observation and Convergence Decision
+### 3.3-F — Fresh Observation and Convergence Decision (included in E)
 
 **Dependencies:** 3.3-E and the existing `device_discovery::run_authorization` persistence path.
 
@@ -349,24 +352,38 @@ The `resource.state.collect` Handler is not sufficient because it only returns J
 
 **Test approach:** Fresh Observation success / mismatch. Failed Discovery read and retry. Authorization disabled or target changed between Apply and read-back. A newer Observation superseding the original. Desired State changed while the Job is executing. Worker restart after Apply success but before read-back. Verify no second mutation Job is created by a read-back retry.
 
+**Implementation status (2026-12-24):** Implemented with Phase 3.3-E and merged through PR #22. Migration 0029 adds the immutable WorkPlan Task binding and durable verification lease. Migration 0030 adds constrained recovery from persisted successful Apply and Verify Operation Runs. The Core Verification Worker claims read-back work with a database lease and generation fence, performs a fresh read through the captured Discovery Authorization, verifies the post-Apply Observation and Snapshot, and checks the exact current Desired State / Interface / Authorization / Drift bindings before `converged`. Failures retain `verification_pending` and retry only read-back. Human Job resolution can schedule read-only verification after a confirmed success. This integration does not create a second Job or mutation path for read-back.
+
 ### 3.3-G — UI, Audit, and Outbox Integration
 
-**Dependencies:** 3.3-A and 3.3-B for durable lifecycle events. Complete the end-to-end UI after the stable API and states from 3.3-C through 3.3-F are available. UI work may proceed in parallel once these response contracts are agreed.
+**Dependencies:** 3.3-A through 3.3-E. The post-Apply Observation and convergence behavior described in 3.3-F is already included in E through PR #22.
 
-**Scope:** Expose the Reconciliation list and detail view, source evidence, current Desired State revision, Preview / Digest, requester and approver identities, WorkPlan Task / Job progress, fresh Observation, convergence result, and conflict / unsupported / Indeterminate reason. Provide explicit human actions for approval, cancellation before execution, and supported Resolution flows. Preserve existing Operations / WorkPlan / Job screens as the underlying detail views.
+**Scope:** Expose Tenant-scoped Reconciliation list, detail, and event APIs. The list supports bounded pagination, state filtering, and Resource filtering. Detail joins the immutable source Request, Drift, Observation / Snapshot, Desired State revision, current Authorization fingerprint, Plan / Preview / Approval / Operation Runs, WorkPlan / Task, Job / Attempts, and post-Apply Verification lease / latest Observation / Snapshot. The UI supports Drift Request creation, typed MTU Plan creation from captured evidence, Preview / Approval, and adding the approved Task to a selected single-Resource WorkPlan. It reuses the existing Plan Preview / Approval, WorkPlan cancellation, and Job resolution APIs. It also displays the lifecycle, stale evidence, read-back result, state transition history, related Audit records, Outbox delivery state, and Consumer Receipts.
 
-Every state transition from earlier increments must already write its Audit / Outbox record in the same transaction. This increment completes the API projection, event delivery, frontend views, and redelivery-safe UI projection. No UI action may bypass server-side policy, digest, freshness, or approval checks.
+Every Reconciliation state transition already writes its history, Audit, and Outbox event through the existing database transaction / trigger. Phase 3.3-G reads those durable records and existing Consumer Receipts. It adds no duplicate transition writer, new broker, event consumer, or mutation path. No UI action bypasses server-side policy, digest, freshness, or Approval checks.
 
 **Completion conditions:**
 
-- Users can trace one request from Drift through Reconciliation, Plan, Approval, Task, Job, Operation Run, Observation, and final state.
-- Current and stale evidence are clearly distinguishable.
-- Approval displays the exact digest / Preview revision and requires a different Principal.
-- Conflict, unsupported, verification-pending, and Indeterminate states have distinct explanations and safe actions.
-- Audit history and Outbox events are tenant-scoped and idempotent under duplicate delivery.
-- UI cannot submit arbitrary command or mutation payloads.
+- List and detail endpoints enforce Tenant scope. Listing is bounded to 100 rows per page and supports status / Resource filters.
+- Detail permission checks cover Operations / Discovery and require WorkPlan / Job read permissions when those linked projections are included. Event history requires Audit read access and Discovery access to the linked Resource.
+- Source Observation / Snapshot, captured and current Desired State, and captured Authorization fingerprint are visible with stale-binding indicators.
+- Plan Digest, Preview revision / expiry, requester / approver identity, approval validity, Operation Runs, Task / Job Attempts, read-back evidence, and final Reconciliation status are traceable from one view.
+- `verification_pending` explicitly means known successful Apply / Verify with fresh read-back still pending. `indeterminate` explicitly means an unresolved external-operation outcome. They are never conflated.
+- Human actions reuse existing typed APIs. Plan creation accepts no client-supplied Plan payload. Task creation requires an approved current Preview and a WorkPlan whose only Resource target matches the Reconciliation. Direct cancellation is limited to unlinked work before execution. A linked unstarted Task is cancelled through its WorkPlan. Indeterminate Job Resolution exposes only the existing confirm-succeeded, confirm-not-applied, and confirm-failed decisions. The UI does not expose replay authorization or arbitrary command / mutation payloads.
+- State transition history, Audit rows, Outbox status, and Consumer Receipts are read from the existing Tenant-scoped persistence path.
 
-**Test approach:** API permission and Tenant-isolation tests. Frontend route / component tests for each state. Audit / Outbox transaction rollback tests. Duplicate delivery and projection replay tests. Verify no client-provided state can bypass server-side validation.
+**Test results (2026-12-24):**
+
+- `cargo fmt --all -- --check`, `git diff --check`, and `bash -n scripts/test-integration.sh` pass.
+- `cargo test --locked` passes 79 tests. 115 PostgreSQL-backed / environment-dependent tests remain ignored in the default harness.
+- `cargo clippy --all-targets --locked -- -D warnings` passes.
+- The focused disposable PostgreSQL runner passes both new integration tests. They cover paginated and filtered read projections, Tenant isolation, captured evidence, Audit / Outbox history, stale-revision cancellation, and HTTP Operations / Audit permission requirements.
+- `pnpm run build` and `pnpm test` pass. The frontend suite reports 11 passing tests.
+- The production build retains two existing Svelte accessibility warnings in unrelated dialogs in `App.svelte`.
+
+The full disposable PostgreSQL suite, multi-Core / Device Agent fault injection, and full end-to-end Apply-to-convergence acceptance remain part of Phase 3.3-H.
+
+**Implementation status (2026-12-24):** Implemented and focused-verified on `codex/phase3-3-g-reconciliation-ui`, based on `a938b5e7c273c6176b281e699dc7e16406d82380`. The read API and Svelte page are in place. The service layer uses tenant-filtered joins and reuses Operations, WorkPlan, Job, and Reconciliation read services. Event history reads the append-only transitions and Audit records, and correlates matching Outbox rows with `event_consumer_receipts`. Pre-execution cancellation uses the existing revision-checked Reconciliation transition, so the database trigger writes history / Audit / Outbox atomically. The focused PostgreSQL tests verify the UI projection, page boundaries, cross-Tenant reads, Audit / Outbox projection, stale cancellation, and HTTP permission boundaries. The frontend suite verifies all persisted state labels, safe cancellation and Task gating, post-Apply Observation recognition, and the exact supported Job Resolution payload. See the test results above. No production database or physical interface was used.
 
 ### 3.3-H — Integration, Multiple-Core, and Recovery Verification
 
@@ -398,18 +415,18 @@ Every state transition from earlier increments must already write its Audit / Ou
        |
 3.3-D Preview / Digest / Approval
        |
-3.3-E WorkPlan / Job / MTU Handler  <--- PR #14 integration required
+3.3-E WorkPlan / Job / MTU Handler
        |
-3.3-F Fresh Observation / Convergence
+       +--- 3.3-F Fresh Observation / Convergence (integrated in E)
        |
-3.3-G UI completion
+3.3-G UI / Audit / Outbox projection
        |
 3.3-H End-to-end / multi-Core verification
 ```
 
 The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. Frontend work for the durable states may proceed in parallel after their API contracts stabilize. The final end-to-end UI and 3.3-H acceptance depend on the full state model.
 
-3.3-A through 3.3-C are merged and provide the shared evidence model, atomic request intake, fenced non-mutating Worker, and typed MTU Plan mapping. Phase 3.3-D adds Preview, Digest, human Approval, a read-only live `currently_valid` projection, and Apply-time persisted invalidation. Its Rust suite reports 77 passed and 100 PostgreSQL-backed tests ignored by the default harness. The full disposable PostgreSQL runner passes all 84 registered integration cases, including 22 Phase 3.3-D cases and Migration Up / Down / Re-Up. It does not start Reconciliation Apply or create WorkPlan Tasks / Jobs. Preserve the existing PR #14 Handler / Agent contracts and all default-off mutation gates.
+Phase 3.3-A through D are merged through PR #21. Phase 3.3-E and the F read-back / convergence behavior are merged through PR #22. Phase 3.3-G is implemented and focused-verified on the current branch, with publication pending. H remains the end-to-end, multi-Core, Agent namespace, and recovery acceptance increment. Preserve the existing PR #14 Handler / Agent contracts and both default-off mutation gates.
 
 ## 8. PR #14 dependency and integration requirements
 
