@@ -1,6 +1,6 @@
 # Phase 3.3-E — WorkPlan Task / Job / MTU Handler Integration
 
-**Status:** Original implementation and the post-Apply cancellation / read-back recovery follow-up are implemented and verified with the disposable PostgreSQL 18 integration suite. Live Device Agent execution remains unverified.
+**Status:** Phase 3.3-E WorkPlan / Job integration and Phase 3.3-F Fresh Observation / Convergence were implemented together and merged through PR #22 on 2026-12-24 (`a938b5e7c273c6176b281e699dc7e16406d82380`). The post-Apply cancellation / read-back recovery follow-up is covered by the disposable PostgreSQL 18 integration suite. Live Device Agent execution on physical infrastructure remains unverified.
 **Base:** `22882bf1b27db9cd018fd37fc304fe4637a7958f` (Phase 3.3-D).
 **Branch:** `codex/phase3-3-e-workplan-job-mtu-integration`.
 **Scope:** One Tenant, one Resource, one Linux Native Interface, and one `configure-interface` MTU mutation using the existing `resource.interface.mtu.set` Job Handler.

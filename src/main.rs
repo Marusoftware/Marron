@@ -41,6 +41,7 @@ mod reconciliation_integration_tests;
 mod reconciliation_plan;
 #[cfg(test)]
 mod reconciliation_plan_integration_tests;
+mod reconciliation_views;
 mod reconciliation_worker;
 mod relations;
 mod resources;
