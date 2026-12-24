@@ -152,9 +152,9 @@ An unknown Apply / Rollback outcome remains Indeterminate and follows existing h
 
 ### 4.9 Outbox and Audit idempotency
 
-Each durable Reconciliation transition must be committed with its Audit record and Outbox event in the same database transaction. Event keys must be deterministic from the Reconciliation ID, revision, and transition identity. Duplicate delivery must be safe and must not create a second Plan, Task, Job, Approval, or UI projection. Keep the Outbox's unique event key and lease-generation behavior.
+Each durable Reconciliation transition must be committed with its Audit record and Outbox event in the same database transaction. Event keys must be deterministic from the Reconciliation ID, revision, and transition identity. Duplicate delivery must be safe and must not create a s…4608 tokens truncated…ivery. Desired State change before enqueue, before Job claim, and immediately before the external boundary. Two-Core Resource contention. Lost Agent response, Core stop, Apply result persistence failure, Verify mismatch / compensation, and Indeterminate Resolution. Run mutation tests only with disposable PostgreSQL and dummy interfaces in a temporary namespace, with explicit test-process opt-in.
 
-## 5. Proposed workflow and states
+**Implementation status (2026-12-24):** Implemented and merged in PR #22 (`a938b5e7c273c6176b281e699dc7e16406d82380`). The final E design and verification record is [Phase 3.3-E WorkPlan / Job / MTU Handler Integration](./phase3-3-e-workplan-job-mtu-integration.md). The immutable Task binding, explicit WorkPlan Task creation, Job enqueue, NonReplayable execution, Resource ownership handoff, post-Apply cancellation behavior, and system recovery evidence are present on `main`. Both mutation gates remain default-off.
 
 ```text
 Discovery Observation / Snapshot
@@ -404,6 +404,8 @@ The full disposable PostgreSQL suite, multi-Core / Device Agent fault injection,
 
 **Test approach:** Disposable PostgreSQL migrations and integration suite. Independent-Core process tests. Isolated Device Agent namespace tests using dummy interfaces only. Fault injection around every transaction boundary between request claim, Plan creation, Preview, Approval, Task / Job creation, Apply, Verify / Rollback, Observation persistence, convergence, and Outbox delivery. Include clock / lease-boundary tests using database time. No production database, host interface, or physical device.
 
+**Remaining verification:** H must exercise the complete UI/API lifecycle while separate Core processes claim / project the same durable state. It must verify Event Key deduplication and receipt replay, expired Outbox and verification leases, concurrent detail reads during state transitions, server-side stale Approval refusal, Job Indeterminate Resolution, process interruption around Apply / Verify / read-back, and that no read-back retry creates a second mutation. It must also verify UI behavior with denied related-resource permissions, expired / invalidated approvals, missing or delayed Outbox receipts, and stale browser data. A dedicated Reconciliation consumer should be designed only if a concrete consumer use case is identified. Do not add one merely to display Outbox events.
+
 ## 7. Dependency order and parallelism
 
 ```text
@@ -424,7 +426,7 @@ The full disposable PostgreSQL suite, multi-Core / Device Agent fault injection,
 3.3-H End-to-end / multi-Core verification
 ```
 
-The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. Frontend work for the durable states may proceed in parallel after their API contracts stabilize. The final end-to-end UI and 3.3-H acceptance depend on the full state model.
+The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. PR #22 merged E and the F read-back / Convergence implementation. G consumes the full durable state model and H verifies it across multiple Core processes and interruption boundaries.
 
 Phase 3.3-A through D are merged through PR #21. Phase 3.3-E and the F read-back / convergence behavior are merged through PR #22. Phase 3.3-G is implemented and focused-verified on the current branch, with publication pending. H remains the end-to-end, multi-Core, Agent namespace, and recovery acceptance increment. Preserve the existing PR #14 Handler / Agent contracts and both default-off mutation gates.
 
@@ -442,19 +444,18 @@ The following capabilities required by 3.3-E were merged into `main` through PR 
 
 The latest `origin/main` contains the foundational Operations, WorkPlan, Job, Outbox, atomic Job-to-Operations handoff, MTU Handler, and Device Agent implementation used by this design. The Handler and Agent remain an execution dependency for 3.3-E. They are not a dependency for 3.3-A or 3.3-B.
 
-### 8.2 Integration requirements for 3.3-E
+### 8.2 Merged E integration contract
 
-Before implementing 3.3-E, verify the merged implementation and its current mainline evolution:
+The following contract is implemented in PR #22 and remains a regression boundary for G and H:
 
-1. The PR remains based on the intended current `main` and its migration sequence is compatible with the latest merged migrations.
-2. Migration 0024 and the `operation_device_commands` contract are stable and covered by Up / Down / re-Up tests.
-3. The MTU Handler remains exactly one Resource, one Linux interface, and one MTU action, with typed payload validation and no arbitrary command surface.
-4. The WorkPlan Task payload remains explicitly typed. Its present fields are only `operation_plan_id` and `plan_digest`.
-5. The Handler can validate a trusted Reconciliation ID / revision and current Desired State version at the external Apply boundary. This is not currently carried by its Task payload and must be designed as an additive, server-controlled binding.
-6. Handler registration and Adapter mutation execution remain independently gated and exact-value opt-in.
-7. NonReplayable recovery, Agent identity / epoch / generation fencing, and human Indeterminate Resolution are preserved.
+1. Migration 0024 and the `operation_device_commands` contract remain compatible with later migrations and Up / Down / re-Up coverage.
+2. The MTU Handler remains exactly one Resource, one Linux interface, and one MTU action, with typed payload validation and no arbitrary command surface.
+3. The Job payload contains only `operation_plan_id` and `plan_digest`. The trusted binding carries the Reconciliation, Desired State, Authorization, Interface, Preview, and Approval identity.
+4. Handler registration and Adapter mutation execution remain independently gated and exact-value opt-in.
+5. NonReplayable recovery, Agent identity / epoch / generation fencing, Resource execution ownership, and human Indeterminate Resolution are preserved.
+6. Post-Apply Verify and Recovery may schedule fresh Discovery read-back, but cannot repeat Apply after read-back failure or a lost Worker lease.
 
-Do not assume that the merged Handler alone provides Desired State revision fencing or post-Apply persisted Observation. Those are Phase 3.3 additions. PR #14 is already merged and this workstream does not change its history.
+The E Task binding and F verification worker provide the Reconciliation-specific fencing and persisted post-Apply Observation above the earlier PR #14 Handler / Agent contract. This document records the merged implementation and does not propose changing PR #14 history.
 
 ## 9. Production Mutation Release Gate remains separate
 

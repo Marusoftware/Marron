@@ -142,3 +142,23 @@
   .reconciliation-detail > .space-y-4 { padding: 13px; }
   .discovery-row { align-items: flex-start; flex-direction: column; }
 }
+
+.reconciliation-layout { display: grid; grid-template-columns: minmax(280px, .82fr) minmax(0, 1.55fr); align-items: start; gap: 14px; }
+.reconciliation-row { display: flex; width: 100%; align-items: center; gap: 12px; padding: 13px 14px; text-align: left; transition: background .15s; }
+.reconciliation-row:hover, .reconciliation-row-active { background: #f5f6ff; }
+.reconciliation-pill { display: inline-flex; flex: 0 0 auto; align-items: center; border: 1px solid transparent; border-radius: 999px; padding: 5px 9px; font-size: 10px; font-weight: 750; }
+.reconciliation-pill.success { border-color: #bde8d3; background: #eafaf2; color: #18734e; }
+.reconciliation-pill.critical { border-color: #edb9b9; background: #fff0f0; color: #a52222; }
+.reconciliation-pill.danger { border-color: #f3c6c6; background: #fff4f4; color: #a34242; }
+.reconciliation-pill.warning { border-color: #eed8a6; background: #fff8e9; color: #8b641e; }
+.reconciliation-pill.muted { border-color: #e1e5eb; background: #f3f5f8; color: #687386; }
+.reconciliation-pill.info { border-color: #d7ddff; background: #f0f2ff; color: #4b5dc3; }
+.detail-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.section-heading { color: #35415a; font-size: 12px; font-weight: 800; }
+.approval-record { min-width: 0; border: 1px solid #e7eaf1; border-radius: 10px; padding: 10px; }
+.approval-stale { color: #a13d3d; font-weight: 700; }
+.json-evidence { max-height: 280px; overflow: auto; margin-top: 8px; border-radius: 9px; background: #1d273b; padding: 11px; color: #e6ebf4; font-size: 10px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.timeline-row { position: relative; display: flex; gap: 10px; border-bottom: 1px solid #edf0f4; padding: 8px 0; }
+.timeline-dot { width: 8px; height: 8px; flex: 0 0 auto; margin-top: 4px; border-radius: 50%; background: #6878dc; box-shadow: 0 0 0 3px #eef0ff; }
+@media (max-width: 1120px) { .reconciliation-layout { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 760px) { .reconciliation-row { align-items: flex-start; flex-direction: column; } .detail-grid { grid-template-columns: minmax(0, 1fr); } }
