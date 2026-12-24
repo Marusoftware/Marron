@@ -4066,6 +4066,7 @@ fn reconciliation_execution_api_error(
         Error::Database(error) => {
             database_api_error(error, "create Reconciliation WorkPlan Task failed")
         }
+        Error::Jobs(error) => ApiError(StatusCode::CONFLICT, error.to_string()),
         Error::Reconciliation(error) => ApiError(StatusCode::CONFLICT, error.to_string()),
         Error::Operations(error) => operations_api_error(error),
     }

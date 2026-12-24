@@ -67,6 +67,7 @@ pub enum ReconciliationExecutionError {
     Conflict(&'static str),
     PermissionDenied,
     Database(DbErr),
+    Jobs(crate::jobs::JobsError),
     Reconciliation(reconciliation::ReconciliationError),
     Operations(operations::OperationsError),
 }
@@ -78,6 +79,7 @@ impl std::fmt::Display for ReconciliationExecutionError {
             Self::NotFound => f.write_str("Reconciliation or WorkPlan not found in this Tenant"),
             Self::PermissionDenied => f.write_str("permission denied"),
             Self::Database(error) => write!(f, "database operation failed: {error}"),
+            Self::Jobs(error) => write!(f, "Job recovery failed: {error}"),
             Self::Reconciliation(error) => write!(f, "Reconciliation operation failed: {error}"),
             Self::Operations(error) => write!(f, "Operations validation failed: {error}"),
         }
@@ -89,6 +91,12 @@ impl std::error::Error for ReconciliationExecutionError {}
 impl From<DbErr> for ReconciliationExecutionError {
     fn from(value: DbErr) -> Self {
         Self::Database(value)
+    }
+}
+
+impl From<crate::jobs::JobsError> for ReconciliationExecutionError {
+    fn from(value: crate::jobs::JobsError) -> Self {
+        Self::Jobs(value)
     }
 }
 
@@ -598,26 +606,6 @@ pub(crate) async fn mark_verification_pending(
             "Reconciliation Plan or Job links do not match the successful Operation runs",
         ));
     }
-    if current.status == ReconciliationState::VerificationPending.as_str() {
-        let lease_exists = fetch_one::<ExistsRow>(
-            &tx,
-            "SELECT EXISTS(SELECT 1 FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id=$2) AS exists",
-            vec![tenant_id.into(), binding.reconciliation_id.into()],
-        )
-        .await?;
-        if !lease_exists.is_some_and(|row| row.exists) {
-            return Err(ReconciliationExecutionError::Conflict(
-                "VerificationPending Reconciliation has no durable read-back lease",
-            ));
-        }
-        tx.commit().await?;
-        return Ok(());
-    }
-    if current.status != ReconciliationState::Executing.as_str() {
-        return Err(ReconciliationExecutionError::Conflict(
-            "Reconciliation is not Executing after the MTU Operation Verify phase",
-        ));
-    }
     let successful_runs = fetch_one::<ExistsRow>(
         &tx,
         "SELECT EXISTS( \
@@ -661,6 +649,26 @@ pub(crate) async fn mark_verification_pending(
             "Operation Plan is not verified against the Task's approved Preview",
         ));
     }
+    if current.status == ReconciliationState::VerificationPending.as_str() {
+        let lease_exists = fetch_one::<ExistsRow>(
+            &tx,
+            "SELECT EXISTS(SELECT 1 FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id=$2) AS exists",
+            vec![tenant_id.into(), binding.reconciliation_id.into()],
+        )
+        .await?;
+        if !lease_exists.is_some_and(|row| row.exists) {
+            return Err(ReconciliationExecutionError::Conflict(
+                "VerificationPending Reconciliation has no durable read-back lease",
+            ));
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+    if current.status != ReconciliationState::Executing.as_str() {
+        return Err(ReconciliationExecutionError::Conflict(
+            "Reconciliation is not Executing after the MTU Operation Verify phase",
+        ));
+    }
     reconciliation::transition_in(
         &tx,
         ReconciliationTransitionCommand {
@@ -687,7 +695,7 @@ pub(crate) async fn mark_verification_pending(
     .await?;
     execute(
         &tx,
-        "INSERT INTO reconciliation_verification_leases (tenant_id,reconciliation_id,verification_started_at,attempt_count,next_attempt_at,lease_owner,lease_until,lease_generation,last_error,updated_at) VALUES ($1,$2,clock_timestamp(),0,clock_timestamp(),NULL,NULL,0,NULL,clock_timestamp()) ON CONFLICT (tenant_id,reconciliation_id) DO UPDATE SET verification_started_at=EXCLUDED.verification_started_at,attempt_count=0,next_attempt_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL,lease_generation=reconciliation_verification_leases.lease_generation+1,last_error=NULL,updated_at=clock_timestamp()",
+        "INSERT INTO reconciliation_verification_leases (tenant_id,reconciliation_id,verification_started_at,attempt_count,next_attempt_at,lease_owner,lease_until,lease_generation,last_error,updated_at) VALUES ($1,$2,clock_timestamp(),0,clock_timestamp(),NULL,NULL,0,NULL,clock_timestamp()) ON CONFLICT (tenant_id,reconciliation_id) DO NOTHING",
         vec![tenant_id.into(), binding.reconciliation_id.into()],
     ).await?;
     tx.commit().await?;
@@ -732,7 +740,7 @@ pub(crate) async fn project_job_event_in(
                 vec![tenant_id.into(), Uuid::parse_str(resolution_id).map_err(|_| ReconciliationExecutionError::Conflict("Job resolution identity is invalid"))?.into(), job_id.into()],
             ).await?;
             actor
-                .map(|row| row.actor_principal_id)
+                .and_then(|row| row.actor_principal_id)
                 .unwrap_or(requested_by_principal_id)
         } else {
             requested_by_principal_id
@@ -772,6 +780,15 @@ pub(crate) async fn project_job_event_in(
             ReconciliationState::VerificationPending,
             json!({"stage":"human_resolution_confirmed_success_readback_pending","job_id":job_id,"resolution":event_payload}),
         )),
+        (
+            "executing" | "indeterminate",
+            "succeeded",
+            "job.reconciled",
+            Some("operation_runs_verified"),
+        ) => Some((
+            ReconciliationState::VerificationPending,
+            json!({"stage":"verified_operation_runs_recovered_readback_pending","job_id":job_id,"recovery_evidence":event_payload.get("recovery_evidence")}),
+        )),
         _ => None,
     };
     if let Some((next_state, metadata)) = transition {
@@ -793,17 +810,28 @@ pub(crate) async fn project_job_event_in(
         if next_state == ReconciliationState::VerificationPending {
             execute(
                 tx,
-                "INSERT INTO reconciliation_verification_leases (tenant_id,reconciliation_id,verification_started_at,attempt_count,next_attempt_at,lease_owner,lease_until,lease_generation,last_error,updated_at) VALUES ($1,$2,clock_timestamp(),0,clock_timestamp(),NULL,NULL,0,NULL,clock_timestamp()) ON CONFLICT (tenant_id,reconciliation_id) DO UPDATE SET verification_started_at=EXCLUDED.verification_started_at,attempt_count=0,next_attempt_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL,lease_generation=reconciliation_verification_leases.lease_generation+1,last_error=NULL,updated_at=clock_timestamp()",
+                "INSERT INTO reconciliation_verification_leases (tenant_id,reconciliation_id,verification_started_at,attempt_count,next_attempt_at,lease_owner,lease_until,lease_generation,last_error,updated_at) VALUES ($1,$2,clock_timestamp(),0,clock_timestamp(),NULL,NULL,0,NULL,clock_timestamp()) ON CONFLICT (tenant_id,reconciliation_id) DO NOTHING",
                 vec![tenant_id.into(), binding.reconciliation_id.into()],
             ).await?;
         }
+    } else if current.status == ReconciliationState::VerificationPending.as_str()
+        && event_type == "job.reconciled"
+        && event_payload.get("decision").and_then(JsonValue::as_str)
+            == Some("operation_runs_verified")
+    {
+        execute(
+            tx,
+            "INSERT INTO reconciliation_verification_leases (tenant_id,reconciliation_id,verification_started_at,attempt_count,next_attempt_at,lease_owner,lease_until,lease_generation,last_error,updated_at) VALUES ($1,$2,clock_timestamp(),0,clock_timestamp(),NULL,NULL,0,NULL,clock_timestamp()) ON CONFLICT (tenant_id,reconciliation_id) DO NOTHING",
+            vec![tenant_id.into(), binding.reconciliation_id.into()],
+        )
+        .await?;
     }
     Ok(())
 }
 
 #[derive(FromQueryResult)]
 struct ActorId {
-    actor_principal_id: Uuid,
+    actor_principal_id: Option<Uuid>,
 }
 
 /// Durable worker for read-only post-Apply Discovery. A failed read schedules
@@ -847,6 +875,9 @@ impl ReconciliationVerificationWorker {
     }
 
     pub async fn run_once(&self) -> Result<bool, ReconciliationExecutionError> {
+        if crate::jobs::recover_verified_workplan_job_once(&self.db).await? {
+            return Ok(true);
+        }
         let owner = Uuid::new_v4();
         let lease: Option<ReadbackLease> = fetch_one(
             &self.db,

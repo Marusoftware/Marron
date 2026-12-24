@@ -5,7 +5,10 @@ mod tests {
     use std::time::Duration;
     use std::{
         collections::BTreeMap,
+        fs,
+        os::unix::fs::PermissionsExt,
         process::{Command, Stdio},
+        sync::{Arc, Mutex},
     };
 
     use async_trait::async_trait;
@@ -22,7 +25,10 @@ mod tests {
         adapters,
         auth::AuthContext,
         entities::discovery_authorization,
-        jobs::{JobContext, JobHandler, JobHandlerError, JobRegistry, JobRetrySafety},
+        jobs::{
+            CancellationOutcome, JobContext, JobExecutionError, JobHandler, JobHandlerError,
+            JobRegistry, JobRetrySafety, JobWorker, WorkerConfig, WorkerTick,
+        },
         migration::Migrator,
         operations::{self, adapter::*},
         reconciliation::{self, ReconciliationState},
@@ -49,6 +55,29 @@ mod tests {
 
     struct DormantMtuJobHandler;
 
+    struct CancelBeforeApplyHandler {
+        db: DatabaseConnection,
+    }
+
+    struct ApplyVerifyCancelHandler {
+        db: DatabaseConnection,
+        task_id: Uuid,
+        resource_id: Uuid,
+        principal_id: Uuid,
+        operation_plan_id: Uuid,
+    }
+
+    struct RollbackTestBridge {
+        db: DatabaseConnection,
+        phase_calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SeededSuccessfulOperationRuns {
+        runs: reconciliation_execution::SuccessfulOperationRuns,
+        lease_owner: Uuid,
+    }
+
     #[async_trait]
     impl JobHandler for DormantMtuJobHandler {
         async fn execute(
@@ -57,6 +86,184 @@ mod tests {
             _payload: serde_json::Value,
         ) -> Result<serde_json::Value, JobHandlerError> {
             Ok(json!({"test_handler":"not_executed"}))
+        }
+    }
+
+    #[async_trait]
+    impl JobHandler for CancelBeforeApplyHandler {
+        async fn execute(
+            &self,
+            context: JobContext,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, JobHandlerError> {
+            let outcome = crate::jobs::request_cancellation(
+                &self.db,
+                context.lease().tenant_id,
+                context.lease().job_id,
+            )
+            .await
+            .map_err(|error| {
+                JobHandlerError::Failed(JobExecutionError::new(
+                    "test_cancel_request_failed",
+                    error.to_string(),
+                    false,
+                ))
+            })?;
+            if outcome != CancellationOutcome::Requested {
+                return Err(JobHandlerError::Failed(JobExecutionError::new(
+                    "test_cancel_request_unexpected",
+                    format!("expected Requested, received {outcome:?}"),
+                    false,
+                )));
+            }
+            context.cancelled().await;
+            if !context.is_cancelled() {
+                return Err(JobHandlerError::Failed(JobExecutionError::new(
+                    "test_cancel_signal_missing",
+                    "Worker did not deliver the pre-Apply cancellation signal",
+                    false,
+                )));
+            }
+            Err(JobHandlerError::Cancelled {
+                reason: "test cancellation before Resource reservation".into(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl JobHandler for ApplyVerifyCancelHandler {
+        async fn execute(
+            &self,
+            context: JobContext,
+            _payload: serde_json::Value,
+        ) -> Result<serde_json::Value, JobHandlerError> {
+            context
+                .begin_external_operation_for_resources(&[self.resource_id])
+                .await
+                .map_err(|error| {
+                    JobHandlerError::Failed(JobExecutionError::new(
+                        "test_apply_start_failed",
+                        error.to_string(),
+                        false,
+                    ))
+                })?;
+
+            let apply_run_id = Uuid::new_v4();
+            let verify_run_id = Uuid::new_v4();
+            let lease = context.lease().clone();
+            self.db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,status,started_by_principal_id,summary,result,completed_at,execution_origin,job_id,job_attempt_number,job_generation,external_started_at) VALUES ($1,$2,$3,'apply','succeeded',$4,'Synthetic successful Apply for cancellation-boundary coverage','{}'::jsonb,clock_timestamp(),'job',$5,$6,$7,clock_timestamp())",
+                    vec![
+                        apply_run_id.into(),
+                        lease.tenant_id.into(),
+                        self.operation_plan_id.into(),
+                        self.principal_id.into(),
+                        lease.job_id.into(),
+                        lease.attempt_number.into(),
+                        lease.generation.into(),
+                    ],
+                ))
+                .await
+                .map_err(|error| {
+                    JobHandlerError::Failed(JobExecutionError::new(
+                        "test_apply_run_persistence_failed",
+                        error.to_string(),
+                        false,
+                    ))
+                })?;
+
+            let outcome =
+                crate::jobs::request_cancellation(&self.db, lease.tenant_id, lease.job_id)
+                    .await
+                    .map_err(|error| {
+                        JobHandlerError::Failed(JobExecutionError::new(
+                            "test_post_apply_cancel_request_failed",
+                            error.to_string(),
+                            false,
+                        ))
+                    })?;
+            if outcome != CancellationOutcome::Requested {
+                return Err(JobHandlerError::Failed(JobExecutionError::new(
+                    "test_post_apply_cancel_request_unexpected",
+                    format!("expected Requested, received {outcome:?}"),
+                    false,
+                )));
+            }
+            context.cancelled().await;
+            if !context.is_cancelled() {
+                return Err(JobHandlerError::Failed(JobExecutionError::new(
+                    "test_post_apply_cancel_signal_missing",
+                    "Worker did not deliver the post-Apply cancellation signal",
+                    false,
+                )));
+            }
+
+            self.db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,status,started_by_principal_id,summary,result,completed_at,execution_origin,job_id,job_attempt_number,job_generation,external_started_at) VALUES ($1,$2,$3,'verify','succeeded',$4,'Synthetic successful Verify after cancellation request','{}'::jsonb,clock_timestamp(),'job',$5,$6,$7,clock_timestamp())",
+                    vec![
+                        verify_run_id.into(),
+                        lease.tenant_id.into(),
+                        self.operation_plan_id.into(),
+                        self.principal_id.into(),
+                        lease.job_id.into(),
+                        lease.attempt_number.into(),
+                        lease.generation.into(),
+                    ],
+                ))
+                .await
+                .map_err(|error| {
+                    JobHandlerError::Failed(JobExecutionError::new(
+                        "test_verify_run_persistence_failed",
+                        error.to_string(),
+                        false,
+                    ))
+                })?;
+            self.db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE operation_plans SET status='verified',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+                    vec![lease.tenant_id.into(), self.operation_plan_id.into()],
+                ))
+                .await
+                .map_err(|error| {
+                    JobHandlerError::Failed(JobExecutionError::new(
+                        "test_verify_plan_persistence_failed",
+                        error.to_string(),
+                        false,
+                    ))
+                })?;
+
+            reconciliation_execution::mark_verification_pending(
+                &self.db,
+                lease.tenant_id,
+                self.task_id,
+                reconciliation_execution::SuccessfulOperationRuns {
+                    job_id: lease.job_id,
+                    job_attempt_number: lease.attempt_number,
+                    job_generation: lease.generation,
+                    apply_run_id,
+                    verify_run_id,
+                },
+            )
+            .await
+            .map_err(|error| {
+                JobHandlerError::Failed(JobExecutionError::new(
+                    "test_readback_schedule_failed",
+                    error.to_string(),
+                    false,
+                ))
+            })?;
+
+            Ok(json!({
+                "apply_run_id":apply_run_id,
+                "verify_run_id":verify_run_id,
+                "readback_required":true,
+                "cancel_was_requested_after_apply":true
+            }))
         }
     }
 
@@ -153,6 +360,179 @@ mod tests {
             Err(AdapterError::Unavailable(
                 "Rollback is forbidden in this test".into(),
             ))
+        }
+    }
+
+    #[async_trait]
+    impl OperationsAdapterBridge for RollbackTestBridge {
+        async fn get_capabilities(
+            &self,
+            _tenant_id: Uuid,
+            adapter_id: &str,
+            _resource_ids: &[Uuid],
+            _authorization_ids: &BTreeMap<Uuid, Uuid>,
+            _authorization_targets: &BTreeMap<Uuid, serde_json::Value>,
+            _target: &serde_json::Value,
+        ) -> Result<CapabilityReport, AdapterError> {
+            Ok(CapabilityReport {
+                adapter_id: adapter_id.to_owned(),
+                capabilities: vec![
+                    "config.validate".into(),
+                    "config.backup".into(),
+                    "config.apply".into(),
+                    "config.verify".into(),
+                    "config.rollback".into(),
+                ],
+            })
+        }
+
+        async fn get_state(
+            &self,
+            _tenant_id: Uuid,
+            _adapter_id: &str,
+            _resource_id: Uuid,
+            _authorization_ids: &BTreeMap<Uuid, Uuid>,
+            _authorization_targets: &BTreeMap<Uuid, serde_json::Value>,
+            _target: &serde_json::Value,
+        ) -> Result<serde_json::Value, AdapterError> {
+            Ok(json!({"network":{"mtu":9000}}))
+        }
+
+        async fn plan(&self, request: AdapterPlanRequest) -> Result<AdapterPlan, AdapterError> {
+            let resource_id = *request
+                .resource_ids
+                .first()
+                .ok_or_else(|| AdapterError::Failed("test Preview requires one Resource".into()))?;
+            Ok(AdapterPlan {
+                required_capabilities: vec!["config.validate".into()],
+                steps: vec![AdapterPlanStep {
+                    resource_id: Some(resource_id),
+                    capability: "config.validate".into(),
+                    action: request.operation,
+                    description: "Validate a rollback-capable test MTU operation".into(),
+                    before_state: Some(json!({"mtu":9000})),
+                    desired_state: request.desired_state,
+                    rollback_supported: true,
+                    management_connection_risk: false,
+                }],
+                impact: vec![json!({"resource_id":resource_id,"kind":"interface_mtu"})],
+                validation: vec![ValidationResult {
+                    severity: "info".into(),
+                    code: "rollback_test_preview".into(),
+                    message: "Rollback test Preview passed".into(),
+                    passed: true,
+                }],
+                preconditions: json!({"test_bridge":true}),
+                backup_supported: true,
+                rollback_supported: true,
+                management_connection_risk: false,
+                risk_level: "normal".into(),
+            })
+        }
+
+        async fn backup_config(
+            &self,
+            request: &AdapterExecutionRequest,
+        ) -> Result<BackupReport, AdapterError> {
+            self.phase_calls
+                .lock()
+                .expect("phase call recorder")
+                .push("backup");
+            let mut backups = Vec::with_capacity(request.plan.resource_ids.len());
+            for resource_id in &request.plan.resource_ids {
+                let backup_id = Uuid::new_v4();
+                self.db
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "INSERT INTO device_config_backups (id,tenant_id,resource_id,adapter_id,backup_payload,created_by_principal_id) VALUES ($1,$2,$3,$4,$5::jsonb,$6)",
+                        vec![
+                            backup_id.into(),
+                            request.plan.tenant_id.into(),
+                            (*resource_id).into(),
+                            request.plan.adapter_id.clone().into(),
+                            json!({"state":{"interfaces":[{"ifname":"eth0","mtu":9000,"flags":["UP"]}]}}).to_string().into(),
+                            request.actor_principal_id.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|error| AdapterError::Failed(error.to_string()))?;
+                backups.push(BackupReference {
+                    resource_id: *resource_id,
+                    backup_id,
+                });
+            }
+            Ok(BackupReport {
+                supported: true,
+                created: true,
+                backups,
+                summary: "Synthetic pre-change backup persisted for the isolated test".into(),
+            })
+        }
+
+        async fn apply(
+            &self,
+            _request: &AdapterExecutionRequest,
+        ) -> Result<AdapterExecutionReport, AdapterError> {
+            self.phase_calls
+                .lock()
+                .expect("phase call recorder")
+                .push("apply");
+            Ok(AdapterExecutionReport {
+                adapter_run_id: Some("test-apply".into()),
+                summary: "Synthetic Apply succeeded".into(),
+                steps: vec![AdapterStepResult {
+                    ordinal: 1,
+                    status: "succeeded".into(),
+                    result: json!({"success":true,"synthetic":true}),
+                    error: None,
+                }],
+            })
+        }
+
+        async fn verify(
+            &self,
+            _request: &AdapterExecutionRequest,
+        ) -> Result<AdapterVerifyReport, AdapterError> {
+            self.phase_calls
+                .lock()
+                .expect("phase call recorder")
+                .push("verify");
+            Ok(AdapterVerifyReport {
+                verified: false,
+                summary: "Synthetic Verify mismatch".into(),
+                result: json!({"verified":false,"synthetic":true}),
+                steps: vec![AdapterStepResult {
+                    ordinal: 1,
+                    status: "failed".into(),
+                    result: json!({"success":false,"observed_mtu":8000}),
+                    error: Some("synthetic verification mismatch".into()),
+                }],
+            })
+        }
+
+        async fn rollback(
+            &self,
+            request: &AdapterExecutionRequest,
+        ) -> Result<AdapterExecutionReport, AdapterError> {
+            self.phase_calls
+                .lock()
+                .expect("phase call recorder")
+                .push("rollback");
+            if request.backup_payloads.is_none() || request.backup_references.len() != 1 {
+                return Err(AdapterError::Failed(
+                    "synthetic Rollback did not receive the saved backup".into(),
+                ));
+            }
+            Ok(AdapterExecutionReport {
+                adapter_run_id: Some("test-rollback".into()),
+                summary: "Synthetic Rollback succeeded".into(),
+                steps: vec![AdapterStepResult {
+                    ordinal: 1,
+                    status: "succeeded".into(),
+                    result: json!({"success":true,"restored_mtu":9000,"synthetic":true}),
+                    error: None,
+                }],
+            })
         }
     }
 
@@ -372,6 +752,39 @@ mod tests {
         (typed_plan.plan.id, digest)
     }
 
+    async fn preview_and_approve_with_bridge(
+        fixture: &Fixture,
+        bridge: &dyn OperationsAdapterBridge,
+    ) -> (Uuid, String) {
+        let typed_plan = create_plan(fixture)
+            .await
+            .expect("create the bounded typed MTU Plan");
+        let preview = operations::preview_plan(
+            &fixture.db,
+            bridge,
+            fixture.tenant_id,
+            fixture.principal_id,
+            typed_plan.plan.id,
+        )
+        .await
+        .expect("generate the rollback-capable Adapter Preview");
+        let digest = preview.plan.plan_digest.clone().expect("Preview Digest");
+        operations::approve_plan(
+            &fixture.db,
+            fixture.tenant_id,
+            fixture.approver_id,
+            typed_plan.plan.id,
+            operations::ApprovePlan {
+                plan_digest: digest.clone(),
+                decision: "approved".into(),
+                comment: None,
+            },
+        )
+        .await
+        .expect("a different active Principal approves the Preview");
+        (typed_plan.plan.id, digest)
+    }
+
     async fn create_reconciliation_work_plan(
         fixture: &Fixture,
     ) -> (AuthContext, workplans::WorkPlan) {
@@ -503,6 +916,201 @@ mod tests {
         .await
         .expect("explicitly enqueue the single Task Job");
         (context, plan, task, job.job_id)
+    }
+
+    async fn seed_successful_operation_runs(
+        fixture: &Fixture,
+        job_id: Uuid,
+        include_verify: bool,
+        leave_indeterminate: bool,
+    ) -> SeededSuccessfulOperationRuns {
+        let plan_id: Uuid = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT operation_plan_id FROM reconciliation_work_plan_task_bindings WHERE tenant_id=$1 AND reconciliation_id=$2",
+                vec![fixture.tenant_id.into(), fixture.reconciliation_id.into()],
+            ))
+            .await
+            .expect("read bound Operation Plan")
+            .expect("Reconciliation binding exists")
+            .try_get_by("operation_plan_id")
+            .expect("decode Operation Plan identity");
+        let lease_owner = Uuid::new_v4();
+        let apply_run_id = Uuid::new_v4();
+        let verify_run_id = Uuid::new_v4();
+        let tx = fixture
+            .db
+            .begin()
+            .await
+            .expect("begin successful Run fixture");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE jobs SET status='running',attempts=1,retry_safety='non_replayable',generation=1,lease_owner=$3,lease_until=clock_timestamp()+interval '1 hour',started_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status='queued'",
+            vec![fixture.tenant_id.into(), job_id.into(), lease_owner.into()],
+        ))
+        .await
+        .expect("claim the non-replayable Job for this synthetic completed Attempt");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO job_attempts (id,tenant_id,job_id,attempt_number,lease_owner,generation,status,retry_safety,external_started_at,started_at) VALUES ($1,$2,$3,1,$4,1,'running','non_replayable',clock_timestamp(),clock_timestamp())",
+            vec![Uuid::new_v4().into(), fixture.tenant_id.into(), job_id.into(), lease_owner.into()],
+        ))
+        .await
+        .expect("persist the Job Attempt and external-operation marker");
+        let generation_row = tx
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT resource_execution_next_generation($1,$2) AS generation",
+                vec![fixture.tenant_id.into(), fixture.resource_id.into()],
+            ))
+            .await
+            .expect("advance the Resource ownership generation")
+            .expect("Resource generation returned");
+        let ownership_generation: i64 = generation_row
+            .try_get_by("generation")
+            .expect("decode Resource ownership generation");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO resource_execution_ownerships (tenant_id,resource_id,owner_kind,job_id,job_attempt_number,job_generation,job_lease_owner,ownership_generation,state,work_plan_id,task_id,lease_expires_at) SELECT $1,$2,'job',$3,1,1,$4,$5,'active',link.work_plan_id,link.task_id,clock_timestamp()+interval '1 hour' FROM work_plan_task_jobs link WHERE link.tenant_id=$1 AND link.job_id=$3",
+            vec![fixture.tenant_id.into(), fixture.resource_id.into(), job_id.into(), lease_owner.into(), ownership_generation.into()],
+        ))
+        .await
+        .expect("retain the Job's Resource execution ownership");
+
+        for (run_id, phase) in std::iter::once((apply_run_id, "apply"))
+            .chain(include_verify.then_some((verify_run_id, "verify")))
+        {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO operation_runs (id,tenant_id,plan_id,phase,status,started_by_principal_id,summary,result,completed_at,execution_origin,job_id,job_attempt_number,job_generation,external_started_at) VALUES ($1,$2,$3,$4,'succeeded',$5,$6,'{}'::jsonb,clock_timestamp(),'job',$7,1,1,clock_timestamp())",
+                vec![run_id.into(), fixture.tenant_id.into(), plan_id.into(), phase.into(), fixture.principal_id.into(), format!("Synthetic persisted {phase} success").into(), job_id.into()],
+            ))
+            .await
+            .expect("persist a completed Job-origin Operation Run");
+        }
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE operation_plans SET status='verified',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
+            vec![fixture.tenant_id.into(), plan_id.into()],
+        ))
+        .await
+        .expect("persist the successful Verify Plan state");
+
+        if leave_indeterminate {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE job_attempts SET status='indeterminate',finished_at=clock_timestamp(),error_code='lease_lost',error_message='synthetic Core stop after successful Operation Runs' WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=1 AND generation=1",
+                vec![fixture.tenant_id.into(), job_id.into()],
+            ))
+            .await
+            .expect("record the lost Job Attempt lease");
+            tx.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE jobs SET status='indeterminate',lease_owner=NULL,lease_until=NULL,last_error_code='lease_lost',last_error_message='synthetic Core stop after successful Operation Runs',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status='running'",
+                vec![fixture.tenant_id.into(), job_id.into()],
+            ))
+            .await
+            .expect("preserve the Job as Indeterminate");
+            tx.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz,heartbeat_at=clock_timestamp() WHERE tenant_id=$1 AND resource_id=$2 AND job_id=$3 AND job_lease_owner=$4",
+                vec![fixture.tenant_id.into(), fixture.resource_id.into(), job_id.into(), lease_owner.into()],
+            ))
+            .await
+            .expect("retain the Resource fence as Indeterminate");
+            tx.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO event_outbox (id,tenant_id,event_key,event_type,aggregate_type,aggregate_id,payload) VALUES ($1,$2,$3,'job.indeterminate','job',$4,$5::jsonb)",
+                vec![Uuid::new_v4().into(), fixture.tenant_id.into(), format!("job:{job_id}:indeterminate:1").into(), job_id.into(), json!({"job_id":job_id,"status":"indeterminate","reason":"synthetic_core_stop_after_external_operation"}).to_string().into()],
+            ))
+            .await
+            .expect("persist the durable Indeterminate projection event");
+        }
+        tx.commit()
+            .await
+            .expect("commit synthetic successful Operation Runs");
+
+        SeededSuccessfulOperationRuns {
+            runs: reconciliation_execution::SuccessfulOperationRuns {
+                job_id,
+                job_attempt_number: 1,
+                job_generation: 1,
+                apply_run_id,
+                verify_run_id,
+            },
+            lease_owner,
+        }
+    }
+
+    async fn mark_job_indeterminate_after_failed_readback_persistence(
+        fixture: &Fixture,
+        job_id: Uuid,
+        lease_owner: Uuid,
+    ) {
+        let tx = fixture
+            .db
+            .begin()
+            .await
+            .expect("begin simulated Job lease-loss transition");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE job_attempts SET status='indeterminate',finished_at=clock_timestamp(),error_code='lease_lost',error_message='read-back persistence could not be committed' WHERE tenant_id=$1 AND job_id=$2 AND attempt_number=1 AND generation=1 AND status='running'",
+            vec![fixture.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("preserve the completed external Attempt as Indeterminate");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE jobs SET status='indeterminate',lease_owner=NULL,lease_until=NULL,last_error_code='lease_lost',last_error_message='read-back persistence could not be committed',updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status='running'",
+            vec![fixture.tenant_id.into(), job_id.into()],
+        ))
+        .await
+        .expect("preserve the non-replayable Job as Indeterminate");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE resource_execution_ownerships SET state='indeterminate',lease_expires_at='infinity'::timestamptz WHERE tenant_id=$1 AND resource_id=$2 AND job_id=$3 AND job_lease_owner=$4",
+            vec![fixture.tenant_id.into(), fixture.resource_id.into(), job_id.into(), lease_owner.into()],
+        ))
+        .await
+        .expect("retain the Resource execution fence");
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO event_outbox (id,tenant_id,event_key,event_type,aggregate_type,aggregate_id,payload) VALUES ($1,$2,$3,'job.indeterminate','job',$4,$5::jsonb)",
+            vec![Uuid::new_v4().into(), fixture.tenant_id.into(), format!("job:{job_id}:indeterminate:1").into(), job_id.into(), json!({"job_id":job_id,"status":"indeterminate","reason":"readback_persistence_failure"}).to_string().into()],
+        ))
+        .await
+        .expect("persist the Indeterminate projection event");
+        tx.commit().await.expect("commit simulated lease loss");
+    }
+
+    async fn project_latest_job_event(fixture: &Fixture, job_id: Uuid, event_type: &str) {
+        let row = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id,tenant_id,event_key,event_type,aggregate_type,aggregate_id,payload,attempts,generation FROM event_outbox WHERE tenant_id=$1 AND aggregate_type='job' AND aggregate_id=$2 AND event_type=$3 ORDER BY created_at DESC,id DESC LIMIT 1",
+                vec![fixture.tenant_id.into(), job_id.into(), event_type.into()],
+            ))
+            .await
+            .expect("read persisted Job reconciliation event")
+            .expect("recovery outbox event exists");
+        let event = crate::jobs::OutboxEvent {
+            id: row.try_get_by("id").expect("event id"),
+            tenant_id: row.try_get_by("tenant_id").expect("event tenant"),
+            event_key: row.try_get_by("event_key").expect("event key"),
+            event_type: row.try_get_by("event_type").expect("event type"),
+            aggregate_type: row.try_get_by("aggregate_type").expect("aggregate type"),
+            aggregate_id: row.try_get_by("aggregate_id").expect("aggregate id"),
+            payload: row.try_get_by("payload").expect("event payload"),
+            attempts: row.try_get_by("attempts").expect("event attempts"),
+            generation: row.try_get_by("generation").expect("event generation"),
+            lease_owner: Uuid::new_v4(),
+            lease_until: Utc::now() + chrono::Duration::minutes(1),
+        };
+        workplan_jobs::project_job_event(&fixture.db, &event)
+            .await
+            .expect("project recovered Job outcome to WorkPlan and Reconciliation");
     }
 
     async fn project_reconciliation_job_event(
@@ -1533,9 +2141,9 @@ mod tests {
         );
 
         assert!(
-            // D/B/A depend on this provenance schema, so attempt their
-            // rollback as well before reaching A's protected Down step.
-            Migrator::down(&fixture.db, Some(4)).await.is_err(),
+            // F/E/D/C/B/A depend on this provenance schema, so attempt their
+            // rollback before reaching A's protected Down step.
+            Migrator::down(&fixture.db, Some(6)).await.is_err(),
             "the migration refuses to discard provenance while a linked Plan exists"
         );
         let retained_columns: i64 = fixture
@@ -1742,10 +2350,10 @@ mod tests {
     #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
     async fn phase3_3_c_migration_supports_up_down_and_reup() {
         let fixture = fixture(1500, 9000, 9000).await;
-        // Roll back D before reaching C, whose columns this test inspects.
-        Migrator::down(&fixture.db, Some(2))
+        // Roll back F/E/D before reaching C, whose columns this test inspects.
+        Migrator::down(&fixture.db, Some(4))
             .await
-            .expect("rollback Phase 3.3-C migration with no linked Plans");
+            .expect("rollback Phase 3.3-F/E/D/C migrations with no linked Plans");
         let columns_after_down: i64 = fixture
             .db
             .query_one_raw(Statement::from_sql_and_values(
@@ -1781,10 +2389,13 @@ mod tests {
     #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
     async fn phase3_3_d_migration_supports_up_down_and_reup() {
         let fixture = fixture(1500, 9000, 9000).await;
-        // Phase 3.3-D is layered on top of C, so roll both back before
+        // Phase 3.3-D is layered on top of C, so roll F/E/D/C back before
         // checking that the typed-plan columns from C are absent.
-        let down = Migrator::down(&fixture.db, Some(2)).await;
-        assert!(down.is_ok(), "roll back Phase 3.3-D migration: {down:?}");
+        let down = Migrator::down(&fixture.db, Some(4)).await;
+        assert!(
+            down.is_ok(),
+            "roll back Phase 3.3-F/E/D/C migrations: {down:?}"
+        );
         let columns_after_down: i64 = fixture
             .db
             .query_one_raw(Statement::from_sql_and_values(
@@ -1823,7 +2434,7 @@ mod tests {
         let fixture = fixture(1500, 9000, 9000).await;
         let (plan_id, _) = preview_and_approve(&fixture).await;
 
-        let down = Migrator::down(&fixture.db, Some(1)).await;
+        let down = Migrator::down(&fixture.db, Some(3)).await;
         assert!(
             down.is_err(),
             "Phase 3.3-D Down must refuse to remove Reconciliation Preview / Approval history"
@@ -1895,7 +2506,7 @@ mod tests {
             approved.plan.reconciliation_id.is_none(),
             "fixture exercises the approval-history guard without a Reconciliation-linked Plan"
         );
-        let down = Migrator::down(&fixture.db, Some(1)).await;
+        let down = Migrator::down(&fixture.db, Some(3)).await;
         assert!(
             down.is_err(),
             "Phase 3.3-D Down must refuse to discard legacy Operations Approval history"
@@ -2549,11 +3160,822 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_worker_honors_cancellation_before_apply() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (_context, _work_plan, task, job_id) =
+            enqueue_approved_reconciliation_task(&fixture).await;
+
+        let mut registry = JobRegistry::new();
+        registry
+            .register(
+                "resource.interface.mtu.set",
+                JobRetrySafety::NonReplayable,
+                CancelBeforeApplyHandler {
+                    db: fixture.db.clone(),
+                },
+            )
+            .expect("register the pre-Apply cancellation test handler");
+        let worker = JobWorker::new(
+            fixture.db.clone(),
+            registry,
+            WorkerConfig {
+                poll_interval: Duration::from_millis(50),
+                lease_duration: Duration::from_secs(4),
+                heartbeat_interval: Duration::from_millis(100),
+                base_backoff: Duration::from_millis(100),
+                max_backoff: Duration::from_secs(1),
+            },
+        )
+        .expect("create a short-lease integration Worker");
+
+        assert_eq!(
+            worker.run_once().await.expect("run pre-Apply cancellation"),
+            WorkerTick::Processed {
+                job_id,
+                status: "cancelled"
+            }
+        );
+        assert_eq!(
+            crate::jobs::get_job(&fixture.db, fixture.tenant_id, job_id)
+                .await
+                .expect("read cancelled Job")
+                .expect("Job exists")
+                .status,
+            "cancelled"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id='{}'",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "pre-Apply cancellation must create no Operation Run"
+        );
+
+        project_latest_job_event(&fixture, job_id, "job.cancelled").await;
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read cancelled Reconciliation")
+                .status,
+            ReconciliationState::Cancelled.as_str()
+        );
+        let tasks = workplans::list_tasks(&fixture.db, fixture.tenant_id, task.work_plan_id, 10, 0)
+            .await
+            .expect("read cancelled WorkPlan Task");
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|row| row.id == task.id)
+                .expect("Task exists")
+                .status,
+            "cancelled"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_worker_completes_verify_and_readback_after_apply_cancellation() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (_context, work_plan, task, job_id) =
+            enqueue_approved_reconciliation_task(&fixture).await;
+        let operation_plan_id: Uuid = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT operation_plan_id FROM reconciliation_work_plan_task_bindings WHERE tenant_id=$1 AND task_id=$2",
+                vec![fixture.tenant_id.into(), task.id.into()],
+            ))
+            .await
+            .expect("read the immutable Operation Plan binding")
+            .expect("Task binding exists")
+            .try_get_by("operation_plan_id")
+            .expect("decode Operation Plan ID");
+
+        let mut registry = JobRegistry::new();
+        registry
+            .register(
+                "resource.interface.mtu.set",
+                JobRetrySafety::NonReplayable,
+                ApplyVerifyCancelHandler {
+                    db: fixture.db.clone(),
+                    task_id: task.id,
+                    resource_id: fixture.resource_id,
+                    principal_id: fixture.principal_id,
+                    operation_plan_id,
+                },
+            )
+            .expect("register the post-Apply cancellation test handler");
+        let worker = JobWorker::new(
+            fixture.db.clone(),
+            registry,
+            WorkerConfig {
+                poll_interval: Duration::from_millis(50),
+                lease_duration: Duration::from_secs(4),
+                heartbeat_interval: Duration::from_millis(100),
+                base_backoff: Duration::from_millis(100),
+                max_backoff: Duration::from_secs(1),
+            },
+        )
+        .expect("create a short-lease integration Worker");
+
+        assert_eq!(
+            worker
+                .run_once()
+                .await
+                .expect("continue Verify after post-Apply cancellation"),
+            WorkerTick::Processed {
+                job_id,
+                status: "succeeded"
+            }
+        );
+        let job = crate::jobs::get_job(&fixture.db, fixture.tenant_id, job_id)
+            .await
+            .expect("read succeeded post-Apply Job")
+            .expect("Job exists");
+        assert_eq!(job.status, "succeeded");
+        assert!(job.cancel_requested_at.is_some());
+        assert_eq!(job.attempts, 1, "successful Verify must not create a retry");
+        assert_eq!(
+            job.result
+                .as_ref()
+                .and_then(|value| value.get("readback_required")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id='{}' AND status='succeeded' AND phase IN ('apply','verify')",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            2,
+            "post-Apply cancellation must still complete both Operation phases"
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read post-Apply Reconciliation")
+                .status,
+            ReconciliationState::VerificationPending.as_str()
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id='{}'",
+                    fixture.reconciliation_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            1,
+            "successful Verify must leave a durable read-back lease"
+        );
+
+        project_latest_job_event(&fixture, job_id, "job.succeeded").await;
+        let projected_plan =
+            workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, work_plan.id)
+                .await
+                .expect("read WorkPlan after successful Job projection");
+        assert!(matches!(
+            projected_plan.status.as_str(),
+            "in_progress" | "verification"
+        ));
+        let tasks = workplans::list_tasks(&fixture.db, fixture.tenant_id, work_plan.id, 10, 0)
+            .await
+            .expect("read WorkPlan Tasks after successful Job projection");
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|row| row.id == task.id)
+                .expect("Task exists")
+                .status,
+            "succeeded"
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Reconciliation after successful Job projection")
+                .status,
+            ReconciliationState::VerificationPending.as_str()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_worker_rolls_back_after_verify_failure() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        let phase_calls = Arc::new(Mutex::new(Vec::new()));
+        let bridge = Arc::new(RollbackTestBridge {
+            db: fixture.db.clone(),
+            phase_calls: phase_calls.clone(),
+        });
+        let (_operation_plan_id, _digest) =
+            preview_and_approve_with_bridge(&fixture, bridge.as_ref()).await;
+        let (context, work_plan, task) = create_approved_reconciliation_task(&fixture).await;
+        workplans::transition_work_plan(
+            &fixture.db,
+            &context,
+            work_plan.id,
+            work_plan.version + 1,
+            "start",
+            Some("Run the synthetic Apply / Verify / Rollback test".into()),
+        )
+        .await
+        .expect("start the approved WorkPlan");
+
+        // Operations requires a per-Resource enrollment identity to create
+        // the durable command fence. This private synthetic config satisfies
+        // that identity check only. The fake bridge never opens the socket or
+        // dispatches a Device Agent command.
+        let agent_config_dir = std::env::temp_dir().join(format!(
+            "marron-test-agent-config-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir(&agent_config_dir).expect("create synthetic Agent config directory");
+        fs::set_permissions(&agent_config_dir, fs::Permissions::from_mode(0o700))
+            .expect("restrict synthetic Agent config directory permissions");
+        let config_path = agent_config_dir.join(format!("{}.json", fixture.resource_id));
+        fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "tenant_id":fixture.tenant_id,
+                "resource_id":fixture.resource_id,
+                "device_identity":Uuid::new_v4(),
+                "device_epoch":Uuid::new_v4(),
+                "socket_path":format!("/tmp/marron-test-{}.sock", Uuid::new_v4()),
+                "shared_key_file":format!("/tmp/marron-test-{}.key", Uuid::new_v4())
+            }))
+            .expect("encode synthetic Agent config"),
+        )
+        .expect("write synthetic Agent config");
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
+            .expect("restrict synthetic Agent config file permissions");
+        let previous_agent_config_dir = std::env::var_os("MARRON_DEVICE_AGENT_CONFIG_DIR");
+        unsafe {
+            std::env::set_var("MARRON_DEVICE_AGENT_CONFIG_DIR", &agent_config_dir);
+        }
+
+        let mut registry = JobRegistry::new();
+        registry
+            .register(
+                "resource.interface.mtu.set",
+                JobRetrySafety::NonReplayable,
+                crate::job_handlers::mutations::LinuxInterfaceMtuSetHandler::new(
+                    fixture.db.clone(),
+                    bridge,
+                ),
+            )
+            .expect("register the real MTU mutation handler with a synthetic Operations bridge");
+        let job = workplan_jobs::enqueue_task_job(
+            &fixture.db,
+            &context,
+            task.id,
+            task.version,
+            None,
+            false,
+            &registry,
+        )
+        .await
+        .expect("enqueue the approved Reconciliation Task");
+        let worker = JobWorker::new(
+            fixture.db.clone(),
+            registry,
+            WorkerConfig {
+                poll_interval: Duration::from_millis(50),
+                lease_duration: Duration::from_secs(8),
+                heartbeat_interval: Duration::from_millis(100),
+                base_backoff: Duration::from_millis(100),
+                max_backoff: Duration::from_secs(1),
+            },
+        )
+        .expect("create a short-lease integration Worker");
+
+        let worker_outcome = worker
+            .run_once()
+            .await
+            .expect("run Apply, failed Verify, and Rollback");
+        project_latest_job_event(&fixture, job.job_id, "job.failed").await;
+        let phase_calls = phase_calls
+            .lock()
+            .expect("read synthetic phase calls")
+            .clone();
+        let job_record = crate::jobs::get_job(&fixture.db, fixture.tenant_id, job.job_id)
+            .await
+            .expect("read compensated Job")
+            .expect("Job exists");
+        let runs: Vec<(String, String, Option<String>, serde_json::Value)> = fixture
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT phase,status,error,result FROM operation_runs WHERE tenant_id=$1 AND job_id=$2 ORDER BY started_at,id",
+                vec![fixture.tenant_id.into(), job.job_id.into()],
+            ))
+            .await
+            .expect("read persisted Apply, Verify, and Rollback Runs")
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get_by("phase").expect("decode Operation phase"),
+                    row.try_get_by("status").expect("decode Operation status"),
+                    row.try_get_by("error").expect("decode Operation error"),
+                    row.try_get_by("result").expect("decode Operation result"),
+                )
+            })
+            .collect();
+        let device_commands: Vec<(String, String, Option<String>)> = fixture
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT phase,status,result_summary FROM operation_device_commands WHERE tenant_id=$1 AND plan_id=$2 ORDER BY created_at,id",
+                vec![fixture.tenant_id.into(), _operation_plan_id.into()],
+            ))
+            .await
+            .expect("read fenced synthetic Device Agent command records")
+            .into_iter()
+            .map(|row| (
+                row.try_get_by("phase").expect("decode command phase"),
+                row.try_get_by("status").expect("decode command status"),
+                row.try_get_by("result_summary").expect("decode command summary"),
+            ))
+            .collect();
+        assert_eq!(
+            worker_outcome,
+            WorkerTick::Processed {
+                job_id: job.job_id,
+                status: "failed"
+            },
+            "expected a known compensated failure. Job={:?}, Runs={runs:?}, Commands={device_commands:?}",
+            (
+                job_record.status.as_str(),
+                job_record.last_error_code.as_deref(),
+                job_record.last_error_message.as_deref()
+            )
+        );
+        assert_eq!(
+            phase_calls,
+            vec!["backup", "apply", "verify", "rollback"],
+            "the approved compensation must follow the known Verify mismatch. Job={:?}, Runs={runs:?}",
+            (
+                job_record.status.as_str(),
+                job_record.last_error_code.as_deref(),
+                job_record.last_error_message.as_deref()
+            )
+        );
+        assert_eq!(
+            runs.iter()
+                .map(|(phase, status, _, _)| (phase.as_str(), status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("apply", "succeeded"),
+                ("verify", "failed"),
+                ("rollback", "succeeded"),
+            ]
+        );
+        assert_eq!(job_record.status, "failed");
+        assert_eq!(
+            job_record.attempts, 1,
+            "compensated mutation is not replayed"
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read compensated Reconciliation")
+                .status,
+            ReconciliationState::Failed.as_str()
+        );
+        let tasks = workplans::list_tasks(&fixture.db, fixture.tenant_id, work_plan.id, 10, 0)
+            .await
+            .expect("read WorkPlan Task after compensation");
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|row| row.id == task.id)
+                .expect("Task exists")
+                .status,
+            "failed"
+        );
+        if let Some(previous) = previous_agent_config_dir {
+            unsafe {
+                std::env::set_var("MARRON_DEVICE_AGENT_CONFIG_DIR", previous);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("MARRON_DEVICE_AGENT_CONFIG_DIR");
+            }
+        }
+        fs::remove_dir_all(agent_config_dir).expect("remove synthetic Agent config directory");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_successful_apply_verify_schedules_readback_idempotently() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (_context, _plan, task, job_id) = enqueue_approved_reconciliation_task(&fixture).await;
+        let seeded = seed_successful_operation_runs(&fixture, job_id, true, false).await;
+
+        reconciliation_execution::mark_verification_pending(
+            &fixture.db,
+            fixture.tenant_id,
+            task.id,
+            seeded.runs,
+        )
+        .await
+        .expect("successful Apply and Verify must atomically schedule read-back");
+        let before = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT lease_generation,attempt_count FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id=$2",
+                vec![fixture.tenant_id.into(), fixture.reconciliation_id.into()],
+            ))
+            .await
+            .expect("read initial read-back Lease")
+            .expect("read-back Lease exists");
+        let before_generation: i64 = before
+            .try_get_by("lease_generation")
+            .expect("Lease generation");
+        let before_attempt_count: i32 = before
+            .try_get_by("attempt_count")
+            .expect("Lease attempt count");
+
+        reconciliation_execution::mark_verification_pending(
+            &fixture.db,
+            fixture.tenant_id,
+            task.id,
+            seeded.runs,
+        )
+        .await
+        .expect("repeated scheduling after commit is idempotent");
+        let after = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT lease_generation,attempt_count FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id=$2",
+                vec![fixture.tenant_id.into(), fixture.reconciliation_id.into()],
+            ))
+            .await
+            .expect("read idempotent read-back Lease")
+            .expect("read-back Lease remains present");
+        assert_eq!(
+            after
+                .try_get_by::<i64, _>("lease_generation")
+                .expect("Lease generation"),
+            before_generation
+        );
+        assert_eq!(
+            after
+                .try_get_by::<i32, _>("attempt_count")
+                .expect("Lease attempt count"),
+            before_attempt_count
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read VerificationPending Reconciliation")
+                .status,
+            ReconciliationState::VerificationPending.as_str()
+        );
+        let operation_runs = after_count(
+            &fixture.db,
+            &format!(
+                "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id='{}'",
+                job_id
+            ),
+            fixture.tenant_id,
+        )
+        .await;
+        assert_eq!(
+            operation_runs, 2,
+            "read-back retries must not replay Apply or Verify"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_readback_database_failure_recovers_verified_runs_after_core_restart() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (_context, work_plan, task, job_id) =
+            enqueue_approved_reconciliation_task(&fixture).await;
+        let seeded = seed_successful_operation_runs(&fixture, job_id, true, false).await;
+        fixture
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION fail_test_readback_lease_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected read-back Lease persistence failure'; END; $$; CREATE TRIGGER fail_test_readback_lease_insert BEFORE INSERT ON reconciliation_verification_leases FOR EACH ROW EXECUTE FUNCTION fail_test_readback_lease_insert()",
+            )
+            .await
+            .expect("install isolated test-only read-back persistence failure");
+
+        let persistence = reconciliation_execution::mark_verification_pending(
+            &fixture.db,
+            fixture.tenant_id,
+            task.id,
+            seeded.runs,
+        )
+        .await;
+        assert!(
+            persistence.is_err(),
+            "injected DB failure must abort the read-back transaction"
+        );
+        assert_eq!(
+            crate::jobs::get_job(&fixture.db, fixture.tenant_id, job_id)
+                .await
+                .expect("read Job after read-back persistence failure")
+                .expect("Job remains present")
+                .status,
+            "running",
+            "failed read-back persistence must not commit an ordinary Job Failed state"
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Reconciliation after transaction rollback")
+                .status,
+            ReconciliationState::Executing.as_str(),
+            "Reconciliation and Lease writes must roll back together"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM reconciliation_verification_leases WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0
+        );
+        fixture
+            .db
+            .execute_unprepared(
+                "DROP TRIGGER fail_test_readback_lease_insert ON reconciliation_verification_leases; DROP FUNCTION fail_test_readback_lease_insert()",
+            )
+            .await
+            .expect("remove test-only database failure");
+        mark_job_indeterminate_after_failed_readback_persistence(
+            &fixture,
+            job_id,
+            seeded.lease_owner,
+        )
+        .await;
+
+        let restarted_worker = reconciliation_execution::ReconciliationVerificationWorker::new(
+            fixture.db.clone(),
+            adapters::default_registry(),
+            None,
+        );
+        assert!(
+            restarted_worker
+                .run_once()
+                .await
+                .expect("restart Worker and recover persisted Operation Runs"),
+            "Worker startup must recover verified Run evidence without replay"
+        );
+        let recovered_job = crate::jobs::get_job(&fixture.db, fixture.tenant_id, job_id)
+            .await
+            .expect("read recovered Job")
+            .expect("Job remains present");
+        assert_eq!(recovered_job.status, "succeeded");
+        assert_eq!(
+            recovered_job.attempts, 1,
+            "recovery retains the original Job Attempt"
+        );
+        assert_eq!(
+            recovered_job
+                .result
+                .as_ref()
+                .and_then(|value| value.get("readback_required")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id='{}'",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            2,
+            "Core recovery must not create another Apply or Verify Run"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM job_resolutions WHERE tenant_id=$1 AND job_id='{}' AND decision='operation_runs_verified' AND actor_principal_id IS NULL",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            1,
+            "system recovery is recorded as an immutable actorless resolution"
+        );
+        assert!(
+            !crate::jobs::recover_verified_workplan_job_once(&fixture.db)
+                .await
+                .expect("repeat Recovery scan"),
+            "Recovery is idempotent after the Job reaches Succeeded"
+        );
+
+        project_latest_job_event(&fixture, job_id, "job.reconciled").await;
+        let projected_plan =
+            workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, work_plan.id)
+                .await
+                .expect("read WorkPlan after recovered Task projection");
+        assert_eq!(projected_plan.status, "in_progress");
+        let projected_tasks =
+            workplans::list_tasks(&fixture.db, fixture.tenant_id, work_plan.id, 10, 0)
+                .await
+                .expect("read projected WorkPlan Task");
+        assert_eq!(
+            projected_tasks
+                .iter()
+                .find(|row| row.id == task.id)
+                .expect("Task exists")
+                .status,
+            "succeeded"
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read Reconciliation after recovered Job projection")
+                .status,
+            ReconciliationState::VerificationPending.as_str()
+        );
+        let first_lease = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT lease_generation,attempt_count FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id=$2",
+                vec![fixture.tenant_id.into(), fixture.reconciliation_id.into()],
+            ))
+            .await
+            .expect("read recovered Verification Lease")
+            .expect("recovery creates the read-back Lease");
+        let lease_generation: i64 = first_lease
+            .try_get_by("lease_generation")
+            .expect("Lease generation");
+        let attempt_count: i32 = first_lease
+            .try_get_by("attempt_count")
+            .expect("Lease attempt count");
+        project_latest_job_event(&fixture, job_id, "job.reconciled").await;
+        let second_lease = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT lease_generation,attempt_count FROM reconciliation_verification_leases WHERE tenant_id=$1 AND reconciliation_id=$2",
+                vec![fixture.tenant_id.into(), fixture.reconciliation_id.into()],
+            ))
+            .await
+            .expect("read idempotently projected Verification Lease")
+            .expect("Verification Lease remains present");
+        assert_eq!(
+            second_lease
+                .try_get_by::<i64, _>("lease_generation")
+                .expect("Lease generation"),
+            lease_generation
+        );
+        assert_eq!(
+            second_lease
+                .try_get_by::<i32, _>("attempt_count")
+                .expect("Lease attempt count"),
+            attempt_count
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id='{}'",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            2,
+            "duplicate projection must not replay external Operations"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_e_recovery_without_successful_verify_remains_indeterminate() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        preview_and_approve(&fixture).await;
+        let (_context, work_plan, _task, job_id) =
+            enqueue_approved_reconciliation_task(&fixture).await;
+        seed_successful_operation_runs(&fixture, job_id, false, true).await;
+
+        project_latest_job_event(&fixture, job_id, "job.indeterminate").await;
+        assert!(
+            !crate::jobs::recover_verified_workplan_job_once(&fixture.db)
+                .await
+                .expect("inspect incomplete Operation Run evidence"),
+            "Apply without successful Verify must not be recovered as success"
+        );
+        let job = crate::jobs::get_job(&fixture.db, fixture.tenant_id, job_id)
+            .await
+            .expect("read unrecoverable Job")
+            .expect("Job remains present");
+        assert_eq!(job.status, "indeterminate");
+        assert_eq!(
+            job.attempts, 1,
+            "unproven recovery must not create a replay Attempt"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id='{}' AND state='indeterminate'",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            1,
+            "Resource remains fenced while the external outcome is unresolved"
+        );
+        assert_eq!(
+            workplans::get_work_plan_record(&fixture.db, fixture.tenant_id, work_plan.id)
+                .await
+                .expect("read indeterminate WorkPlan")
+                .status,
+            "in_progress"
+        );
+        assert_eq!(
+            workplans::list_tasks(&fixture.db, fixture.tenant_id, work_plan.id, 10, 0)
+                .await
+                .expect("read indeterminate Task")[0]
+                .status,
+            "indeterminate"
+        );
+        assert_eq!(
+            reconciliation::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read indeterminate Reconciliation")
+                .status,
+            ReconciliationState::Indeterminate.as_str()
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                "SELECT count(*)::bigint AS count FROM reconciliation_verification_leases WHERE tenant_id=$1",
+                fixture.tenant_id,
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM job_resolutions WHERE tenant_id=$1 AND job_id='{}'",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            0,
+            "unproven recovery must not fabricate a Job resolution"
+        );
+        assert_eq!(
+            after_count(
+                &fixture.db,
+                &format!(
+                    "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1 AND job_id='{}'",
+                    job_id
+                ),
+                fixture.tenant_id,
+            )
+            .await,
+            1,
+            "no second mutation Run may be created automatically"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
     async fn phase3_3_e_migration_supports_up_down_and_reup() {
         let fixture = fixture(1500, 9000, 9000).await;
         Migrator::down(&fixture.db, Some(1))
             .await
-            .expect("roll back the unused Phase 3.3-E tables");
+            .expect("roll back Phase 3.3-E post-Apply recovery migration");
+        Migrator::down(&fixture.db, Some(1))
+            .await
+            .expect("roll back the unused Phase 3.3-E binding and Lease tables");
         let removed: i64 = fixture
             .db
             .query_one_raw(Statement::from_sql_and_values(
@@ -2584,6 +4006,23 @@ mod tests {
             .try_get_by("count")
             .expect("decode Phase 3.3-E table count");
         assert_eq!(restored, 2);
+
+        let nullable_actor: bool = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT is_nullable='YES' AS nullable FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='job_resolutions' AND column_name='actor_principal_id'",
+                vec![],
+            ))
+            .await
+            .expect("inspect recovery resolution actor nullability")
+            .expect("read recovery resolution actor nullability")
+            .try_get_by("nullable")
+            .expect("decode nullable actor flag");
+        assert!(
+            nullable_actor,
+            "the system recovery record must be actorless"
+        );
     }
 
     #[tokio::test]
@@ -2593,6 +4032,9 @@ mod tests {
         preview_and_approve(&fixture).await;
         create_approved_reconciliation_task(&fixture).await;
 
+        Migrator::down(&fixture.db, Some(1))
+            .await
+            .expect("roll back the unused post-Apply recovery migration");
         let down = Migrator::down(&fixture.db, Some(1)).await;
         assert!(
             down.is_err(),

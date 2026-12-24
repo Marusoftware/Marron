@@ -273,6 +273,10 @@ struct ActiveRun {
     request: AdapterExecutionRequest,
 }
 
+fn job_operation_phase_continues_after_cancellation(phase: &str) -> bool {
+    matches!(phase, "verify" | "rollback")
+}
+
 pub fn validate_create_plan(mut input: CreatePlan) -> Result<CreatePlan, OperationsError> {
     input.title = input.title.trim().to_owned();
     input.operation = input.operation.trim().to_owned();
@@ -3110,7 +3114,7 @@ async fn start_job_run(
             "the exact Job Attempt lease is no longer current",
         ));
     };
-    if claim.cancel_requested {
+    if claim.cancel_requested && !job_operation_phase_continues_after_cancellation(phase) {
         return Err(OperationsError::Conflict(
             "Job cancellation was requested before Operations handoff",
         ));
@@ -5133,7 +5137,13 @@ async fn validate_job_run_before_external_start(
     lease: &crate::jobs::JobLease,
 ) -> Result<(), OperationsError> {
     let tx = db.begin().await?;
-    lock_current_job_run(&tx, active, lease, false).await?;
+    lock_current_job_run(
+        &tx,
+        active,
+        lease,
+        job_operation_phase_continues_after_cancellation(&active.phase),
+    )
+    .await?;
     if let Err(error) = revalidate_job_run_authority(&tx, active, lease).await {
         tx.rollback().await?;
         invalidate_reconciliation_approvals_after_abort(
@@ -5156,7 +5166,13 @@ async fn mark_job_external_start(
     request: Option<&mut AdapterExecutionRequest>,
 ) -> Result<(), OperationsError> {
     let tx = db.begin().await?;
-    let current_lease_until = lock_current_job_run(&tx, active, lease, false).await?;
+    let current_lease_until = lock_current_job_run(
+        &tx,
+        active,
+        lease,
+        job_operation_phase_continues_after_cancellation(&active.phase),
+    )
+    .await?;
     if let Err(error) = revalidate_job_run_authority(&tx, active, lease).await {
         tx.rollback().await?;
         invalidate_reconciliation_approvals_after_abort(
@@ -7064,7 +7080,8 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::{
-        CreatePlan, CreateProtection, OperationPlan, plan_digest, precondition_state_digest,
+        CreatePlan, CreateProtection, OperationPlan,
+        job_operation_phase_continues_after_cancellation, plan_digest, precondition_state_digest,
         summarize_step_results, validate_create_plan, validate_protection,
     };
     use crate::operations::adapter::AdapterStepResult;
@@ -7072,6 +7089,13 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
     use uuid::Uuid;
+
+    #[test]
+    fn cancelled_job_can_continue_verify_and_compensating_rollback_phases() {
+        assert!(!job_operation_phase_continues_after_cancellation("apply"));
+        assert!(job_operation_phase_continues_after_cancellation("verify"));
+        assert!(job_operation_phase_continues_after_cancellation("rollback"));
+    }
 
     #[test]
     fn normalizes_resource_plan_and_rejects_duplicate_targets() {

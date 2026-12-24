@@ -118,7 +118,7 @@ pub struct TaskJobEvent {
 #[derive(Clone, Debug, Serialize, FromQueryResult)]
 pub struct TaskJobResolution {
     pub id: Uuid,
-    pub actor_principal_id: Uuid,
+    pub actor_principal_id: Option<Uuid>,
     pub decision: String,
     pub rationale: String,
     pub evidence: JsonValue,

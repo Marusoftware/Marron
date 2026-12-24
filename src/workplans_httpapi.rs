@@ -393,6 +393,9 @@ fn workplan_job_api_error(error: WorkPlanJobError) -> ApiError {
             crate::reconciliation_execution::ReconciliationExecutionError::Database(error) => {
                 database_api_error(error)
             }
+            crate::reconciliation_execution::ReconciliationExecutionError::Jobs(error) => {
+                job_api_error(error)
+            }
             crate::reconciliation_execution::ReconciliationExecutionError::Reconciliation(
                 error,
             ) => ApiError(StatusCode::CONFLICT, error.to_string()),
