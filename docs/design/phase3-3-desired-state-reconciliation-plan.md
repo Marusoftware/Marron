@@ -1,6 +1,6 @@
 # Phase 3.3 — Desired State Reconciliation Foundation
 
-**Status:** Phase 3.3-A through Phase 3.3-F are merged. A–D were merged through PRs #16–#21. E and F were implemented together in PR #22. Phase 3.3-G is in progress on `codex/phase3-3-g-reconciliation-ui`. Phase 3.3-H remains outstanding.
+**Status:** Phase 3.3-A through Phase 3.3-F are merged. A–D were merged through PRs #16–#21. E and F were implemented together in PR #22. Phase 3.3-G implementation and focused verification are complete on `codex/phase3-3-g-reconciliation-ui`. Phase 3.3-H remains outstanding.
 **Prepared:** 2026-12-21
 **Latest verified `main`:** `a938b5e7c273c6176b281e699dc7e16406d82380` (PR #22 merge, 2026-12-24)
 **Relevant merge commits:** PR #14 `37b4ff6`; PR #16 `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4`; PR #17 `3c16aeb6bb6dfba35321461793c4c24518c7f646`; PR #18 `4a6849d8a5606b964c51e5628b87b70ca9b95fe9`; PR #19 `810fe9a00143015474c82fb9975ba67b24f7ea18`; PR #21 `db24d1d299ebb7878fec60871a4c63c0d038a73d`; PR #22 merge `a938b5e7c273c6176b281e699dc7e16406d82380`.
@@ -152,406 +152,186 @@ An unknown Apply / Rollback outcome remains Indeterminate and follows existing h
 
 ### 4.9 Outbox and Audit idempotency
 
-Each durable Reconciliation transition must be committed with its Audit record and Outbox event in the same database transaction. Event keys must be deterministic from the Reconciliation ID, revision, and transition identity. Duplicate delivery must be safe and must not create a second Plan, Task, Job, Approval, or U…116416 tokens truncated…type: String,
-    payload: Value,
-    available_at: DateTime<Utc>,
-    attempts: i32,
-    generation: i64,
-    lease_owner: Option<Uuid>,
-    lease_until: Option<DateTime<Utc>>,
-    delivered_at: Option<DateTime<Utc>>,
-    last_error_code: Option<String>,
-    last_error_message: Option<String>,
-    created_at: DateTime<Utc>,
-    receipts: Value,
-}
+Each durable Reconciliation transition must be committed with its Audit record and Outbox event in the same database transaction. Event keys must be deterministic from the Reconciliation ID, revision, and transition identity. Duplicate delivery must be safe and must not create a s…4608 tokens truncated…ivery. Desired State change before enqueue, before Job claim, and immediately before the external boundary. Two-Core Resource contention. Lost Agent response, Core stop, Apply result persistence failure, Verify mismatch / compensation, and Indeterminate Resolution. Run mutation tests only with disposable PostgreSQL and dummy interfaces in a temporary namespace, with explicit test-process opt-in.
 
-#[derive(Debug, Clone, FromQueryResult)]
-struct VerificationLeaseRow {
-    verification_started_at: DateTime<Utc>,
-    attempt_count: i32,
-    next_attempt_at: DateTime<Utc>,
-    lease_owner: Option<Uuid>,
-    lease_until: Option<DateTime<Utc>>,
-    lease_generation: i64,
-    last_error: Option<Value>,
-}
+**Implementation status (2026-12-24):** Implemented and merged in PR #22 (`a938b5e7c273c6176b281e699dc7e16406d82380`). The final E design and verification record is [Phase 3.3-E WorkPlan / Job / MTU Handler Integration](./phase3-3-e-workplan-job-mtu-integration.md). The immutable Task binding, explicit WorkPlan Task creation, Job enqueue, NonReplayable execution, Resource ownership handoff, post-Apply cancellation behavior, and system recovery evidence are present on `main`. Both mutation gates remain default-off.
 
-#[derive(Debug, Clone, FromQueryResult)]
-struct CountRow {
-    count: i64,
-}
+### 3.3-F — Fresh Observation and Convergence Decision (merged with E follow-up)
 
-pub async fn get(
-    db: &DatabaseConnection,
-    context: &AuthContext,
-    reconciliation_id: Uuid,
-) -> Result<Value, ReconciliationViewError> {
-    let item = reconciliation::get(db, context.tenant_id, reconciliation_id)
-        .await
-        .map_err(|error| match error {
-            reconciliation::ReconciliationError::NotFound => ReconciliationViewError::NotFound,
-            reconciliation::ReconciliationError::Database(error) => {
-                ReconciliationViewError::Database(error)
-            }
-            _ => ReconciliationViewError::Invalid("Reconciliation record is invalid"),
-        })?;
-    ensure_allowed(db, context, "discovery:read", item.resource_id).await?;
+**Dependencies:** 3.3-E and the existing `device_discovery::run_authorization` persistence path.
 
-    let resource_record = resource::Entity::find_by_id(item.resource_id)
-        .filter(resource::Column::TenantId.eq(context.tenant_id))
-        .one(db)
-        .await?
-        .ok_or(ReconciliationViewError::NotFound)?;
-    let drift = drift_candidate::Entity::find_by_id(item.drift_candidate_id)
-        .filter(drift_candidate::Column::TenantId.eq(context.tenant_id))
-        .filter(drift_candidate::Column::ResourceId.eq(item.resource_id))
-        .one(db)
-        .await?
-        .ok_or(ReconciliationViewError::NotFound)?;
-    let source_observation = device_observation::Entity::find_by_id(item.source_observation_id)
-        .filter(device_observation::Column::TenantId.eq(context.tenant_id))
-        .filter(device_observation::Column::ResourceId.eq(item.resource_id))
-        .one(db)
-        .await?
-        .ok_or(ReconciliationViewError::NotFound)?;
-    let source_snapshot = device_snapshot::Entity::find_by_id(item.source_snapshot_id)
-        .filter(device_snapshot::Column::TenantId.eq(context.tenant_id))
-        .filter(device_snapshot::Column::ResourceId.eq(item.resource_id))
-        .filter(device_snapshot::Column::ObservationId.eq(item.source_observation_id))
-        .one(db)
-        .await?
-        .ok_or(ReconciliationViewError::NotFound)?;
-    let source_request = device_plan_request::Entity::find_by_id(item.device_plan_request_id)
-        .filter(device_plan_request::Column::TenantId.eq(context.tenant_id))
-        .filter(device_plan_request::Column::ResourceId.eq(item.resource_id))
-        .one(db)
-        .await?
-        .ok_or(ReconciliationViewError::NotFound)?;
-    let transitions = reconciliation::history(db, context.tenant_id, reconciliation_id)
-        .await
-        .map_err(|error| match error {
-            reconciliation::ReconciliationError::NotFound => ReconciliationViewError::NotFound,
-            reconciliation::ReconciliationError::Database(error) => {
-                ReconciliationViewError::Database(error)
-            }
-            _ => ReconciliationViewError::Invalid("Reconciliation history is invalid"),
-        })?;
+**Scope:** After the MTU Handler has a known successful outcome, schedule a read-only verification step that invokes the same current Discovery Authorization through `run_authorization`. Persist a new Observation and Snapshot and let the existing Drift reconciliation update run. Compare the exact MTU field from this new successful Observation to the current Desired State version and the Reconciliation's source revision.
 
-    let operation_access =
-        auth::authorize(db, context, "operations:read", Some(item.resource_id)).await?;
-    let plan = if operation_access {
-        match item.plan_id {
-            Some(plan_id) => Some(operations::get_plan(db, context.tenant_id, plan_id).await?),
-            None => None,
-        }
-    } else {
-        None
-    };
+The `resource.state.collect` Handler is not sufficient because it only returns Job result evidence. Use a typed verification Task / Worker integration that persists a Discovery Observation. If the read-back fails, keep the Reconciliation in `verification_pending` and retry only the read. If the Desired State changed while the mutation was executing, do not call the old Reconciliation converged.
 
-    let workplan_access =
-        auth::authorize(db, context, "workplans:read", Some(item.resource_id)).await?;
-    let work_plan = if workplan_access {
-        match item.work_plan_id {
-            Some(work_plan_id) => {
-                Some(workplans::get_work_plan_record(db, context.tenant_id, work_plan_id).await?)
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-    let work_plan_task_count = if let Some(work_plan_id) =
-        item.work_plan_id.filter(|_| workplan_access)
-    {
-        let count: Option<CountRow> = CountRow::find_by_statement(Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT count(*)::bigint AS count FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2",
-            [context.tenant_id.into(), work_plan_id.into()],
-        )).one(db).await?;
-        count.map(|row| row.count).unwrap_or(0)
-    } else {
-        0
-    };
-    let task = if workplan_access {
-        match item.work_plan_task_id {
-            Some(task_id) => Some(workplans::get_task(db, context.tenant_id, task_id).await?),
-            None => None,
-        }
-    } else {
-        None
-    };
+**Completion conditions:**
 
-    let job_access = auth::authorize(db, context, "jobs:read", Some(item.resource_id)).await?;
-    let job = if job_access {
-        match item.job_id {
-            Some(job_id) => jobs::get_job(db, context.tenant_id, job_id).await?,
-            None => None,
-        }
-    } else {
-        None
-    };
-    let (job_attempts, job_resolutions, task_jobs) = if job_access {
-        match (item.job_id, item.work_plan_task_id) {
-            (Some(job_id), Some(task_id)) => (
-                jobs::list_job_attempts(db, context.tenant_id, job_id, 100).await?,
-                workplan_jobs::list_task_job_resolutions(db, context.tenant_id, task_id, job_id)
-                    .await?,
-                workplan_jobs::list_task_jobs(db, context.tenant_id, task_id).await?,
-            ),
-            _ => (Vec::new(), Vec::new(), Vec::new()),
-        }
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+- Post-Apply verification creates a new persisted Observation and Snapshot using the same current Authorization.
+- The Observation is newer than the source Observation and is successful.
+- Convergence checks the exact MTU field against the latest Desired State version.
+- Only matching fresh evidence transitions to `converged`.
+- A known successful Apply with a failed read-back remains `verification_pending`; it never reruns Apply.
+- A Desired State change during execution prevents the old revision from being marked converged.
+- A disabled or revoked read Authorization prevents read-back and leaves a visible unresolved state.
+- An unknown mutation outcome remains Indeterminate and follows human Resolution before further work.
 
-    let verification_lease = VerificationLeaseRow::find_by_statement(Statement::from_sql_and_values(
-        sea_orm::DatabaseBackend::Postgres,
-        r#"SELECT verification_started_at, attempt_count, next_attempt_at, lease_owner, lease_until, lease_generation, last_error
-             FROM reconciliation_verification_leases
-            WHERE tenant_id = $1 AND reconciliation_id = $2"#,
-        [context.tenant_id.into(), reconciliation_id.into()],
-    )).one(db).await?;
-    let latest_verification = transitions.iter().rev().find_map(|transition| {
-        let verification = transition.metadata.get("verification")?;
-        let observation_id = verification
-            .get("observation_id")?
-            .as_str()?
-            .parse::<Uuid>()
-            .ok()?;
-        let snapshot_id = verification
-            .get("snapshot_id")?
-            .as_str()?
-            .parse::<Uuid>()
-            .ok()?;
-        Some((observation_id, snapshot_id))
-    });
-    let (post_apply_observation, post_apply_snapshot) =
-        if let Some((observation_id, snapshot_id)) = latest_verification {
-            let observation = device_observation::Entity::find_by_id(observation_id)
-                .filter(device_observation::Column::TenantId.eq(context.tenant_id))
-                .filter(device_observation::Column::ResourceId.eq(item.resource_id))
-                .one(db)
-                .await?;
-            let snapshot = device_snapshot::Entity::find_by_id(snapshot_id)
-                .filter(device_snapshot::Column::TenantId.eq(context.tenant_id))
-                .filter(device_snapshot::Column::ResourceId.eq(item.resource_id))
-                .filter(device_snapshot::Column::ObservationId.eq(observation_id))
-                .one(db)
-                .await?;
-            (observation, snapshot)
-        } else {
-            (None, None)
-        };
+**Test approach:** Fresh Observation success / mismatch. Failed Discovery read and retry. Authorization disabled or target changed between Apply and read-back. A newer Observation superseding the original. Desired State changed while the Job is executing. Worker restart after Apply success but before read-back. Verify no second mutation Job is created by a read-back retry.
 
-    let audit_access = auth::authorize(db, context, "audit:read", Some(item.resource_id)).await?;
-    let audit = if audit_access {
-        let rows = crate::entities::audit_event::Entity::find()
-            .filter(crate::entities::audit_event::Column::TenantId.eq(context.tenant_id))
-            .filter(crate::entities::audit_event::Column::ResourceId.eq(Some(item.resource_id)))
-            .filter(
-                crate::entities::audit_event::Column::EventType
-                    .is_in(["reconciliation.created", "reconciliation.state_changed"]),
-            )
-            .order_by_asc(crate::entities::audit_event::Column::CreatedAt)
-            .all(db)
-            .await?;
-        let reconciliation_id_text = reconciliation_id.to_string();
-        rows.into_iter().filter(|event| event.metadata.get("reconciliation_id").and_then(Value::as_str) == Some(reconciliation_id_text.as_str()))
-            .map(|event| json!({"id":event.id,"principal_id":event.principal_id,"resource_id":event.resource_id,"event_type":event.event_type,"metadata":event.metadata,"created_at":event.created_at})).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+**Implementation status (2026-12-24):** Implemented as the E post-Apply recovery follow-up and merged in PR #22. The Core runtime runs a separate fenced verification worker. It performs read-back through the captured Discovery Authorization, persists Observation / Snapshot through the existing Discovery path, checks that both timestamps are newer than verification start, and evaluates the current Desired State / Reconciliation binding before convergence. Failed read-back retains `verification_pending` and retries only Discovery. Recovery after Apply / Verify persistence interruption uses the existing durable Run evidence and never repeats Apply. This behavior is already on `main` and is outside the G code change.
 
-    let outbox = if audit_access {
-        OutboxHistoryRow::find_by_statement(Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            r#"SELECT event.id, event.event_key, event.event_type, event.payload, event.available_at, event.attempts, event.generation, event.lease_owner, event.lease_until, event.delivered_at, event.last_error_code, event.last_error_message, event.created_at,
-                      COALESCE(
-                          json_agg(json_build_object('consumer_name', receipt.consumer_name, 'created_at', receipt.created_at))
-                              FILTER (WHERE receipt.id IS NOT NULL),
-                          '[]'::json
-                      ) AS receipts
-                 FROM event_outbox event
-                 LEFT JOIN event_consumer_receipts receipt
-                   ON receipt.tenant_id = event.tenant_id AND receipt.event_id = event.id
-                WHERE event.tenant_id = $1 AND event.aggregate_type = 'reconciliation' AND event.aggregate_id = $2
-                GROUP BY event.id
-                ORDER BY event.created_at, event.id"#,
-            [context.tenant_id.into(), reconciliation_id.into()],
-        )).all(db).await?.into_iter().map(|event| json!({
-            "id":event.id,"event_key":event.event_key,"event_type":event.event_type,"payload":event.payload,"available_at":event.available_at,
-            "attempts":event.attempts,"generation":event.generation,"lease_owner":event.lease_owner,
-            "lease_until":event.lease_until,"delivered_at":event.delivered_at,
-            "delivery_status":if event.delivered_at.is_some() {"delivered"} else if event.lease_until.is_some_and(|until| until > Utc::now()) {"leased"} else if event.lease_until.is_some() {"lease_expired"} else if event.last_error_code.is_some() {"retry_waiting"} else if event.available_at > Utc::now() {"scheduled"} else {"pending"},
-            "last_error_code":event.last_error_code,"last_error_message":event.last_error_message,
-            "created_at":event.created_at,"consumer_receipts":event.receipts
-        })).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+### 3.3-G — UI, Audit, and Outbox Integration
 
-    let transitions = transitions.into_iter().map(|row| json!({
-        "id":row.id,"revision":row.revision,"from_state":row.from_state,"to_state":row.to_state,
-        "actor_principal_id":row.actor_principal_id,"metadata":row.metadata,"created_at":row.created_at
-    })).collect::<Vec<_>>();
+**Dependencies:** 3.3-A through 3.3-F are merged. G consumes their existing state machine, Operations, WorkPlan, Job, Discovery, Audit, and Outbox contracts.
 
-    Ok(json!({
-        "reconciliation": {
-            "id":item.id,"tenant_id":item.tenant_id,"resource_id":item.resource_id,
-            "device_plan_request_id":item.device_plan_request_id,"drift_candidate_id":item.drift_candidate_id,
-            "source_observation_id":item.source_observation_id,"source_snapshot_id":item.source_snapshot_id,
-            "desired_state_id":item.desired_state_id,"desired_state_version":item.desired_state_version,
-            "desired_state_digest":item.desired_state_digest,"desired_state_snapshot":item.desired_state_snapshot,
-            "source_path":item.source_path,"desired_value":item.desired_value,"observed_value":item.observed_value,
-            "discovery_authorization_id":item.discovery_authorization_id,"discovery_adapter_id":item.discovery_adapter_id,
-            "authorization_fingerprint":item.authorization_fingerprint,"requested_by_principal_id":item.requested_by_principal_id,
-            "request_fingerprint":item.request_fingerprint,"status":item.status,"revision":item.revision,
-            "plan_id":item.plan_id,"plan_digest":item.plan_digest,"work_plan_id":item.work_plan_id,
-            "work_plan_task_id":item.work_plan_task_id,"job_id":item.job_id,
-            "last_transition_principal_id":item.last_transition_principal_id,"transition_metadata":item.transition_metadata,
-            "created_at":item.created_at,"updated_at":item.updated_at
-        },
-        "resource":{"id":resource_record.id,"name":resource_record.name,"kind":resource_record.kind,"lifecycle":resource_record.lifecycle},
-        "source":{"request":request_json(&source_request),"drift":drift_json(&drift, &item),
-            "observation":observation_json(&source_observation),"snapshot":snapshot_json(&source_snapshot)},
-        "desired_state":{"id":item.desired_state_id,"version":item.desired_state_version,"digest":item.desired_state_digest,
-            "state":item.desired_state_snapshot,"path":item.source_path,"desired_value":item.desired_value,"observed_value":item.observed_value},
-        "plan":{"access_allowed":operation_access,"details":plan},
-        "work_plan":{"access_allowed":workplan_access,"details":work_plan,"task":task,"task_count":work_plan_task_count},
-        "job":{"access_allowed":job_access,"details":job,"attempts":job_attempts,"resolutions":job_resolutions,"task_executions":task_jobs},
-        "verification":{"lease":verification_lease.as_ref().map(|lease| json!({
-            "verification_started_at":lease.verification_started_at,"attempt_count":lease.attempt_count,
-            "next_attempt_at":lease.next_attempt_at,"lease_owner":lease.lease_owner,"lease_until":lease.lease_until,
-            "lease_generation":lease.lease_generation,"last_error":lease.last_error
-        })),"post_apply_observation":post_apply_observation.as_ref().map(observation_json),
-            "post_apply_snapshot":post_apply_snapshot.as_ref().map(snapshot_json),
-            "status":verification_projection(&item.status, verification_lease.as_ref().and_then(|lease|lease.last_error.as_ref()),
-                &item.transition_metadata).0},
-        "history":{"transitions":transitions,"audit_access_allowed":audit_access,"audit":audit,"outbox":outbox}
-    }))
-}
+**Scope:** Expose tenant- and Policy-scoped Reconciliation list / detail read models and the Svelte lifecycle view. Display source Drift, immutable Observation / Snapshot, captured Desired State, Plan Digest / Preview / Approval, WorkPlan / Task / Job / Attempt / Operations Run, post-Apply Observation / Snapshot, verification state, transition history, Audit and persisted Outbox delivery / receipt state. Provide explicit Drift Plan request, Preview refresh, human Approval, pre-execution cancellation through the existing WorkPlan API, and the supported non-replay human Job Resolution decisions. Preserve existing API validation and link to the existing Operations screen where its Plan detail is available.
 
-async fn ensure_allowed(
-    db: &DatabaseConnection,
-    context: &AuthContext,
-    action: &str,
-    resource_id: Uuid,
-) -> Result<(), ReconciliationViewError> {
-    if auth::authorize(db, context, action, Some(resource_id)).await? {
-        Ok(())
-    } else {
-        Err(ReconciliationViewError::PermissionDenied)
-    }
-}
+The existing database trigger already writes each Reconciliation state transition, Audit record, and deterministic Outbox event in the same transaction. G reads those records. It does not add another write path, broker, consumer, receipt mechanism, or projection mutation. The current Outbox consumer / receipt infrastructure remains the authority for delivery and idempotency. The UI reloads durable state and does not treat local events as authoritative.
 
-fn request_json(row: &device_plan_request::Model) -> Value {
-    json!({"id":row.id,"status":row.status,"request_fingerprint":row.request_fingerprint,
-        "requested_by_principal_id":row.requested_by_principal_id,"claim_generation":row.claim_generation,
-        "created_at":row.created_at,"updated_at":row.updated_at,"completed_at":row.completed_at,
-        "resource_reconciliation_id":row.resource_reconciliation_id,"result_code":row.result_code,"result_message":row.result_message})
-}
-fn drift_json(
-    row: &drift_candidate::Model,
-    reconciliation: &resource_reconciliation::Model,
-) -> Value {
-    json!({"id":row.id,"path":reconciliation.source_path,"desired_value":reconciliation.desired_value,
-        "observed_value":reconciliation.observed_value,"status":row.status,
-        "current_path":row.path,"current_desired_value":row.desired_value,"current_observed_value":row.observed_value,
-        "first_seen_at":row.first_seen_at,"last_seen_at":row.last_seen_at,
-        "decision_by_principal_id":row.decision_by_principal_id,"decided_at":row.decided_at,"note":row.note})
-}
-fn observation_json(row: &device_observation::Model) -> Value {
-    json!({"id":row.id,"authorization_id":row.authorization_id,"resource_id":row.resource_id,
-        "adapter_id":row.adapter_id,"protocol":row.protocol,"observed_at":row.observed_at,"received_at":row.received_at,
-        "success":row.success,"normalized_data":row.normalized_data,"error_code":row.error_code,"error_message":row.error_message})
-}
-fn snapshot_json(row: &device_snapshot::Model) -> Value {
-    json!({"id":row.id,"resource_id":row.resource_id,"observation_id":row.observation_id,
-        "normalized_data":row.normalized_data,"created_at":row.created_at})
-}
+**Completion conditions:**
 
-#[cfg(test)]
-mod tests {
-    use super::{is_valid_status, verification_projection};
-    use serde_json::json;
+- Users can trace one request from Drift through Reconciliation, Plan, Approval, Task, Job, Operation Run, Observation, and final state.
+- Current and stale evidence are clearly distinguishable, including Apply-not-started, read-back-pending, external-outcome-unknown, observed-state-mismatch, and stale source / approval evidence.
+- Approval displays approver Principal, exact digest / Preview revision, expiry, invalidation reason, and the server's `currently_valid` result. Approval API revalidates the requester / approver separation and all source / policy bindings.
+- Conflict, unsupported, verification-pending, cancelled, failed, and Indeterminate states have distinct explanations. Indeterminate does not offer a replay action.
+- API list / detail reads preserve Tenant and Resource-scoped Policy boundaries. List pagination and status / Resource filters are covered by focused tests.
+- Audit / Outbox records are projected from the same Tenant-scoped Reconciliation aggregate and expose event key, attempts, lease generation, delivery timestamp, error, and consumer receipts. Existing transactions and consumers are reused.
+- Reloading the UI reads the durable state and cannot duplicate transitions, approvals, Tasks, Jobs, or event receipts.
+- UI cannot submit arbitrary command or mutation payloads.
 
-    #[test]
-    fn accepts_every_persisted_reconciliation_state() {
-        for status in [
-            "pending",
-            "processing",
-            "plan_ready",
-            "awaiting_approval",
-            "ready_to_execute",
-            "executing",
-            "verification_pending",
-            "converged",
-            "conflict",
-            "unsupported",
-            "cancelled",
-            "failed",
-            "indeterminate",
-            "superseded",
-        ] {
-            assert!(is_valid_status(status), "state {status} must be filterable");
-        }
-        assert!(!is_valid_status("unknown"));
-    }
+**Test approach:** API permission and Tenant-isolation tests. Frontend state / component tests. List pagination and filters. Stale / expired Approval display and API refusal. Indeterminate / verification-pending / mismatch states. Audit / Outbox projection and receipt visibility. Existing migration / domain tests continue to own the transactional rollback, unique Event Key, and idempotent consumer behavior. Verify no client-provided state can bypass server-side validation.
 
-    #[test]
-    fn distinguishes_apply_pending_readback_indeterminate_and_stale_evidence() {
-        assert_eq!(
-            verification_projection("ready_to_execute", None, &json!({})).0,
-            "not_started"
-        );
-        assert_eq!(
-            verification_projection("verification_pending", None, &json!({})).0,
-            "waiting_for_readback"
-        );
-        assert_eq!(
-            verification_projection("indeterminate", None, &json!({})).0,
-            "external_outcome_unknown"
-        );
-        assert_eq!(
-            verification_projection(
-                "conflict",
-                None,
-                &json!({"verification":{"reason":"fresh_observation_does_not_match_desired_state"}})
-            )
-            .0,
-            "observed_state_mismatch"
-        );
-        assert_eq!(
-            verification_projection(
-                "conflict",
-                None,
-                &json!({"reason_code":"desired_state_changed_at_commit"})
-            )
-            .0,
-            "stale_desired_state"
-        );
-        assert_eq!(
-            verification_projection(
-                "conflict",
-                None,
-                &json!({"reason_code":"observation_changed_at_commit"})
-            )
-            .0,
-            "stale_observation"
-        );
-        assert_eq!(
-            verification_projection(
-                "conflict",
-                None,
-                &json!({"reason_code":"authorization_changed_at_commit"})
-            )
-            .0,
-            "stale_authorization"
-        );
-        assert_eq!(
-            verification_projection("converged", None, &json!({})).0,
-            "converged"
-        );
-    }
-}
+**Implementation status (2026-12-24):** Implementation is complete on `codex/phase3-3-g-reconciliation-ui`, created from the latest `main` merge `a938b5e7c273c6176b281e699dc7e16406d82380`. The API exposes GET `/api/v1/reconciliations` with `limit`, `offset`, `resource_id`, and `status`, plus GET `/api/v1/reconciliations/{id}`. The read model enforces Tenant filters and `discovery:read` per Resource before pagination, and applies separate `operations:read`, `workplans:read`, `jobs:read`, and Resource-scoped `audit:read` checks to related detail. The Svelte view shows the lifecycle and uses existing Drift, Plan, Approval, WorkPlan, Job, and supported Resolution endpoints. State transitions / Audit / Outbox remain database-trigger-owned. No new mutation action, message broker, Outbox consumer, or event-write path is added. `cargo fmt --all -- --check`, `cargo check --locked`, `cargo test --locked` (81 passed, 114 ignored), `cargo clippy --all-targets --locked -- -D warnings`, frontend Node tests (2 files passed), and `pnpm build` passed. The focused disposable PostgreSQL 18 integration test `reconciliation_views_enforce_tenant_and_resource_policy_and_offset_pagination` passed. The default Rust suite's 114 ignored tests retain their existing PostgreSQL / multi-process / network namespace requirements. The frontend build reports two pre-existing accessibility warnings in the Plan and Map Group dialogs in `App.svelte`.
+
+**Known G limits:** The current API exposes the latest persisted Outbox lease / delivery / receipt state. It does not create a dedicated Reconciliation consumer, and delivery is not implied by visibility in the UI. The existing app has a Plan detail screen, so G links to it where the user has `operations:read`. The repository does not yet contain a separate WorkPlan / Task detail route inside the main Svelte app. Human cancellation is available through the existing one-Task WorkPlan cancellation path before Job enqueue. There is no generic direct Reconciliation cancellation endpoint for a Plan that has not yet been bound to a WorkPlan Task. These are explicit API / application limits for H review.
+
+### 3.3-H — Integration, Multiple-Core, and Recovery Verification
+
+**Dependencies:** 3.3-A through 3.3-G.
+
+**Scope:** Verify the full single-Resource MTU workflow under duplicate requests, multiple Workers, multiple Core processes, process stops, lease loss, stale evidence, Desired State changes, Authorization revocation, Outbox redelivery, and recovery. Record the exact tested boundary and remaining limitations. Do not expand Resource count or mutation action scope.
+
+**Completion conditions:**
+
+- The end-to-end workflow passes from explicit Drift `plan` decision to persisted convergence evidence.
+- No duplicate active Reconciliation, Plan, Task, Job, or Device Agent command is created.
+- All claim / execution state transitions remain fenced across two or more Core processes.
+- Every crash point resumes safely or remains in a visible conflict / Indeterminate state.
+- Desired State changes cannot reuse old Plan Approval.
+- Apply success followed by unavailable Observation never repeats Apply.
+- Unknown Agent outcomes retain Resource ownership until human Resolution.
+- Release Gate status and both default-off settings are unchanged.
+
+**Test approach:** Disposable PostgreSQL migrations and integration suite. Independent-Core process tests. Isolated Device Agent namespace tests using dummy interfaces only. Fault injection around every transaction boundary between request claim, Plan creation, Preview, Approval, Task / Job creation, Apply, Verify / Rollback, Observation persistence, convergence, and Outbox delivery. Include clock / lease-boundary tests using database time. No production database, host interface, or physical device.
+
+**Remaining verification:** H must exercise the complete UI/API lifecycle while separate Core processes claim / project the same durable state. It must verify Event Key deduplication and receipt replay, expired Outbox and verification leases, concurrent detail reads during state transitions, server-side stale Approval refusal, Job Indeterminate Resolution, process interruption around Apply / Verify / read-back, and that no read-back retry creates a second mutation. It must also verify UI behavior with denied related-resource permissions, expired / invalidated approvals, missing or delayed Outbox receipts, and stale browser data. A dedicated Reconciliation consumer should be designed only if a concrete consumer use case is identified. Do not add one merely to display Outbox events.
+
+## 7. Dependency order and parallelism
+
+```text
+3.3-A Domain Model
+       |
+3.3-B Request Intake / Worker
+       |
+3.3-C Typed Drift-to-Plan mapping
+       |
+3.3-D Preview / Digest / Approval
+       |
+3.3-E WorkPlan / Job / MTU Handler  <--- merged in PR #22
+       |
+3.3-F Fresh Observation / Convergence
+       |
+3.3-G UI completion
+       |
+3.3-H End-to-end / multi-Core verification
+```
+
+The Audit / Outbox transaction contract begins in 3.3-A and 3.3-B. PR #22 merged E and the F read-back / Convergence implementation. G consumes the full durable state model and H verifies it across multiple Core processes and interruption boundaries.
+
+3.3-A through 3.3-F are merged. The earlier PR #16–#21 increments provide the shared evidence model, atomic request intake, typed MTU Plan, Preview / Digest / Approval, and their PostgreSQL recovery coverage. PR #22 adds the explicit WorkPlan Task / Job handoff and the post-Apply Discovery read-back worker. Its documented disposable PostgreSQL suite validates the durable handoffs, recovery, and convergence bookkeeping with isolated test contracts. It does not constitute evidence of a production Device Agent mutation on physical network hardware. Preserve both default-off mutation gates.
+
+## 8. PR #14 dependency and integration requirements
+
+### 8.1 Features merged through PR #14
+
+The following capabilities required by 3.3-E were merged into `main` through PR #14 (`37b4ff6`) and are included in the Phase 3.3-A base revision:
+
+- `src/job_handlers/mutations.rs` and the registered `resource.interface.mtu.set` WorkPlan Job Handler.
+- `src/device_agent.rs` and the Device Agent process / command protocol.
+- Migration `0024_operation_device_commands.sql` and the corresponding migration runner module.
+- Linux Native MTU mutation implementation and the Device Agent command ledger / identity / epoch / generation checks.
+- Real-Agent, temporary namespace, and two-Core verification harnesses related to this Handler.
+
+The latest `origin/main` contains the foundational Operations, WorkPlan, Job, Outbox, atomic Job-to-Operations handoff, MTU Handler, and Device Agent implementation used by this design. The Handler and Agent remain an execution dependency for 3.3-E. They are not a dependency for 3.3-A or 3.3-B.
+
+### 8.2 Merged E integration contract
+
+The following contract is implemented in PR #22 and remains a regression boundary for G and H:
+
+1. Migration 0024 and the `operation_device_commands` contract remain compatible with later migrations and Up / Down / re-Up coverage.
+2. The MTU Handler remains exactly one Resource, one Linux interface, and one MTU action, with typed payload validation and no arbitrary command surface.
+3. The Job payload contains only `operation_plan_id` and `plan_digest`. The trusted binding carries the Reconciliation, Desired State, Authorization, Interface, Preview, and Approval identity.
+4. Handler registration and Adapter mutation execution remain independently gated and exact-value opt-in.
+5. NonReplayable recovery, Agent identity / epoch / generation fencing, Resource execution ownership, and human Indeterminate Resolution are preserved.
+6. Post-Apply Verify and Recovery may schedule fresh Discovery read-back, but cannot repeat Apply after read-back failure or a lost Worker lease.
+
+The E Task binding and F verification worker provide the Reconciliation-specific fencing and persisted post-Apply Observation above the earlier PR #14 Handler / Agent contract. This document records the merged implementation and does not propose changing PR #14 history.
+
+## 9. Production Mutation Release Gate remains separate
+
+The production Mutation Release Gate remains **Blocked** regardless of Phase 3.3 implementation progress or PR #14 merge status.
+
+Both production settings must remain exact-value opt-ins and default-off:
+
+- `MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS`
+- `MARRON_ENABLE_DEVICE_AGENT_MUTATIONS`
+
+Phase 3.3 must not enable either setting in production, change their defaults, or imply permission to deploy mutation. Isolated automated tests may opt in only inside their disposable test process and temporary namespace, against disposable PostgreSQL and dummy interfaces.
+
+The D.2-D Release Gate work remains an independent workstream. Outstanding Agent ledger recovery procedures, remaining interruption boundaries, Operations / Maintenance recovery cases, sustained infrastructure stress, backup / restore evidence, external-writer threat model, and explicit scope decisions remain governed by the D.2 release verification records. Phase 3.3 must consume the safety guarantees already implemented and must not relax them to make integration easier.
+
+## 10. Phase 3.3 completion criteria
+
+Phase 3.3 is complete when all of the following have passing implementation and test evidence:
+
+1. One explicit `plan` decision creates one durable, tenant-scoped request with immutable source provenance.
+2. Duplicate decisions, Worker restarts, lease loss, and multiple Core processes cannot create duplicate active Reconciliations or duplicate execution chains.
+3. Only one allow-listed, single-Resource MTU Drift mapping can create an Operations Plan.
+4. Plan generation and Approval bind to the exact Desired State version, Observation / Snapshot, Drift values, Authorization fingerprint, Preview revision, and Plan Digest.
+5. Expired or stale Preview / Approval cannot be used. A Desired State revision change always invalidates the previous Approval, even if the MTU value is unchanged.
+6. Every Apply requires explicit human Approval by a Principal different from the requester.
+7. WorkPlan Task, Job, Operations, and Device Agent remain the only execution chain. There is no second mutation engine.
+8. Agent interruption and uncertain external outcomes preserve NonReplayable / Indeterminate recovery and Resource ownership.
+9. Successful execution is followed by a new authorized, persisted Observation / Snapshot. Only a fresh matching Observation marks the current Desired State revision converged.
+10. Observation failure after a known successful Apply retries only read-back. It never replays Apply.
+11. Desired State changes during execution cannot make the old workflow appear converged or permit stale Approval reuse.
+12. Audit, Outbox, API, and UI expose an idempotent history from request through final resolution.
+13. Migration Up / Down / re-Up, service / API tests, multi-Core request races, process-stop tests, and isolated real-Agent namespace tests pass without using production infrastructure.
+14. The production Mutation Release Gate remains Blocked and both production mutation settings remain default-off.
+
+## 11. Deferred roadmap
+
+After the initial single-Resource MTU workflow is stable, consider the following work in separate design and release decisions:
+
+1. Broader typed mutation actions and additional Adapter contracts.
+2. Multiple Resources and partial Apply / Rollback semantics.
+3. Shared cross-domain coordination and broader Core HA guarantees.
+4. IPAM Provider service boundary and external synchronization.
+5. Internal Plugin / Extension lifecycle and isolated runtime.
+6. Jam durable runtime and authenticated P2P.
+7. Supported Core / database HA and Limited Autonomous operations.
+
+None of these items is part of the initial Phase 3.3 implementation scope.
+
+## 12. References
+
+- [Phase 3.3-C Typed MTU Operations Plan Mapping](./phase3-3-c-typed-mtu-plan.md)
+- [Phase 3.3-D Preview, Digest, Approval, and Invalidation](./phase3-3-d-preview-approval.md)
+- [Phase 3.1 Job / Worker / Event Foundation](./phase3-execution-foundation.md)
+- [Phase 3.2 WorkPlan / Maintenance / Protection Design](./phase3-workplan-maintenance.md)
+- [Phase 3.2-D.2-D First Mutating Job Handler](./phase3-2-d2-d-first-mutating-job-handler.md)
+- [D.2 Release Gate Verification](./phase3-2-d2-release-gate-verification.md)
+- [Device Agent unresolved-command handover](./phase3-2-d2-device-agent-unresolved-command-handover.md)
+- [Atomic Job to Operations Ownership Handoff](./phase3-2-d2-c-atomic-job-operations-handoff.md)
+- [IPAM Provider and External Synchronization Design](./ipam-provider.md)
+- [Plugin System Design](../plugin-system.md)
+- [Core HA and Jam P2P Design](./core-ha-and-jam-p2p.md)
