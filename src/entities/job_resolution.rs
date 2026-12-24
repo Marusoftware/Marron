@@ -7,7 +7,7 @@ pub struct Model {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub job_id: Uuid,
-    pub actor_principal_id: Uuid,
+    pub actor_principal_id: Option<Uuid>,
     pub decision: String,
     pub rationale: String,
     pub evidence: Json,

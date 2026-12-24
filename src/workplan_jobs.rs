@@ -36,6 +36,7 @@ pub enum WorkPlanJobError {
     PermissionDenied,
     Database(DbErr),
     Job(jobs::JobsError),
+    Reconciliation(crate::reconciliation_execution::ReconciliationExecutionError),
 }
 
 impl std::fmt::Display for WorkPlanJobError {
@@ -46,6 +47,9 @@ impl std::fmt::Display for WorkPlanJobError {
             Self::PermissionDenied => formatter.write_str("Policy denied this Job operation"),
             Self::Database(error) => write!(formatter, "database operation failed: {error}"),
             Self::Job(error) => write!(formatter, "Job operation failed: {error}"),
+            Self::Reconciliation(error) => {
+                write!(formatter, "Reconciliation execution failed: {error}")
+            }
         }
     }
 }
@@ -61,6 +65,12 @@ impl From<DbErr> for WorkPlanJobError {
 impl From<jobs::JobsError> for WorkPlanJobError {
     fn from(error: jobs::JobsError) -> Self {
         Self::Job(error)
+    }
+}
+
+impl From<crate::reconciliation_execution::ReconciliationExecutionError> for WorkPlanJobError {
+    fn from(error: crate::reconciliation_execution::ReconciliationExecutionError) -> Self {
+        Self::Reconciliation(error)
     }
 }
 
@@ -108,7 +118,7 @@ pub struct TaskJobEvent {
 #[derive(Clone, Debug, Serialize, FromQueryResult)]
 pub struct TaskJobResolution {
     pub id: Uuid,
-    pub actor_principal_id: Uuid,
+    pub actor_principal_id: Option<Uuid>,
     pub decision: String,
     pub rationale: String,
     pub evidence: JsonValue,
@@ -413,6 +423,19 @@ pub async fn enqueue_task_job(
     }
 
     let is_retry = matches!(task.status.as_str(), "failed" | "cancelled");
+    if is_retry {
+        let reconciliation_bound: Option<Exists> = fetch_one(
+            &transaction,
+            "SELECT EXISTS(SELECT 1 FROM reconciliation_work_plan_task_bindings WHERE tenant_id=$1 AND task_id=$2) AS exists",
+            vec![context.tenant_id.into(), task_id.into()],
+        )
+        .await?;
+        if reconciliation_bound.is_some_and(|row| row.exists) {
+            return Err(WorkPlanJobError::Conflict(
+                "a terminal Reconciliation Job requires a new Preview and Approval before another execution",
+            ));
+        }
+    }
     if retry != is_retry {
         return Err(WorkPlanJobError::Conflict(if retry {
             "only a known failed or cancelled Task execution can be retried"
@@ -529,6 +552,16 @@ pub async fn enqueue_task_job(
         vec![context.tenant_id.into(), task.work_plan_id.into(), task_id.into(), job.job.id.into(), execution_number.into(), context.principal_id.into()],
     )
     .await?;
+    crate::reconciliation_execution::mark_job_enqueued_in(
+        &transaction,
+        context.tenant_id,
+        task.work_plan_id,
+        task_id,
+        job.job.id,
+        context.principal_id,
+    )
+    .await
+    .map_err(WorkPlanJobError::Reconciliation)?;
     let update = execute(
         &transaction,
         "UPDATE work_plan_tasks SET status='running',result_summary=NULL,result='{}'::jsonb,version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2 AND status='pending'",
@@ -709,6 +742,20 @@ pub(crate) async fn project_job_event(
     )
     .await?
     .ok_or(WorkPlanJobError::NotFound)?;
+    crate::reconciliation_execution::project_job_event_in(
+        &transaction,
+        crate::reconciliation_execution::JobEventProjection {
+            tenant_id: event.tenant_id,
+            task_id: link.task_id,
+            job_id: event.aggregate_id,
+            requested_by_principal_id: link.requested_by_principal_id,
+            job_status: &job.status,
+            event_type: &event.event_type,
+            event_payload: &event.payload,
+        },
+    )
+    .await
+    .map_err(WorkPlanJobError::Reconciliation)?;
     let task_status = match job.status.as_str() {
         "queued" | "retry_waiting" | "running" => "running",
         "succeeded" => "succeeded",

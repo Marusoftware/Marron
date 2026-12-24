@@ -35,6 +35,7 @@ mod protection;
 mod racks;
 #[allow(dead_code)]
 mod reconciliation;
+mod reconciliation_execution;
 #[cfg(test)]
 mod reconciliation_integration_tests;
 mod reconciliation_plan;

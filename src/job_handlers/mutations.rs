@@ -4,6 +4,7 @@
 //! delegated to the approved Operations Plan and the enrolled Device Agent.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sea_orm::{DatabaseConnection, FromQueryResult};
@@ -75,6 +76,51 @@ struct ValidatedMtuPlan {
     input: MtuTaskInput,
     interface: String,
     mtu: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum MtuCancellationBoundary {
+    BeforeResourceReservation,
+    BeforeOperationsHandoff,
+    AfterApply,
+    BeforeRollback,
+}
+
+fn should_honor_cancellation(
+    boundary: MtuCancellationBoundary,
+    cancellation_requested: bool,
+) -> bool {
+    match boundary {
+        MtuCancellationBoundary::BeforeResourceReservation
+        | MtuCancellationBoundary::BeforeOperationsHandoff => cancellation_requested,
+        MtuCancellationBoundary::AfterApply | MtuCancellationBoundary::BeforeRollback => false,
+    }
+}
+
+async fn persist_verification_pending_with_retry(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    task_id: Uuid,
+    runs: crate::reconciliation_execution::SuccessfulOperationRuns,
+) -> Result<(), crate::reconciliation_execution::ReconciliationExecutionError> {
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match crate::reconciliation_execution::mark_verification_pending(
+            db, tenant_id, task_id, runs,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last_error.expect("three persistence attempts always retain the last error"))
 }
 
 fn failed(code: &'static str, message: &'static str) -> JobHandlerError {
@@ -378,7 +424,10 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
         )
         .await?;
 
-        if context.is_cancelled() {
+        if should_honor_cancellation(
+            MtuCancellationBoundary::BeforeResourceReservation,
+            context.is_cancelled(),
+        ) {
             return Err(JobHandlerError::Cancelled {
                 reason: "MTU operation was cancelled before Resource reservation".into(),
             });
@@ -392,7 +441,10 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
             .await
             .map_err(map_jobs_error)?;
 
-        if context.is_cancelled() {
+        if should_honor_cancellation(
+            MtuCancellationBoundary::BeforeOperationsHandoff,
+            context.is_cancelled(),
+        ) {
             return Err(JobHandlerError::Cancelled {
                 reason: "MTU operation was cancelled before Operations handoff".into(),
             });
@@ -423,11 +475,8 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
             ));
         }
 
-        if context.is_cancelled() {
-            return Err(JobHandlerError::Cancelled {
-                reason: "MTU operation was cancelled after Apply and before Verify".into(),
-            });
-        }
+        // Once Apply succeeded, cancellation cannot end this handler. The
+        // verified state or a confirmed Rollback must be established first.
         context
             .ensure_lease_current()
             .await
@@ -443,6 +492,25 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
         .map_err(map_operations_error)?;
 
         if verified.run.status == "succeeded" {
+            persist_verification_pending_with_retry(
+                &self.db,
+                context.lease().tenant_id,
+                binding.task_id,
+                crate::reconciliation_execution::SuccessfulOperationRuns {
+                    job_id: context.lease().job_id,
+                    job_attempt_number: context.lease().attempt_number,
+                    job_generation: context.lease().generation,
+                    apply_run_id: applied.run.id,
+                    verify_run_id: verified.run.id,
+                },
+            )
+            .await
+            .map_err(|_| {
+                failed(
+                    "mtu_readback_schedule_failed",
+                    "MTU Apply and Operations Verify succeeded, but durable Discovery read-back could not be scheduled",
+                )
+            })?;
             let result = json!({
                 "operation": MUTATION_KIND,
                 "operation_plan_id": plan.input.operation_plan_id,
@@ -452,8 +520,9 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
                 "resource_id": resource_id,
                 "interface": plan.interface,
                 "mtu": plan.mtu,
-                "outcome": "verified",
-                "desired_state_verified": true
+                "outcome": "apply_verified_readback_pending",
+                "desired_state_verified": false,
+                "readback_required": true
             });
             return Ok(result);
         }
@@ -462,11 +531,8 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
         // Plan's saved pre-change backup and the same Job-to-Operations
         // handoff to compensate. Any Rollback error stays Indeterminate via
         // the normal NonReplayable Job / Operations recovery rules.
-        if context.is_cancelled() {
-            return Err(JobHandlerError::Cancelled {
-                reason: "MTU operation was cancelled after Verify failed".into(),
-            });
-        }
+        // Cancellation after Apply still requires the approved compensating
+        // Rollback when Verify reports a known mismatch.
         context
             .ensure_lease_current()
             .await
@@ -496,5 +562,34 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
                 false,
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MtuCancellationBoundary, should_honor_cancellation};
+
+    #[test]
+    fn mtu_cancellation_is_only_honored_before_resource_reservation_or_handoff() {
+        assert!(should_honor_cancellation(
+            MtuCancellationBoundary::BeforeResourceReservation,
+            true
+        ));
+        assert!(should_honor_cancellation(
+            MtuCancellationBoundary::BeforeOperationsHandoff,
+            true
+        ));
+        assert!(!should_honor_cancellation(
+            MtuCancellationBoundary::AfterApply,
+            true
+        ));
+        assert!(!should_honor_cancellation(
+            MtuCancellationBoundary::BeforeRollback,
+            true
+        ));
+        assert!(!should_honor_cancellation(
+            MtuCancellationBoundary::BeforeOperationsHandoff,
+            false
+        ));
     }
 }

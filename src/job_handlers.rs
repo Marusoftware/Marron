@@ -4,7 +4,7 @@
 //! handlers enter the shared Operations workflow so Job leases, Resource
 //! ownership, approvals, Device Agent fencing, and Recovery retain one path.
 
-mod mutations;
+pub(crate) mod mutations;
 
 use std::collections::BTreeMap;
 

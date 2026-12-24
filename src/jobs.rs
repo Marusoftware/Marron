@@ -431,6 +431,321 @@ pub async fn list_job_attempts(
     .await?)
 }
 
+#[derive(FromQueryResult)]
+struct VerifiedOperationRecoveryCandidate {
+    tenant_id: Uuid,
+    job_id: Uuid,
+    attempt_number: i16,
+    generation: i64,
+    lease_owner: Uuid,
+    task_id: Uuid,
+    work_plan_id: Uuid,
+    resource_id: Uuid,
+    operation_plan_id: Uuid,
+    plan_digest: String,
+    preview_id: Uuid,
+    preview_revision: i64,
+    interface_name: String,
+}
+
+#[derive(FromQueryResult)]
+struct VerifiedOperationRecoveryPlan {
+    operation: String,
+    status: String,
+    plan_digest: Option<String>,
+    preview_id: Option<Uuid>,
+    preview_revision: i64,
+}
+
+#[derive(FromQueryResult)]
+struct VerifiedOperationRecoveryRuns {
+    apply_count: i64,
+    apply_run_id: Option<Uuid>,
+    verify_count: i64,
+    verify_run_id: Option<Uuid>,
+    unexpected_run_count: i64,
+}
+
+#[derive(FromQueryResult)]
+struct VerifiedOperationRecoveryOwner {
+    owner_kind: String,
+    resource_id: Uuid,
+    work_plan_id: Option<Uuid>,
+    task_id: Option<Uuid>,
+    job_attempt_number: Option<i16>,
+    job_generation: Option<i64>,
+    job_lease_owner: Option<Uuid>,
+    state: String,
+}
+
+/// Recover a non-replayable Phase 3.3-E Job only when the persisted Operation
+/// Runs prove that the exact current Attempt completed both Apply and Verify.
+/// The immutable Job Attempt remains historical evidence of the lost lease.
+/// The append-only Job resolution and outbox record the database-backed
+/// recovery decision, and the normal WorkPlan projection schedules read-back.
+pub(crate) async fn recover_verified_workplan_job_once(
+    db: &DatabaseConnection,
+) -> Result<bool, JobsError> {
+    let tx = db.begin().await?;
+    let candidate: Option<VerifiedOperationRecoveryCandidate> = fetch_one(
+        &tx,
+        "SELECT job.tenant_id,job.id AS job_id,job.attempts AS attempt_number,job.generation, \
+                attempt.lease_owner,binding.task_id,binding.work_plan_id,binding.resource_id, \
+                binding.operation_plan_id,binding.plan_digest,binding.preview_id,binding.preview_revision, \
+                binding.interface_name \
+         FROM jobs job \
+         JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id \
+           AND attempt.attempt_number=job.attempts AND attempt.generation=job.generation \
+           AND attempt.status IN ('indeterminate','lease_lost') AND attempt.external_started_at IS NOT NULL \
+         JOIN work_plan_task_jobs link ON link.tenant_id=job.tenant_id AND link.job_id=job.id \
+         JOIN reconciliation_work_plan_task_bindings binding ON binding.tenant_id=link.tenant_id \
+           AND binding.work_plan_id=link.work_plan_id AND binding.task_id=link.task_id \
+         JOIN resource_reconciliations reconciliation ON reconciliation.tenant_id=binding.tenant_id \
+           AND reconciliation.id=binding.reconciliation_id AND reconciliation.job_id=job.id \
+         JOIN work_plans work_plan ON work_plan.tenant_id=link.tenant_id AND work_plan.id=link.work_plan_id \
+         JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id \
+           AND task.id=link.task_id \
+         WHERE job.status='indeterminate' AND job.kind='resource.interface.mtu.set' \
+           AND job.retry_safety='non_replayable' \
+           AND reconciliation.status IN ('executing','indeterminate','verification_pending') \
+           AND work_plan.status IN ('in_progress','verification') \
+           AND task.status IN ('running','indeterminate') \
+           AND task.task_type='automated' AND task.task_kind='resource.interface.mtu.set' \
+         ORDER BY job.updated_at,job.id \
+         LIMIT 1 FOR UPDATE OF job,attempt SKIP LOCKED",
+        vec![],
+    )
+    .await?;
+    let Some(candidate) = candidate else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+
+    // Match the ordinary Job-resolution lock order before inspecting the
+    // linked Plan, Task and Resource execution ownership.
+    let work_plan_locked: Option<RowId> = fetch_one(
+        &tx,
+        "SELECT id FROM work_plans WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![candidate.tenant_id.into(), candidate.work_plan_id.into()],
+    )
+    .await?;
+    let task_locked: Option<RowId> = fetch_one(
+        &tx,
+        "SELECT id FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND id=$3 FOR UPDATE",
+        vec![candidate.tenant_id.into(), candidate.work_plan_id.into(), candidate.task_id.into()],
+    )
+    .await?;
+    let Some(_work_plan_locked) = work_plan_locked else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let Some(_task_locked) = task_locked else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+
+    let plan: Option<VerifiedOperationRecoveryPlan> = fetch_one(
+        &tx,
+        "SELECT operation,status,plan_digest,preview_id,preview_revision FROM operation_plans \
+         WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        vec![
+            candidate.tenant_id.into(),
+            candidate.operation_plan_id.into(),
+        ],
+    )
+    .await?;
+    let Some(plan) = plan else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    if plan.operation != "configure-interface"
+        || plan.status != "verified"
+        || plan.plan_digest.as_deref() != Some(candidate.plan_digest.as_str())
+        || plan.preview_id != Some(candidate.preview_id)
+        || plan.preview_revision != candidate.preview_revision
+    {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let plan_resources: Vec<JobResolutionResource> = fetch_all(
+        &tx,
+        "SELECT resource_id FROM operation_plan_resources WHERE tenant_id=$1 AND plan_id=$2 ORDER BY resource_id FOR UPDATE",
+        vec![candidate.tenant_id.into(), candidate.operation_plan_id.into()],
+    )
+    .await?;
+    if plan_resources.len() != 1 || plan_resources[0].resource_id != candidate.resource_id {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let runs: Option<VerifiedOperationRecoveryRuns> = fetch_one(
+        &tx,
+        "SELECT \
+           count(*) FILTER (WHERE plan_id=$2 AND phase='apply' AND status='succeeded' AND external_started_at IS NOT NULL)::bigint AS apply_count, \
+           (array_agg(id) FILTER (WHERE plan_id=$2 AND phase='apply' AND status='succeeded' AND external_started_at IS NOT NULL))[1] AS apply_run_id, \
+           count(*) FILTER (WHERE plan_id=$2 AND phase='verify' AND status='succeeded' AND external_started_at IS NOT NULL)::bigint AS verify_count, \
+           (array_agg(id) FILTER (WHERE plan_id=$2 AND phase='verify' AND status='succeeded' AND external_started_at IS NOT NULL))[1] AS verify_run_id, \
+           count(*) FILTER (WHERE plan_id<>$2 OR phase NOT IN ('apply','verify') OR status<>'succeeded' \
+             OR external_started_at IS NULL OR phase='rollback')::bigint AS unexpected_run_count \
+         FROM operation_runs WHERE tenant_id=$1 AND job_id=$3 \
+           AND job_attempt_number=$4 AND job_generation=$5 AND execution_origin='job'",
+        vec![
+            candidate.tenant_id.into(),
+            candidate.operation_plan_id.into(),
+            candidate.job_id.into(),
+            candidate.attempt_number.into(),
+            candidate.generation.into(),
+        ],
+    )
+    .await?;
+    let Some(runs) = runs else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    if runs.apply_count != 1 || runs.verify_count != 1 || runs.unexpected_run_count != 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let (Some(apply_run_id), Some(verify_run_id)) = (runs.apply_run_id, runs.verify_run_id) else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+
+    let owners: Vec<VerifiedOperationRecoveryOwner> = fetch_all(
+        &tx,
+        "SELECT owner_kind,resource_id,work_plan_id,task_id,job_attempt_number,job_generation,job_lease_owner,state \
+         FROM resource_execution_ownerships WHERE tenant_id=$1 AND job_id=$2 \
+           AND (owner_kind='job' OR owner_kind='operation') ORDER BY resource_id FOR UPDATE",
+        vec![candidate.tenant_id.into(), candidate.job_id.into()],
+    )
+    .await?;
+    if owners.len() != 1
+        || owners[0].owner_kind != "job"
+        || owners[0].resource_id != candidate.resource_id
+        || owners[0].work_plan_id != Some(candidate.work_plan_id)
+        || owners[0].task_id != Some(candidate.task_id)
+        || owners[0].job_attempt_number != Some(candidate.attempt_number)
+        || owners[0].job_generation != Some(candidate.generation)
+        || owners[0].job_lease_owner != Some(candidate.lease_owner)
+        || owners[0].state != "indeterminate"
+    {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let evidence = json!({
+        "recovery":"operation_runs_verified",
+        "job_id":candidate.job_id,
+        "attempt_number":candidate.attempt_number,
+        "generation":candidate.generation,
+        "operation_plan_id":candidate.operation_plan_id,
+        "plan_digest":candidate.plan_digest,
+        "apply_run_id":apply_run_id,
+        "verify_run_id":verify_run_id,
+        "resource_id":candidate.resource_id,
+        "interface":candidate.interface_name,
+        "resource_ownership_released_after_apply_verify":true
+    });
+    let result = json!({
+        "operation":"resource.interface.mtu.set",
+        "operation_plan_id":candidate.operation_plan_id,
+        "plan_digest":candidate.plan_digest,
+        "apply_run_id":apply_run_id,
+        "verify_run_id":verify_run_id,
+        "resource_id":candidate.resource_id,
+        "interface":candidate.interface_name,
+        "outcome":"apply_verified_readback_pending",
+        "desired_state_verified":false,
+        "readback_required":true,
+        "recovered_from_operation_runs":true
+    });
+    let resolution_id = Uuid::new_v4();
+    execute(
+        &tx,
+        "INSERT INTO job_resolutions (id,tenant_id,job_id,actor_principal_id,decision,rationale,evidence,duplicate_side_effect_risk_acknowledged) \
+         VALUES ($1,$2,$3,NULL,'operation_runs_verified',$4,$5,false)",
+        vec![
+            resolution_id.into(),
+            candidate.tenant_id.into(),
+            candidate.job_id.into(),
+            "Both immutable Operation Runs prove successful Apply and Verify for the fenced non-replayable Job Attempt. Fresh Discovery read-back remains required.".into(),
+            evidence.clone().into(),
+        ],
+    )
+    .await?;
+    let attempt = execute(
+        &tx,
+        "UPDATE jobs SET status='succeeded',result=$3,lease_owner=NULL,lease_until=NULL, \
+                completed_at=clock_timestamp(),updated_at=clock_timestamp(),last_error_code=NULL,last_error_message=NULL \
+         WHERE tenant_id=$1 AND id=$2 AND status='indeterminate' AND attempts=$4 AND generation=$5",
+        vec![
+            candidate.tenant_id.into(),
+            candidate.job_id.into(),
+            result.clone().into(),
+            candidate.attempt_number.into(),
+            candidate.generation.into(),
+        ],
+    )
+    .await?;
+    if attempt.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let released_owner = execute(
+        &tx,
+        "DELETE FROM resource_execution_ownerships WHERE tenant_id=$1 AND resource_id=$2 \
+           AND owner_kind='job' AND job_id=$3 AND job_attempt_number=$4 AND job_generation=$5 \
+           AND job_lease_owner=$6 AND state='indeterminate'",
+        vec![
+            candidate.tenant_id.into(),
+            candidate.resource_id.into(),
+            candidate.job_id.into(),
+            candidate.attempt_number.into(),
+            candidate.generation.into(),
+            candidate.lease_owner.into(),
+        ],
+    )
+    .await?;
+    if released_owner.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    crate::auth::append_audit(
+        &tx,
+        candidate.tenant_id,
+        None,
+        Some(candidate.resource_id),
+        "job.recovered_from_verified_operation_runs",
+        json!({"job_id":candidate.job_id,"resolution_id":resolution_id,"evidence":evidence}),
+    )
+    .await?;
+    append_raw_job_event(
+        &tx,
+        candidate.tenant_id,
+        candidate.job_id,
+        &format!(
+            "job:{}:reconciled:operations-verified:{}",
+            candidate.job_id, candidate.generation
+        ),
+        "job.reconciled",
+        json!({
+            "job_id":candidate.job_id,
+            "resolution_id":resolution_id,
+            "decision":"operation_runs_verified",
+            "status":"succeeded",
+            "attempt_number":candidate.attempt_number,
+            "generation":candidate.generation,
+            "apply_run_id":apply_run_id,
+            "verify_run_id":verify_run_id,
+            "recovery_evidence":evidence
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Cancellation of queued work is immediate. Running handlers receive a
 /// cooperative cancellation signal on their next worker heartbeat; the lease
 /// remains held until the handler returns or expires.
@@ -2822,7 +3137,13 @@ pub(crate) async fn renew_job_lease_once(
            (SELECT count(DISTINCT owner.operation_run_id) FROM resource_execution_ownerships owner \
              WHERE owner.tenant_id=$1 AND owner.owner_kind='operation' AND owner.job_id=$2 \
                AND owner.job_lease_owner=$3 AND owner.job_generation=$4 \
-               AND owner.job_attempt_number=$5 AND owner.state='active') AS operation_run_count",
+               AND owner.job_attempt_number=$5 AND owner.state='active') AS operation_run_count, \
+           (SELECT count(*) FROM resource_execution_ownerships owner \
+             WHERE owner.tenant_id=$1 AND owner.job_id=$2 AND owner.job_lease_owner=$3 \
+               AND owner.job_generation=$4 AND owner.job_attempt_number=$5) AS all_owners, \
+           EXISTS (SELECT 1 FROM job_attempts attempt WHERE attempt.tenant_id=$1 AND attempt.job_id=$2 \
+             AND attempt.attempt_number=$5 AND attempt.lease_owner=$3 AND attempt.generation=$4 \
+             AND attempt.external_started_at IS NOT NULL) AS external_started",
         vec![
             lease.tenant_id.into(),
             lease.job_id.into(),
@@ -2833,7 +3154,16 @@ pub(crate) async fn renew_job_lease_once(
     )
     .await?;
     let resource_owner_state = resource_owner_state.ok_or(JobsError::LeaseLost)?;
-    if resource_owner_state.expected != resource_owner_state.current
+    // WorkPlan Jobs can be heartbeated between claim and atomic Resource
+    // reservation. An empty ownership set is safe only while no owner row or
+    // external-start marker exists. This lets pre-Apply cancellation reach
+    // the handler without weakening fencing after reservation or handoff.
+    let unreserved_before_external = resource_owner_state.expected > 0
+        && resource_owner_state.current == 0
+        && resource_owner_state.all_owners == 0
+        && !resource_owner_state.external_started;
+    if (!unreserved_before_external
+        && resource_owner_state.expected != resource_owner_state.current)
         || resource_owner_state.unexpected != 0
         || (resource_owner_state.operation_owned > 0
             && (resource_owner_state.operation_owned != resource_owner_state.expected
@@ -2891,7 +3221,12 @@ pub(crate) async fn renew_job_lease_once(
         ],
     )
     .await?;
-    if ownership_renewed.rows_affected() != resource_owner_state.expected as u64 {
+    let expected_ownership_renewals = if unreserved_before_external {
+        0
+    } else {
+        resource_owner_state.expected as u64
+    };
+    if ownership_renewed.rows_affected() != expected_ownership_renewals {
         transaction.rollback().await?;
         return Ok(None);
     }
@@ -2906,6 +3241,8 @@ struct ResourceOwnerState {
     unexpected: i64,
     operation_owned: i64,
     operation_run_count: i64,
+    all_owners: i64,
+    external_started: bool,
 }
 
 #[derive(FromQueryResult)]

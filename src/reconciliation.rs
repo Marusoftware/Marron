@@ -117,19 +117,21 @@ impl ReconciliationState {
             ),
             S::Executing => matches!(
                 self,
-                S::VerificationPending | S::Conflict | S::Failed | S::Indeterminate | S::Superseded
+                S::VerificationPending
+                    | S::Conflict
+                    | S::Failed
+                    | S::Indeterminate
+                    | S::Superseded
+                    | S::Cancelled
             ),
             S::VerificationPending => matches!(
                 self,
-                // Phase 3.3-A deliberately has no path to Converged. A later
-                // increment must persist and validate a fresh post-Apply
-                // Observation / Snapshot before enabling this transition.
-                S::Conflict | S::Failed | S::Indeterminate | S::Superseded
+                S::Converged | S::Conflict | S::Failed | S::Indeterminate | S::Superseded
             ),
             S::Indeterminate => {
                 matches!(
                     self,
-                    S::VerificationPending | S::Failed | S::Conflict | S::Superseded
+                    S::Executing | S::VerificationPending | S::Failed | S::Conflict | S::Superseded
                 )
             }
             S::Converged
@@ -726,8 +728,9 @@ mod tests {
         assert!(S::AwaitingApproval.allows_from(S::PlanReady));
         assert!(S::Indeterminate.allows_from(S::Executing));
         assert!(S::VerificationPending.allows_from(S::Indeterminate));
-        assert!(!S::Converged.allows_from(S::VerificationPending));
+        assert!(S::Converged.allows_from(S::VerificationPending));
         assert!(!S::Converged.allows_from(S::Executing));
+        assert!(S::Executing.allows_from(S::Indeterminate));
         assert!(!S::Executing.allows_from(S::Pending));
         assert!(!S::Converged.allows_from(S::Indeterminate));
         assert!(!S::Pending.allows_from(S::Converged));
