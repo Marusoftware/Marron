@@ -39,7 +39,6 @@ use crate::{
     relations::{self, CreateError as RelationCreateError, CreateRelation, UpdateRelation},
     resources::{self, CreateResource, UpdateResource},
     vault::CredentialVault,
-    workplans,
 };
 
 #[cfg(test)]
@@ -508,11 +507,6 @@ pub fn router_with_components_and_job_registry(
         .route(
             "/api/v1/drift/{drift_id}/decision",
             post(decide_resource_drift),
-        )
-        .route("/api/v1/reconciliations", get(list_reconciliations))
-        .route(
-            "/api/v1/reconciliations/{reconciliation_id}",
-            get(get_reconciliation),
         )
         .route(
             "/api/v1/reconciliations/{reconciliation_id}/plan",

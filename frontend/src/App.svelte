@@ -4,7 +4,6 @@
   import ReconciliationsView from './components/ReconciliationsView.svelte';
   import PhysicalPortView from './components/PhysicalPortView.svelte';
   import RackView from './components/RackView.svelte';
-  import ReconciliationView from './components/ReconciliationView.svelte';
   import StatCard from './components/StatCard.svelte';
   import StatusBadge from './components/StatusBadge.svelte';
   import { api, clearToken, getToken, optionalList, setToken } from './lib/api.js';
@@ -1357,8 +1356,6 @@
             {:else}<div class="empty-list"><p class="text-sm font-bold">保護中のResourceはありません</p><p class="mt-1 text-xs text-muted">作業開始時にこの画面から保護を設定できます。</p></div>{/if}
           </section>
         </div>
-      {:else if page === 'reconciliations'}
-        <ReconciliationView resources={graph.resources || []} initialResourceId={selectedResource?.id || ''} on:resource={selectReconciliationResource} on:plan={openReconciliationPlan} />
       {:else}
         {#if selectedResource}
           <section class="panel mt-5 p-5">
