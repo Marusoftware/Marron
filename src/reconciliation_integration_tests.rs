@@ -9,21 +9,30 @@ mod tests {
         time::Duration,
     };
 
+    use axum::{
+        Router,
+        body::Body,
+        http::{Method, Request, StatusCode, header},
+        response::Response,
+    };
     use chrono::Utc;
     use sea_orm::{
-        ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend,
+        ActiveModelTrait, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend,
         DatabaseConnection, EntityTrait, QueryFilter, Statement, TransactionTrait,
     };
     use sea_orm_migration::MigratorTrait;
     use serde_json::{Value, json};
+    use tower::ServiceExt;
     use uuid::Uuid;
 
     use crate::{
+        auth::{self, CreatePolicyRule},
         device_discovery::{DriftDecision, decide_drift, set_desired_state},
         entities::{
-            device_plan_request, discovery_authorization, reconciliation_state_transition,
-            resource_desired_state, resource_reconciliation,
+            device_plan_request, discovery_authorization, local_user, principal,
+            reconciliation_state_transition, resource_desired_state, resource_reconciliation,
         },
+        httpapi,
         migration::Migrator,
         reconciliation::{
             ReconciliationError, ReconciliationLinks, ReconciliationState as State,
@@ -77,6 +86,71 @@ mod tests {
         (url, schema, db)
     }
 
+    async fn session_for_principal(db: &DatabaseConnection, principal_id: Uuid) -> String {
+        let principal_model = principal::Entity::find_by_id(principal_id)
+            .one(db)
+            .await
+            .expect("load API-test Principal")
+            .expect("API-test Principal exists");
+        local_user::ActiveModel {
+            principal_id: sea_orm::Set(principal_id),
+            username: sea_orm::Set(format!("api-{}", Uuid::new_v4().simple())),
+            password_hash: sea_orm::Set("integration-test-session-only".into()),
+            disabled_at: sea_orm::Set(None),
+            created_at: sea_orm::Set(Utc::now()),
+        }
+        .insert(db)
+        .await
+        .expect("create API-test local user");
+        auth::issue_session(db, &principal_model)
+            .await
+            .expect("issue API-test session")
+            .access_token
+    }
+
+    async fn api_get(app: &Router, token: &str, uri: &str) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("build API-test GET request"),
+            )
+            .await
+            .expect("execute API-test GET request")
+    }
+
+    async fn api_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("read API-test response body");
+        serde_json::from_slice(&bytes).expect("decode API-test JSON response")
+    }
+
+    async fn grant_resource_policy(
+        db: &DatabaseConnection,
+        tenant_id: Uuid,
+        principal_id: Uuid,
+        resource_id: Uuid,
+        action: &str,
+        effect: &str,
+    ) {
+        auth::create_policy_rule(
+            db,
+            tenant_id,
+            CreatePolicyRule {
+                principal_id,
+                resource_id: Some(resource_id),
+                action: action.into(),
+                effect: effect.into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {effect} {action} for {resource_id}: {error}"));
+    }
+
     #[derive(Clone)]
     struct Fixture {
         tenant_id: Uuid,
@@ -109,10 +183,43 @@ mod tests {
         drift_status: &str,
         observation_age_seconds: i64,
     ) -> Fixture {
+        fixture_with_identity(
+            db,
+            with_request,
+            drift_status,
+            observation_age_seconds,
+            None,
+        )
+        .await
+    }
+
+    async fn fixture_in_same_tenant(
+        db: &DatabaseConnection,
+        identity: &Fixture,
+        with_request: bool,
+        drift_status: &str,
+    ) -> Fixture {
+        fixture_with_identity(
+            db,
+            with_request,
+            drift_status,
+            0,
+            Some((identity.tenant_id, identity.principal_id)),
+        )
+        .await
+    }
+
+    async fn fixture_with_identity(
+        db: &DatabaseConnection,
+        with_request: bool,
+        drift_status: &str,
+        observation_age_seconds: i64,
+        existing_identity: Option<(Uuid, Uuid)>,
+    ) -> Fixture {
         let now = Utc::now();
         let observed_at = now - chrono::Duration::seconds(observation_age_seconds);
-        let tenant_id = Uuid::new_v4();
-        let principal_id = Uuid::new_v4();
+        let (tenant_id, principal_id) =
+            existing_identity.unwrap_or_else(|| (Uuid::new_v4(), Uuid::new_v4()));
         let resource_id = Uuid::new_v4();
         let source_id = Uuid::new_v4();
         let authorization_id = Uuid::new_v4();
@@ -125,7 +232,7 @@ mod tests {
         let observed_value = json!(9000);
         let desired_value = json!(1500);
 
-        let values = [
+        let mut values = vec![
             (
                 "INSERT INTO tenants (id,slug,name) VALUES ($1,$2,'Phase 3.3-A integration')",
                 vec![
@@ -138,12 +245,21 @@ mod tests {
                 vec![principal_id.into(), tenant_id.into()],
             ),
             (
-                "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','reconcile-fixture')",
-                vec![resource_id.into(), tenant_id.into()],
+                "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server',$3)",
+                vec![
+                    resource_id.into(),
+                    tenant_id.into(),
+                    format!("reconcile-fixture-{}", resource_id.simple()).into(),
+                ],
             ),
             (
-                "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'reconcile-fixture','test',$3)",
-                vec![source_id.into(), tenant_id.into(), principal_id.into()],
+                "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,$3,'test',$4)",
+                vec![
+                    source_id.into(),
+                    tenant_id.into(),
+                    format!("reconcile-fixture-{}", source_id.simple()).into(),
+                    principal_id.into(),
+                ],
             ),
             (
                 "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'linux-native','[\"ssh\"]'::jsonb,'[\"network.read\",\"network.mtu.write\"]'::jsonb,'{\"host\":\"192.0.2.10\"}'::jsonb,true,true,true,$5)",
@@ -201,6 +317,9 @@ mod tests {
                 ],
             ),
         ];
+        if existing_identity.is_some() {
+            values.drain(0..2);
+        }
         for (sql, values) in values {
             db.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -2164,6 +2283,360 @@ mod tests {
             .await,
             Err(crate::reconciliation_read::ReconciliationReadError::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_http_reads_filter_resource_policies_before_pagination_and_redact_related_data()
+     {
+        let (_url, _schema, db) = test_database().await;
+        let source_a = fixture(&db, true, "plan_requested").await;
+        let source_b = fixture_in_same_tenant(&db, &source_a, true, "plan_requested").await;
+        let request_a = source_a.request_id.expect("Resource A request");
+        let request_b = source_b.request_id.expect("Resource B request");
+        let reconciliation_a = create_from_device_plan_request(&db, source_a.tenant_id, request_a)
+            .await
+            .expect("create Resource A Reconciliation");
+        let reconciliation_b = create_from_device_plan_request(&db, source_b.tenant_id, request_b)
+            .await
+            .expect("create Resource B Reconciliation");
+        let app = httpapi::router(db.clone());
+        let operator_token = session_for_principal(&db, source_a.principal_id).await;
+
+        // A Resource-scoped operations:read grant is sufficient to see the
+        // Reconciliation itself. Discovery / WorkPlan / Job projections remain
+        // separately gated and are not prerequisites for the list.
+        grant_resource_policy(
+            &db,
+            source_a.tenant_id,
+            source_a.principal_id,
+            source_a.resource_id,
+            "operations:read",
+            "allow",
+        )
+        .await;
+        grant_resource_policy(
+            &db,
+            source_a.tenant_id,
+            source_a.principal_id,
+            source_b.resource_id,
+            "operations:read",
+            "allow",
+        )
+        .await;
+
+        let first_page = api_get(
+            &app,
+            &operator_token,
+            "/api/v1/reconciliations?limit=1&offset=0",
+        )
+        .await;
+        assert_eq!(first_page.status(), StatusCode::OK);
+        let first_page = api_json(first_page).await;
+        assert_eq!(first_page["total"], 2);
+        assert_eq!(first_page["items"].as_array().map(Vec::len), Some(1));
+
+        let second_page = api_json(
+            api_get(
+                &app,
+                &operator_token,
+                "/api/v1/reconciliations?limit=1&offset=1",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(second_page["total"], 2);
+        assert_eq!(second_page["items"].as_array().map(Vec::len), Some(1));
+        let visible_resources = [
+            first_page["items"][0]["resource_id"]
+                .as_str()
+                .expect("first Resource id"),
+            second_page["items"][0]["resource_id"]
+                .as_str()
+                .expect("second Resource id"),
+        ];
+        assert!(visible_resources.contains(&source_a.resource_id.to_string().as_str()));
+        assert!(visible_resources.contains(&source_b.resource_id.to_string().as_str()));
+
+        // A deny on Resource B wins over its allow, and it is applied before
+        // counting and pagination. Resource A still returns successfully.
+        grant_resource_policy(
+            &db,
+            source_a.tenant_id,
+            source_a.principal_id,
+            source_b.resource_id,
+            "operations:read",
+            "deny",
+        )
+        .await;
+        let filtered = api_get(
+            &app,
+            &operator_token,
+            "/api/v1/reconciliations?limit=1&offset=0",
+        )
+        .await;
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let filtered = api_json(filtered).await;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            filtered["items"][0]["resource_id"],
+            source_a.resource_id.to_string()
+        );
+        let filtered_offset = api_json(
+            api_get(
+                &app,
+                &operator_token,
+                "/api/v1/reconciliations?limit=1&offset=1",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(filtered_offset["total"], 1);
+        assert_eq!(filtered_offset["items"].as_array().map(Vec::len), Some(0));
+
+        let denied_detail = api_get(
+            &app,
+            &operator_token,
+            &format!("/api/v1/reconciliations/{}", reconciliation_b.id),
+        )
+        .await;
+        assert_eq!(denied_detail.status(), StatusCode::FORBIDDEN);
+
+        let operations_only_detail = api_get(
+            &app,
+            &operator_token,
+            &format!("/api/v1/reconciliations/{}", reconciliation_a.id),
+        )
+        .await;
+        assert_eq!(operations_only_detail.status(), StatusCode::OK);
+        let operations_only_detail = api_json(operations_only_detail).await;
+        assert!(operations_only_detail.get("request").is_none());
+        assert!(operations_only_detail.get("source_observation").is_none());
+        assert!(
+            operations_only_detail["reconciliation"]
+                .get("source_path")
+                .is_none()
+        );
+
+        grant_resource_policy(
+            &db,
+            source_a.tenant_id,
+            source_a.principal_id,
+            source_a.resource_id,
+            "discovery:read",
+            "allow",
+        )
+        .await;
+        let discovery_detail = api_json(
+            api_get(
+                &app,
+                &operator_token,
+                &format!("/api/v1/reconciliations/{}", reconciliation_a.id),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(discovery_detail["request"]["id"], request_a.to_string());
+        assert_eq!(
+            discovery_detail["source_observation"]["id"],
+            source_a.observation_id.to_string()
+        );
+
+        // A second Principal has only Resource-scoped audit:read. It can read
+        // the event projection without operations:read or discovery:read.
+        let audit_reader_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO principals (id,tenant_id,kind,is_system_admin) VALUES ($1,$2,'user',false)",
+            vec![audit_reader_id.into(), source_a.tenant_id.into()],
+        ))
+        .await
+        .expect("create audit-only Principal");
+        let audit_token = session_for_principal(&db, audit_reader_id).await;
+        grant_resource_policy(
+            &db,
+            source_a.tenant_id,
+            audit_reader_id,
+            source_a.resource_id,
+            "audit:read",
+            "allow",
+        )
+        .await;
+        let audit_events = api_get(
+            &app,
+            &audit_token,
+            &format!("/api/v1/reconciliations/{}/events", reconciliation_a.id),
+        )
+        .await;
+        assert_eq!(audit_events.status(), StatusCode::OK);
+        let audit_events = api_json(audit_events).await;
+        assert!(audit_events["transitions"].is_array());
+        let audit_without_grant = api_get(
+            &app,
+            &audit_token,
+            &format!("/api/v1/reconciliations/{}/events", reconciliation_b.id),
+        )
+        .await;
+        assert_eq!(audit_without_grant.status(), StatusCode::FORBIDDEN);
+        let audit_reader_detail = api_get(
+            &app,
+            &audit_token,
+            &format!("/api/v1/reconciliations/{}", reconciliation_a.id),
+        )
+        .await;
+        assert_eq!(audit_reader_detail.status(), StatusCode::FORBIDDEN);
+
+        // A Reconciliation in another Tenant remains indistinguishable from
+        // a missing record, even when the caller has Resource policies here.
+        let other_tenant = fixture(&db, true, "plan_requested").await;
+        let other_request = other_tenant.request_id.expect("other Tenant request");
+        let other_reconciliation =
+            create_from_device_plan_request(&db, other_tenant.tenant_id, other_request)
+                .await
+                .expect("create other Tenant Reconciliation");
+        let cross_tenant = api_get(
+            &app,
+            &audit_token,
+            &format!("/api/v1/reconciliations/{}/events", other_reconciliation.id),
+        )
+        .await;
+        assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+
+        // The batch authorizer preserves system-admin access, while a global
+        // deny remains higher priority than that bypass.
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE principals SET is_system_admin=true WHERE tenant_id=$1 AND id=$2",
+            vec![source_a.tenant_id.into(), audit_reader_id.into()],
+        ))
+        .await
+        .expect("promote fixture Principal to system admin");
+        let admin_allowed = auth::authorize_resource_actions(
+            &db,
+            &auth::AuthContext {
+                principal_id: audit_reader_id,
+                tenant_id: source_a.tenant_id,
+                kind: "user".into(),
+                is_system_admin: true,
+                session_id: Uuid::new_v4(),
+            },
+            &["operations:read"],
+            &[source_a.resource_id],
+        )
+        .await
+        .expect("evaluate system-admin Resource Policy");
+        assert_eq!(
+            admin_allowed.get(&("operations:read".into(), source_a.resource_id)),
+            Some(&true)
+        );
+        auth::create_policy_rule(
+            &db,
+            source_a.tenant_id,
+            CreatePolicyRule {
+                principal_id: audit_reader_id,
+                resource_id: None,
+                action: "operations:read".into(),
+                effect: "deny".into(),
+            },
+        )
+        .await
+        .expect("add global deny for system admin");
+        let admin_denied = auth::authorize_resource_actions(
+            &db,
+            &auth::AuthContext {
+                principal_id: audit_reader_id,
+                tenant_id: source_a.tenant_id,
+                kind: "user".into(),
+                is_system_admin: true,
+                session_id: Uuid::new_v4(),
+            },
+            &["operations:read"],
+            &[source_a.resource_id],
+        )
+        .await
+        .expect("evaluate global deny for system admin");
+        assert_eq!(
+            admin_denied.get(&("operations:read".into(), source_a.resource_id)),
+            Some(&false)
+        );
+
+        db.close()
+            .await
+            .expect("close Resource-scoped Reconciliation API test database");
+    }
+
+    #[test]
+    fn reconciliation_detail_redaction_hides_discovery_workplan_and_job_fields() {
+        let mut detail = json!({
+            "reconciliation": {
+                "id": Uuid::new_v4(),
+                "source_path": "/network/mtu",
+                "desired_value": 1500,
+                "work_plan_id": Uuid::new_v4(),
+                "work_plan_task_id": Uuid::new_v4(),
+                "job_id": Uuid::new_v4(),
+                "transition_metadata": {
+                    "request_id": Uuid::new_v4(),
+                    "work_plan_id": Uuid::new_v4(),
+                    "job_id": Uuid::new_v4()
+                }
+            },
+            "request": { "request_payload": { "secret": "discovery" } },
+            "source_observation": { "normalized_data": { "secret": "discovery" } },
+            "work_plan": { "title": "hidden work" },
+            "task": { "status": "hidden task" },
+            "job": { "status": "hidden job" },
+            "job_attempts": [{ "result": "hidden attempt" }],
+            "history": [{ "metadata": { "job_id": Uuid::new_v4() } }]
+        });
+        crate::reconciliation_read::redact_detail(&mut detail, false, false, false);
+        assert!(detail.get("request").is_none());
+        assert!(detail.get("source_observation").is_none());
+        assert!(detail.get("work_plan").is_none());
+        assert!(detail.get("task").is_none());
+        assert!(detail.get("job").is_none());
+        assert!(detail.get("job_attempts").is_none());
+        assert!(detail["reconciliation"].get("source_path").is_none());
+        assert!(detail["reconciliation"].get("work_plan_id").is_none());
+        assert!(detail["reconciliation"].get("work_plan_task_id").is_none());
+        assert!(detail["reconciliation"].get("job_id").is_none());
+        assert!(
+            detail["reconciliation"]["transition_metadata"]
+                .get("request_id")
+                .is_none()
+        );
+        assert!(detail["history"][0]["metadata"].get("job_id").is_none());
+
+        let mut work_plan_detail = json!({
+            "reconciliation": { "work_plan_id": Uuid::new_v4() },
+            "work_plan": {
+                "id": Uuid::new_v4(),
+                "title": "visible WorkPlan metadata",
+                "tasks": [{ "id": Uuid::new_v4(), "title": "hidden Task" }],
+                "history": [
+                    { "object_kind": "task", "event_type": "task_updated", "metadata": {} },
+                    { "object_kind": "work_plan", "event_type": "status_changed", "metadata": { "job_id": Uuid::new_v4() } },
+                    { "object_kind": "work_plan", "event_type": "description_changed", "metadata": {} }
+                ]
+            }
+        });
+        crate::reconciliation_read::redact_detail(&mut work_plan_detail, true, true, false);
+        assert_eq!(
+            work_plan_detail["work_plan"]["title"],
+            "visible WorkPlan metadata"
+        );
+        assert!(work_plan_detail["work_plan"].get("tasks").is_none());
+        assert_eq!(
+            work_plan_detail["work_plan"]["history"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            work_plan_detail["work_plan"]["history"][0]["event_type"],
+            "description_changed"
+        );
     }
 
     #[allow(dead_code)]

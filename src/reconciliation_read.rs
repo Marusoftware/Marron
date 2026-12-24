@@ -4,6 +4,8 @@
 //! existing domain transaction and database trigger. This module only reads
 //! those records and joins the linked evidence for presentation.
 
+use std::collections::HashSet;
+
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
     QueryOrder, Statement, Value,
@@ -137,13 +139,13 @@ pub struct ReconciliationListItem {
     pub resource_id: Uuid,
     resource_name: String,
     resource_kind: String,
-    device_plan_request_id: Uuid,
-    device_plan_request_status: String,
-    drift_candidate_id: Uuid,
-    source_path: String,
-    desired_state_version: i64,
-    desired_value: JsonValue,
-    observed_value: JsonValue,
+    device_plan_request_id: Option<Uuid>,
+    device_plan_request_status: Option<String>,
+    drift_candidate_id: Option<Uuid>,
+    source_path: Option<String>,
+    desired_state_version: Option<i64>,
+    desired_value: Option<JsonValue>,
+    observed_value: Option<JsonValue>,
     pub status: String,
     revision: i64,
     plan_id: Option<Uuid>,
@@ -173,14 +175,68 @@ pub struct ReconciliationPage {
     pub total: i64,
 }
 
-pub async fn list(
+/// Resource-scoped visibility applied to the Reconciliation read projection.
+/// `operations` controls whether the Reconciliation row itself is visible;
+/// the other sets control whether their corresponding related projection is
+/// included on that visible row.
+#[derive(Debug, Clone, Default)]
+pub struct ReconciliationReadPermissions {
+    pub operations: HashSet<Uuid>,
+    pub discovery: HashSet<Uuid>,
+    pub workplans: HashSet<Uuid>,
+    pub jobs: HashSet<Uuid>,
+    pub audit: HashSet<Uuid>,
+    /// WorkPlans and their projections are visible only when the caller can
+    /// read every Resource targeted by that WorkPlan.
+    pub work_plan_ids: HashSet<Uuid>,
+    /// Tasks and Jobs are additionally gated by jobs:read on every target.
+    pub jobs_work_plan_ids: HashSet<Uuid>,
+}
+
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct ReconciliationLinkedResourceScope {
+    pub work_plan_id: Uuid,
+    pub resource_id: Uuid,
+}
+
+/// Expand visible Reconciliation candidates to the complete Resource scope of
+/// every linked WorkPlan. WorkPlans can target multiple Resources, so checking
+/// only the Reconciliation's primary Resource would expose other targets.
+pub async fn linked_resource_scopes(
     db: &DatabaseConnection,
     tenant_id: Uuid,
-    query: ReconciliationListQuery,
-) -> Result<ReconciliationPage, ReconciliationReadError> {
-    let limit = query.limit.clamp(1, MAX_PAGE_SIZE);
-    let offset = query.offset.min(i64::MAX as u64);
-    if let Some(status) = query.status.as_deref()
+    visible_resource_ids: &[Uuid],
+) -> Result<Vec<ReconciliationLinkedResourceScope>, ReconciliationReadError> {
+    if visible_resource_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    fetch_all(
+        db,
+        "SELECT DISTINCT reconciliation.work_plan_id,scope.resource_id \
+         FROM resource_reconciliations reconciliation \
+         JOIN ( \
+           SELECT tenant_id,work_plan_id,resource_id FROM work_plan_resource_targets \
+           UNION \
+           SELECT tenant_id,work_plan_id,resource_id FROM resource_reconciliations \
+            WHERE work_plan_id IS NOT NULL \
+         ) scope ON scope.tenant_id=reconciliation.tenant_id \
+                AND scope.work_plan_id=reconciliation.work_plan_id \
+         WHERE reconciliation.tenant_id=$1 \
+           AND reconciliation.resource_id=ANY($2::uuid[]) \
+           AND reconciliation.work_plan_id IS NOT NULL \
+         ORDER BY reconciliation.work_plan_id,scope.resource_id",
+        vec![tenant_id.into(), visible_resource_ids.to_vec().into()],
+    )
+    .await
+}
+
+#[derive(FromQueryResult)]
+struct ResourceIdRow {
+    resource_id: Uuid,
+}
+
+fn validate_status_filter(status: Option<&str>) -> Result<(), ReconciliationReadError> {
+    if let Some(status) = status
         && ![
             "pending",
             "processing",
@@ -203,28 +259,111 @@ pub async fn list(
             "unknown Reconciliation status filter",
         ));
     }
+    Ok(())
+}
+
+/// Return the distinct Resources represented by the requested Tenant-scoped
+/// Reconciliations. The HTTP layer batch-evaluates all Resource Policies for
+/// this bounded set before asking `list_with_permissions` to paginate.
+pub async fn resource_ids(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    query: &ReconciliationListQuery,
+) -> Result<Vec<Uuid>, ReconciliationReadError> {
+    validate_status_filter(query.status.as_deref())?;
+    let rows: Vec<ResourceIdRow> = fetch_all(
+        db,
+        "SELECT DISTINCT resource_id FROM resource_reconciliations \
+         WHERE tenant_id=$1 AND ($2::text IS NULL OR status=$2) \
+           AND ($3::uuid IS NULL OR resource_id=$3) ORDER BY resource_id",
+        vec![
+            tenant_id.into(),
+            query.status.clone().into(),
+            query.resource_id.into(),
+        ],
+    )
+    .await?;
+    Ok(rows.into_iter().map(|row| row.resource_id).collect())
+}
+
+#[cfg(test)]
+pub async fn list(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    query: ReconciliationListQuery,
+) -> Result<ReconciliationPage, ReconciliationReadError> {
+    list_internal(db, tenant_id, query, None).await
+}
+
+/// List only Reconciliations on Resources allowed by `operations:read`, with
+/// total and pagination computed from that filtered set. Related data is
+/// independently redacted according to its matching Resource-scoped Policy.
+pub async fn list_with_permissions(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    query: ReconciliationListQuery,
+    permissions: &ReconciliationReadPermissions,
+) -> Result<ReconciliationPage, ReconciliationReadError> {
+    list_internal(db, tenant_id, query, Some(permissions)).await
+}
+
+async fn list_internal(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    query: ReconciliationListQuery,
+    permissions: Option<&ReconciliationReadPermissions>,
+) -> Result<ReconciliationPage, ReconciliationReadError> {
+    let limit = query.limit.clamp(1, MAX_PAGE_SIZE);
+    let offset = query.offset.min(i64::MAX as u64);
+    validate_status_filter(query.status.as_deref())?;
+
+    if let Some(permissions) = permissions
+        && permissions.operations.is_empty()
+    {
+        return Ok(ReconciliationPage {
+            items: Vec::new(),
+            limit,
+            offset,
+            total: 0,
+        });
+    }
 
     let filter_values = vec![
         tenant_id.into(),
         query.status.clone().into(),
         query.resource_id.into(),
     ];
-    let total: CountRow = fetch_one(
-        db,
-        "SELECT count(*)::bigint AS total FROM resource_reconciliations r \
+    let resource_filter =
+        permissions.map(|permissions| permissions.operations.iter().copied().collect::<Vec<_>>());
+    let resource_predicate = if resource_filter.is_some() {
+        " AND r.resource_id=ANY($4::uuid[])"
+    } else {
+        ""
+    };
+    let mut count_sql = "SELECT count(*)::bigint AS total FROM resource_reconciliations r \
          WHERE r.tenant_id=$1 AND ($2::text IS NULL OR r.status=$2) \
-           AND ($3::uuid IS NULL OR r.resource_id=$3)",
-        filter_values.clone(),
-    )
-    .await?
-    .expect("count query always returns one row");
+           AND ($3::uuid IS NULL OR r.resource_id=$3)"
+        .to_owned();
+    let mut count_values = filter_values.clone();
+    if let Some(ids) = &resource_filter {
+        count_sql.push_str(resource_predicate);
+        count_values.push(ids.clone().into());
+    }
+    let total: CountRow = fetch_one(db, &count_sql, count_values)
+        .await?
+        .expect("count query always returns one row");
 
     let mut values = filter_values;
+    if let Some(ids) = &resource_filter {
+        values.push(ids.clone().into());
+    }
+    let limit_placeholder = values.len() + 1;
+    let offset_placeholder = values.len() + 2;
     values.push((limit as i64).into());
     values.push((offset as i64).into());
-    let items = fetch_all(
+    let items: Vec<ReconciliationListItem> = fetch_all(
         db,
-        "SELECT r.id,r.resource_id,resource.name AS resource_name,resource.kind AS resource_kind, \
+        &format!("SELECT r.id,r.resource_id,resource.name AS resource_name,resource.kind AS resource_kind, \
                 r.device_plan_request_id,request.status AS device_plan_request_status, \
                 r.drift_candidate_id,r.source_path,r.desired_state_version,r.desired_value,r.observed_value, \
                 r.status,r.revision,r.plan_id,plan.plan_digest,plan.status AS plan_status, \
@@ -242,11 +381,48 @@ pub async fn list(
          LEFT JOIN jobs job ON job.tenant_id=r.tenant_id AND job.id=r.job_id \
          LEFT JOIN reconciliation_verification_leases lease ON lease.tenant_id=r.tenant_id AND lease.reconciliation_id=r.id \
          WHERE r.tenant_id=$1 AND ($2::text IS NULL OR r.status=$2) \
-           AND ($3::uuid IS NULL OR r.resource_id=$3) \
-         ORDER BY r.updated_at DESC,r.id DESC LIMIT $4 OFFSET $5",
+           AND ($3::uuid IS NULL OR r.resource_id=$3){resource_predicate} \
+         ORDER BY r.updated_at DESC,r.id DESC LIMIT ${limit_placeholder} OFFSET ${offset_placeholder}"),
         values,
     )
     .await?;
+
+    let mut items = items;
+    if let Some(permissions) = permissions {
+        for item in &mut items {
+            if !permissions.discovery.contains(&item.resource_id) {
+                item.device_plan_request_id = None;
+                item.device_plan_request_status = None;
+                item.drift_candidate_id = None;
+                item.source_path = None;
+                item.desired_state_version = None;
+                item.desired_value = None;
+                item.observed_value = None;
+            }
+            if !item
+                .work_plan_id
+                .is_some_and(|id| permissions.work_plan_ids.contains(&id))
+            {
+                item.work_plan_id = None;
+                item.work_plan_title = None;
+                item.work_plan_status = None;
+                item.work_plan_task_id = None;
+                item.task_status = None;
+                item.job_id = None;
+                item.job_status = None;
+                item.job_attempts = None;
+            } else if item
+                .work_plan_id
+                .is_some_and(|id| !permissions.jobs_work_plan_ids.contains(&id))
+            {
+                item.work_plan_task_id = None;
+                item.task_status = None;
+                item.job_id = None;
+                item.job_status = None;
+                item.job_attempts = None;
+            }
+        }
+    }
 
     Ok(ReconciliationPage {
         items,
@@ -517,6 +693,117 @@ pub async fn get(
     }))
 }
 
+/// Remove related projections which the caller cannot read on the target
+/// Resource. The primary Reconciliation and Resource remain available to an
+/// `operations:read` caller even when Discovery / WorkPlan / Job read access is
+/// independently denied.
+pub fn redact_detail(
+    detail: &mut JsonValue,
+    discovery_read: bool,
+    workplans_read: bool,
+    jobs_read: bool,
+) {
+    let Some(root) = detail.as_object_mut() else {
+        return;
+    };
+    if !discovery_read {
+        for key in [
+            "request",
+            "drift",
+            "source_observation",
+            "source_snapshot",
+            "desired_state",
+            "authorization",
+            "latest_observation",
+            "latest_snapshot",
+        ] {
+            root.remove(key);
+        }
+        if let Some(reconciliation) = root
+            .get_mut("reconciliation")
+            .and_then(JsonValue::as_object_mut)
+        {
+            for key in [
+                "device_plan_request_id",
+                "drift_candidate_id",
+                "source_observation_id",
+                "source_snapshot_id",
+                "desired_state_id",
+                "desired_state_version",
+                "desired_state_digest",
+                "desired_state_snapshot",
+                "source_path",
+                "desired_value",
+                "observed_value",
+                "discovery_authorization_id",
+                "discovery_adapter_id",
+                "authorization_fingerprint",
+                "source_request_payload",
+                "request_fingerprint",
+            ] {
+                reconciliation.remove(key);
+            }
+        }
+    }
+    if !workplans_read {
+        root.remove("work_plan");
+        if let Some(reconciliation) = root
+            .get_mut("reconciliation")
+            .and_then(JsonValue::as_object_mut)
+        {
+            reconciliation.remove("work_plan_id");
+        }
+    }
+    if !jobs_read {
+        for key in ["task", "job", "job_attempts"] {
+            root.remove(key);
+        }
+        if let Some(reconciliation) = root
+            .get_mut("reconciliation")
+            .and_then(JsonValue::as_object_mut)
+        {
+            reconciliation.remove("work_plan_task_id");
+            reconciliation.remove("job_id");
+        }
+        if let Some(work_plan) = root.get_mut("work_plan").and_then(JsonValue::as_object_mut) {
+            work_plan.remove("tasks");
+            if let Some(history) = work_plan
+                .get_mut("history")
+                .and_then(JsonValue::as_array_mut)
+            {
+                history.retain(|event| {
+                    !event
+                        .get("object_kind")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|kind| matches!(kind, "task" | "attempt" | "evidence"))
+                        && !event.get("metadata").is_some_and(|metadata| {
+                            json_has_any_key(metadata, &["job_id", "task_id"])
+                        })
+                });
+                for event in history {
+                    if let Some(metadata) = event.get_mut("metadata") {
+                        redact_event_json(metadata, discovery_read, workplans_read, jobs_read);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(reconciliation) = root
+        .get_mut("reconciliation")
+        .and_then(JsonValue::as_object_mut)
+        && let Some(metadata) = reconciliation.get_mut("transition_metadata")
+    {
+        redact_event_json(metadata, discovery_read, workplans_read, jobs_read);
+    }
+    if let Some(history) = root.get_mut("history").and_then(JsonValue::as_array_mut) {
+        for transition in history {
+            if let Some(metadata) = transition.get_mut("metadata") {
+                redact_event_json(metadata, discovery_read, workplans_read, jobs_read);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize, FromQueryResult)]
 struct AuditHistoryItem {
     id: Uuid,
@@ -544,15 +831,31 @@ struct OutboxHistoryItem {
     last_error_message: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
     consumer_receipts: JsonValue,
+    payload: JsonValue,
 }
 
+#[cfg(test)]
 pub async fn events(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     reconciliation_id: Uuid,
 ) -> Result<JsonValue, ReconciliationReadError> {
+    events_with_permissions(db, tenant_id, reconciliation_id, true, true, true).await
+}
+
+/// Read the Audit / Outbox projection for a single Resource, while filtering
+/// references to Discovery, WorkPlan, and Job records whose Resource-scoped
+/// read Policies are not granted.
+pub async fn events_with_permissions(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    reconciliation_id: Uuid,
+    discovery_read: bool,
+    workplans_read: bool,
+    jobs_read: bool,
+) -> Result<JsonValue, ReconciliationReadError> {
     let reconciliation = load_reconciliation(db, tenant_id, reconciliation_id).await?;
-    let audit: Vec<AuditHistoryItem> = fetch_all(
+    let mut audit: Vec<AuditHistoryItem> = fetch_all(
         db,
         "SELECT id,principal_id,resource_id,event_type,metadata,created_at \
          FROM audit_events WHERE tenant_id=$1 AND ( \
@@ -583,7 +886,7 @@ pub async fn events(
         db,
         "SELECT event.id,event.event_key,event.event_type,event.aggregate_type,event.aggregate_id, \
                 event.available_at,event.attempts,event.lease_until,COALESCE(event.lease_until > clock_timestamp(),false) AS lease_active, \
-                event.generation,event.delivered_at,event.last_error_code,event.last_error_message,event.created_at, \
+                event.generation,event.delivered_at,event.last_error_code,event.last_error_message,event.created_at,event.payload, \
                 COALESCE((SELECT jsonb_agg(jsonb_build_object( \
                     'consumer_name',receipt.consumer_name,'created_at',receipt.created_at \
                 ) ORDER BY receipt.created_at,receipt.consumer_name) \
@@ -613,6 +916,36 @@ pub async fn events(
         ],
     )
     .await?;
+    audit.retain(|item| {
+        item.resource_id
+            .is_none_or(|id| id == reconciliation.resource_id)
+            && (discovery_read
+                || (!item.event_type.starts_with("discovery.")
+                    && !item.event_type.starts_with("device_plan_request.")
+                    && !item.event_type.starts_with("drift.")))
+            && (workplans_read
+                || (!item.event_type.starts_with("workplan.")
+                    && !item.event_type.starts_with("workplans.")
+                    && !json_has_any_key(&item.metadata, &["work_plan_id"])))
+            && (jobs_read
+                || (!item.event_type.starts_with("job.")
+                    && !item.event_type.contains(".task.")
+                    && !item.event_type.contains(".attempt.")
+                    && !item.event_type.contains(".evidence.")
+                    && !json_has_any_key(&item.metadata, &["job_id", "task_id"])))
+    });
+    let audit = audit
+        .into_iter()
+        .map(|mut item| {
+            redact_event_json(
+                &mut item.metadata,
+                discovery_read,
+                workplans_read,
+                jobs_read,
+            );
+            item
+        })
+        .collect::<Vec<_>>();
     let transitions = reconciliation_state_transition::Entity::find()
         .filter(reconciliation_state_transition::Column::TenantId.eq(tenant_id))
         .filter(reconciliation_state_transition::Column::ReconciliationId.eq(reconciliation_id))
@@ -621,13 +954,15 @@ pub async fn events(
         .await?
         .into_iter()
         .map(|item| {
+            let mut metadata = item.metadata;
+            redact_event_json(&mut metadata, discovery_read, workplans_read, jobs_read);
             json!({
                 "id": item.id,
                 "revision": item.revision,
                 "from_state": item.from_state,
                 "to_state": item.to_state,
                 "actor_principal_id": item.actor_principal_id,
-                "metadata": item.metadata,
+                "metadata": metadata,
                 "created_at": item.created_at,
             })
         })
@@ -644,6 +979,43 @@ pub async fn events(
             } else {
                 "pending"
             };
+            (item, delivery_status)
+        })
+        .filter(|(item, _)| {
+            (workplans_read || item.aggregate_type != "work_plan")
+                && (jobs_read || item.aggregate_type != "job")
+                && (jobs_read
+                    || (!item.event_type.contains(".task.")
+                        && !item.event_type.contains(".attempt.")
+                        && !item.event_type.contains(".evidence.")))
+                && (discovery_read
+                    || !json_has_any_key(
+                        &item.payload,
+                        &[
+                            "request_id",
+                            "drift_id",
+                            "drift_candidate_id",
+                            "observation_id",
+                            "snapshot_id",
+                            "desired_state_id",
+                            "discovery_authorization_id",
+                            "source_path",
+                            "desired_value",
+                            "observed_value",
+                            "normalized_data",
+                            "source_request_payload",
+                            "request_fingerprint",
+                            "authorization_fingerprint",
+                            "desired_state_version",
+                            "desired_state_digest",
+                            "desired_state_snapshot",
+                            "discovery_adapter_id",
+                        ],
+                    ))
+                && (workplans_read || !json_has_any_key(&item.payload, &["work_plan_id"]))
+                && (jobs_read || !json_has_any_key(&item.payload, &["job_id", "task_id"]))
+        })
+        .map(|(item, delivery_status)| {
             json!({
                 "id": item.id,
                 "event_key": item.event_key,
@@ -668,6 +1040,73 @@ pub async fn events(
         "transitions": transitions,
         "outbox": outbox,
     }))
+}
+
+fn json_has_any_key(value: &JsonValue, keys: &[&str]) -> bool {
+    match value {
+        JsonValue::Object(object) => object
+            .iter()
+            .any(|(key, value)| keys.contains(&key.as_str()) || json_has_any_key(value, keys)),
+        JsonValue::Array(items) => items.iter().any(|item| json_has_any_key(item, keys)),
+        _ => false,
+    }
+}
+
+fn redact_event_json(
+    value: &mut JsonValue,
+    discovery_read: bool,
+    workplans_read: bool,
+    jobs_read: bool,
+) {
+    match value {
+        JsonValue::Object(object) => {
+            object.retain(|key, _| {
+                (discovery_read
+                    || ![
+                        "request_id",
+                        "drift_id",
+                        "drift_candidate_id",
+                        "observation_id",
+                        "source_observation_id",
+                        "snapshot_id",
+                        "source_snapshot_id",
+                        "desired_state_id",
+                        "discovery_authorization_id",
+                        "source_path",
+                        "desired_value",
+                        "observed_value",
+                        "normalized_data",
+                        "source_request_payload",
+                        "request_fingerprint",
+                        "authorization_fingerprint",
+                        "desired_state_version",
+                        "desired_state_digest",
+                        "desired_state_snapshot",
+                        "discovery_adapter_id",
+                        "resource_ids",
+                        "resource_name",
+                        "resource_names",
+                    ]
+                    .contains(&key.as_str()))
+                    && (workplans_read || key != "work_plan_id")
+                    && (jobs_read || !["job_id", "task_id"].contains(&key.as_str()))
+                    && ![
+                        "resource_id",
+                        "resource_ids",
+                        "resource_name",
+                        "resource_names",
+                    ]
+                    .contains(&key.as_str())
+            });
+            object.values_mut().for_each(|item| {
+                redact_event_json(item, discovery_read, workplans_read, jobs_read)
+            });
+        }
+        JsonValue::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_event_json(item, discovery_read, workplans_read, jobs_read)),
+        _ => {}
+    }
 }
 
 pub async fn cancel_before_execution(
