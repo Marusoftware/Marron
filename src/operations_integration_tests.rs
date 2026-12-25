@@ -1371,6 +1371,40 @@ fn core_process_http_post(
     (status, body)
 }
 
+fn core_process_http_post_empty(base_url: &str, path: &str, token: &str) -> (u16, Value) {
+    let output = Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "30",
+            "--write-out",
+            "\\n%{http_code}",
+            "-X",
+            "POST",
+            "-H",
+            &format!("Authorization: Bearer {token}"),
+        ])
+        .arg(format!("{base_url}{path}"))
+        .output()
+        .expect("invoke empty POST against the actual Core process HTTP API");
+    assert!(
+        output.status.success(),
+        "Core process HTTP request failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response = String::from_utf8(output.stdout).expect("Core HTTP response is UTF-8");
+    let (body, status) = response
+        .rsplit_once('\n')
+        .expect("curl appends the HTTP status code");
+    let status = status
+        .trim()
+        .parse::<u16>()
+        .expect("curl HTTP status is numeric");
+    let body = serde_json::from_str(body).expect("Core HTTP response is JSON");
+    (status, body)
+}
+
 async fn enqueue_operation_job(
     workplans_app: &Router,
     owner: &Identity,
@@ -19976,4 +20010,684 @@ async fn phase3_d2_full_core_device_agent_operations() {
     db.close()
         .await
         .expect("close real Device Agent integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated network namespace, disposable PostgreSQL socket, and real Device Agent processes"]
+async fn phase3_3_h_full_core_reconciliation_device_agent_mtu() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to the disposable PostgreSQL server socket");
+    let bootstrap_db = Database::connect(&database_url)
+        .await
+        .expect("connect disposable PostgreSQL");
+    Migrator::up(&bootstrap_db, None)
+        .await
+        .expect("migrate Phase 3.3-H PostgreSQL database");
+    bootstrap_db
+        .close()
+        .await
+        .expect("close bootstrap PostgreSQL connection");
+    let mut options = ConnectOptions::new(database_url.clone());
+    options
+        .max_connections(20)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect disposable Phase 3.3-H PostgreSQL database");
+
+    let owner = create_identity(&db, None, "phase3-3-h-agent-owner").await;
+    let approver = create_identity(&db, Some(owner.tenant_id), "phase3-3-h-agent-approver").await;
+    grant_operations_actions(&db, &owner).await;
+    grant_operations_actions(&db, &approver).await;
+    for action in [
+        "discovery:manage",
+        "workplans:read",
+        "workplans:write",
+        "workplans:assign",
+        "workplans:plan",
+        "workplans:start",
+        "workplans:task_start",
+        "workplans:task_verify",
+        "jobs:read",
+        "jobs:execute",
+        "jobs:retry",
+        "jobs:cancel",
+        "jobs:resolve",
+    ] {
+        auth::create_policy_rule(
+            &db,
+            owner.tenant_id,
+            CreatePolicyRule {
+                principal_id: owner.principal_id,
+                resource_id: None,
+                action: action.into(),
+                effect: "allow".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("grant {action}: {error}"));
+    }
+
+    let resource_id = Uuid::new_v4();
+    let interface = "marron-h";
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','Phase 3.3-H isolated Device Agent Resource')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create the single Phase 3.3-H target Resource");
+
+    let interface_state = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", interface])
+        .output()
+        .expect("inspect isolated dummy interface before the test");
+    assert!(
+        interface_state.status.success(),
+        "isolated dummy interface exists"
+    );
+    let interface_state: Value = serde_json::from_slice(&interface_state.stdout)
+        .expect("decode isolated dummy interface state");
+    let initial_mtu = interface_state[0]["mtu"]
+        .as_u64()
+        .expect("isolated dummy interface has an integer MTU");
+    let desired_mtu = if initial_mtu == 9000 { 8900 } else { 9000 };
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type,mtu) VALUES ($1,$2,$3,$4,'ethernet',$5)",
+        vec![
+            Uuid::new_v4().into(),
+            owner.tenant_id.into(),
+            resource_id.into(),
+            interface.into(),
+            (initial_mtu as i32).into(),
+        ],
+    ))
+    .await
+    .expect("create the matching single Inventory Interface");
+
+    let source_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'phase3-3-h-isolated-linux-native','linux-native',$3)",
+        vec![source_id.into(), owner.tenant_id.into(), owner.principal_id.into()],
+    ))
+    .await
+    .expect("create the isolated Linux Native Discovery source");
+    let authorization_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO discovery_authorizations \
+         (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,next_run_at,created_by_principal_id) \
+         VALUES ($1,$2,$3,$4,'linux-native','[]'::jsonb,$5,$6::jsonb,true,true,true,clock_timestamp()+interval '1 day',$7)",
+        vec![
+            authorization_id.into(),
+            owner.tenant_id.into(),
+            source_id.into(),
+            resource_id.into(),
+            json!([
+                "state.read",
+                "discovery.interfaces",
+                "discovery.addresses",
+                "discovery.routes",
+                "discovery.vlans"
+            ])
+            .into(),
+            json!({"tenant_id":owner.tenant_id,"resource_id":resource_id,"interface":interface})
+                .into(),
+            owner.principal_id.into(),
+        ],
+    ))
+    .await
+    .expect("create the Resource-bound Linux Native Authorization");
+    crate::device_discovery::set_desired_state(
+        &db,
+        owner.tenant_id,
+        resource_id,
+        owner.principal_id,
+        json!({"network":{"mtu":desired_mtu}}),
+    )
+    .await
+    .expect("persist the single Resource Desired MTU");
+
+    let normalized = json!({
+        "network":{"mtu":initial_mtu},
+        "interfaces":[{"name":interface,"mtu":initial_mtu}]
+    });
+    let now = Utc::now();
+    let observation_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO device_observations (id,tenant_id,authorization_id,resource_id,adapter_id,protocol,observed_at,received_at,success,normalized_data) VALUES ($1,$2,$3,$4,'linux-native','unknown',$5,$5,true,$6::jsonb)",
+        vec![
+            observation_id.into(),
+            owner.tenant_id.into(),
+            authorization_id.into(),
+            resource_id.into(),
+            now.into(),
+            normalized.to_string().into(),
+        ],
+    ))
+    .await
+    .expect("persist the immutable source Observation");
+    let snapshot_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO device_snapshots (id,tenant_id,resource_id,observation_id,normalized_data,created_at) VALUES ($1,$2,$3,$4,$5::jsonb,$6)",
+        vec![
+            snapshot_id.into(),
+            owner.tenant_id.into(),
+            resource_id.into(),
+            observation_id.into(),
+            normalized.to_string().into(),
+            now.into(),
+        ],
+    ))
+    .await
+    .expect("persist the immutable source Snapshot");
+    let drift_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO drift_candidates (id,tenant_id,resource_id,observation_id,snapshot_id,path,desired_value,observed_value,status,first_seen_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,'/network/mtu',$6::jsonb,$7::jsonb,'pending',$8,$8)",
+        vec![
+            drift_id.into(),
+            owner.tenant_id.into(),
+            resource_id.into(),
+            observation_id.into(),
+            snapshot_id.into(),
+            json!(desired_mtu).to_string().into(),
+            json!(initial_mtu).to_string().into(),
+            now.into(),
+        ],
+    ))
+    .await
+    .expect("persist the single MTU Drift Candidate");
+
+    let root = std::env::temp_dir().join(format!("marron-h-{}", Uuid::new_v4().simple()));
+    fs::create_dir(&root).expect("create private Phase 3.3-H Device Agent root");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+        .expect("protect private Phase 3.3-H Device Agent root");
+    let _root_guard = DeviceAgentOperationsTempDir(root.clone());
+    let config_directory = root.join("core-agent-config");
+    fs::create_dir(&config_directory).expect("create Phase 3.3-H Core Agent config directory");
+    fs::set_permissions(&config_directory, fs::Permissions::from_mode(0o700))
+        .expect("protect Phase 3.3-H Core Agent config directory");
+    let mut agent = DeviceAgentOperationsAgent::create(
+        &root,
+        &config_directory,
+        owner.tenant_id,
+        resource_id,
+        interface,
+        DeviceAgentOperationsAgentOptions::default(),
+    )
+    .await;
+
+    let listener_a = TcpListener::bind(("127.0.0.1", 0)).expect("allocate Phase 3.3-H Core A port");
+    let listener_b = TcpListener::bind(("127.0.0.1", 0)).expect("allocate Phase 3.3-H Core B port");
+    let port_a = listener_a.local_addr().expect("read Core A port").port();
+    let port_b = listener_b.local_addr().expect("read Core B port").port();
+    drop((listener_a, listener_b));
+    let mut core_a = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &[resource_id],
+        &config_directory,
+        port_a,
+        &root,
+        true,
+    );
+    let mut core_b = DeviceAgentOperationsCore::start(
+        &database_url,
+        owner.tenant_id,
+        &[resource_id],
+        &config_directory,
+        port_b,
+        &root,
+        true,
+    );
+    core_a.wait_ready().await;
+    core_b.wait_ready().await;
+
+    let request_path = format!("/api/v1/drift/{drift_id}/decision");
+    let request_payload =
+        json!({"action":"plan","note":"Phase 3.3-H isolated end-to-end verification"});
+    let request_barrier = Arc::new(std::sync::Barrier::new(2));
+    let request_barrier_a = request_barrier.clone();
+    let request_url_a = core_a.url.clone();
+    let request_token_a = owner.token.clone();
+    let request_path_a = request_path.clone();
+    let request_payload_a = request_payload.clone();
+    let request_a = tokio::task::spawn_blocking(move || {
+        request_barrier_a.wait();
+        core_process_http_post(
+            &request_url_a,
+            &request_path_a,
+            &request_token_a,
+            &request_payload_a,
+        )
+    });
+    let request_barrier_b = request_barrier.clone();
+    let request_url_b = core_b.url.clone();
+    let request_token_b = owner.token.clone();
+    let request_b = tokio::task::spawn_blocking(move || {
+        request_barrier_b.wait();
+        core_process_http_post(
+            &request_url_b,
+            &request_path,
+            &request_token_b,
+            &request_payload,
+        )
+    });
+    let (request_a, request_b) = tokio::join!(request_a, request_b);
+    let (request_status_a, decision_a) = request_a.expect("join duplicate Drift request A");
+    let (request_status_b, decision_b) = request_b.expect("join duplicate Drift request B");
+    assert_eq!(request_status_a, 200, "Core A Drift request: {decision_a}");
+    assert_eq!(
+        request_status_b, 200,
+        "Core B duplicate Drift request: {decision_b}"
+    );
+    assert_eq!(decision_a["request_id"], decision_b["request_id"]);
+    assert_eq!(
+        decision_a["request_fingerprint"],
+        decision_b["request_fingerprint"]
+    );
+    assert_ne!(decision_a["deduplicated"], decision_b["deduplicated"]);
+    let request_id = Uuid::parse_str(
+        decision_a["request_id"]
+            .as_str()
+            .expect("Drift decision returns its Device Plan Request ID"),
+    )
+    .expect("Device Plan Request ID is a UUID");
+    let request_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM device_plan_requests WHERE tenant_id=$1 AND drift_candidate_id=$2",
+            vec![owner.tenant_id.into(), drift_id.into()],
+        ))
+        .await
+        .expect("count duplicate Plan Requests across both Cores")
+        .expect("Plan Request count row exists")
+        .try_get_by("count")
+        .expect("decode Plan Request count");
+    assert_eq!(
+        request_count, 1,
+        "duplicate same-fingerprint requests share one row"
+    );
+    let request_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let reconciliation_id = loop {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status,resource_reconciliation_id,result_code,result_message FROM device_plan_requests WHERE tenant_id=$1 AND id=$2",
+                vec![owner.tenant_id.into(), request_id.into()],
+            ))
+            .await
+            .expect("read durable Device Plan Request outcome")
+            .expect("Device Plan Request remains present");
+        let status: String = row.try_get_by("status").expect("decode request status");
+        let reconciliation_id: Option<Uuid> = row
+            .try_get_by("resource_reconciliation_id")
+            .expect("decode request Reconciliation link");
+        if let Some(reconciliation_id) = reconciliation_id {
+            assert!(
+                matches!(status.as_str(), "completed" | "deduplicated"),
+                "request must complete or deduplicate before planning, got {status}"
+            );
+            break reconciliation_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < request_deadline,
+            "two Core processes did not complete the Device Plan Request in time, status={status}"
+        );
+        if status == "failed" {
+            let code: Option<String> = row
+                .try_get_by("result_code")
+                .expect("decode request error code");
+            let message: Option<String> = row
+                .try_get_by("result_message")
+                .expect("decode request error message");
+            panic!("Device Plan Request failed, code={code:?}, message={message:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let request_reconciliation_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM resource_reconciliations WHERE tenant_id=$1 AND device_plan_request_id=$2",
+            vec![owner.tenant_id.into(), request_id.into()],
+        ))
+        .await
+        .expect("count Reconciliations attached to the canonical Request")
+        .expect("Request Reconciliation count row exists")
+        .try_get_by("count")
+        .expect("decode Request Reconciliation count");
+    assert_eq!(
+        request_reconciliation_count, 1,
+        "two Core Workers retain one Reconciliation"
+    );
+
+    let (typed_plan_status, typed_plan) = core_process_http_post_empty(
+        &core_a.url,
+        &format!("/api/v1/reconciliations/{reconciliation_id}/plan"),
+        &owner.token,
+    );
+    assert_eq!(
+        typed_plan_status, 200,
+        "create typed single-Resource MTU Plan: {typed_plan}"
+    );
+    let plan_id = Uuid::parse_str(
+        typed_plan["id"]
+            .as_str()
+            .or_else(|| typed_plan["plan"]["id"].as_str())
+            .expect("typed Plan response includes its Plan ID"),
+    )
+    .expect("typed Operation Plan ID is a UUID");
+    let (duplicate_plan_status, duplicate_plan) = core_process_http_post_empty(
+        &core_b.url,
+        &format!("/api/v1/reconciliations/{reconciliation_id}/plan"),
+        &owner.token,
+    );
+    assert_eq!(
+        duplicate_plan_status, 200,
+        "Core B retrieves the existing typed Plan"
+    );
+    assert_eq!(
+        duplicate_plan["id"]
+            .as_str()
+            .or_else(|| duplicate_plan["plan"]["id"].as_str()),
+        Some(plan_id.to_string().as_str()),
+        "repeated typed Plan request must return the same Plan"
+    );
+    let reconciliation_plan_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM operation_plans WHERE tenant_id=$1 AND reconciliation_id=$2",
+            vec![owner.tenant_id.into(), reconciliation_id.into()],
+        ))
+        .await
+        .expect("count Plans attached to the Reconciliation")
+        .expect("Reconciliation Plan count row exists")
+        .try_get_by("count")
+        .expect("decode Reconciliation Plan count");
+    assert_eq!(
+        reconciliation_plan_count, 1,
+        "one Reconciliation has one typed Plan"
+    );
+    let (preview_status, preview) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{plan_id}/preview"),
+        &owner.token,
+        &json!({}),
+    );
+    assert_eq!(preview_status, 200, "Preview typed MTU Plan: {preview}");
+    let plan_digest = preview["plan_digest"]
+        .as_str()
+        .expect("typed Plan Preview returns its digest")
+        .to_owned();
+    assert_eq!(preview["status"], "approval_required");
+    let (approval_status, approval) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/operations/plans/{plan_id}/approvals"),
+        &approver.token,
+        &json!({
+            "plan_digest":plan_digest,
+            "decision":"approved",
+            "comment":"Human approval for isolated Phase 3.3-H MTU verification"
+        }),
+    );
+    assert_eq!(
+        approval_status, 200,
+        "human Approval of typed MTU Plan: {approval}"
+    );
+
+    let (work_plan_status, work_plan) = core_process_http_post(
+        &core_a.url,
+        "/api/v1/work-plans",
+        &owner.token,
+        &json!({"title":"Phase 3.3-H approved MTU reconciliation"}),
+    );
+    assert_eq!(work_plan_status, 201, "create H WorkPlan: {work_plan}");
+    let work_plan_id = Uuid::parse_str(work_plan["id"].as_str().unwrap()).unwrap();
+    let (assignment_status, assignment) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/work-plans/{work_plan_id}/assignments"),
+        &owner.token,
+        &json!({
+            "expected_version":work_plan["version"],
+            "principal_id":owner.principal_id,
+            "assignment_kind":"responsible"
+        }),
+    );
+    assert_eq!(assignment_status, 201, "assign H WorkPlan: {assignment}");
+    let current_work_plan_version = assignment["version"].as_i64().unwrap_or(2);
+    let (target_status, target) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/work-plans/{work_plan_id}/targets"),
+        &owner.token,
+        &json!({
+            "expected_version":current_work_plan_version,
+            "resource_id":resource_id,
+            "target_role":"target"
+        }),
+    );
+    assert_eq!(
+        target_status, 201,
+        "add the single H Resource target: {target}"
+    );
+    let (work_plan_planned_status, work_plan_planned) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/work-plans/{work_plan_id}/plan"),
+        &owner.token,
+        &json!({"expected_version":current_work_plan_version+1}),
+    );
+    assert_eq!(
+        work_plan_planned_status, 200,
+        "plan H WorkPlan: {work_plan_planned}"
+    );
+    let task_client_request_id = Uuid::new_v4();
+    let task_payload = json!({
+        "work_plan_id":work_plan_id,
+        "expected_work_plan_version":work_plan_planned["version"],
+        "client_request_id":task_client_request_id
+    });
+    let (task_status, task) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/reconciliations/{reconciliation_id}/work-plan-task"),
+        &owner.token,
+        &task_payload,
+    );
+    assert_eq!(
+        task_status, 201,
+        "create explicitly bound Reconciliation Task: {task}"
+    );
+    let task_id = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+    let (duplicate_task_status, duplicate_task) = core_process_http_post(
+        &core_b.url,
+        &format!("/api/v1/reconciliations/{reconciliation_id}/work-plan-task"),
+        &owner.token,
+        &task_payload,
+    );
+    assert_eq!(
+        duplicate_task_status, 201,
+        "Core B repeats the same Task request"
+    );
+    assert_eq!(duplicate_task["id"], task_id.to_string());
+    let reconciliation_task_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND task_kind='resource.interface.mtu.set'",
+            vec![owner.tenant_id.into(), work_plan_id.into()],
+        ))
+        .await
+        .expect("count MTU Tasks in the H WorkPlan")
+        .expect("WorkPlan Task count row exists")
+        .try_get_by("count")
+        .expect("decode WorkPlan Task count");
+    assert_eq!(
+        reconciliation_task_count, 1,
+        "repeated client request creates one Task"
+    );
+    let (work_plan_started_status, work_plan_started) = core_process_http_post(
+        &core_a.url,
+        &format!("/api/v1/work-plans/{work_plan_id}/start"),
+        &owner.token,
+        &json!({
+            "expected_version":work_plan_planned["version"].as_i64().unwrap()+1,
+            "reason":"Start the explicitly approved single-Resource H reconciliation"
+        }),
+    );
+    assert_eq!(
+        work_plan_started_status, 200,
+        "start H WorkPlan: {work_plan_started}"
+    );
+    let task_version = task["version"]
+        .as_i64()
+        .expect("Task version is an integer");
+    let job_path = format!("/api/v1/work-plan-tasks/{task_id}/jobs");
+    let job_payload = json!({"expected_version":task_version});
+    let job_barrier = Arc::new(std::sync::Barrier::new(2));
+    let job_barrier_a = job_barrier.clone();
+    let job_url_a = core_a.url.clone();
+    let job_token_a = owner.token.clone();
+    let job_path_a = job_path.clone();
+    let job_payload_a = job_payload.clone();
+    let job_a = tokio::task::spawn_blocking(move || {
+        job_barrier_a.wait();
+        core_process_http_post(&job_url_a, &job_path_a, &job_token_a, &job_payload_a)
+    });
+    let job_barrier_b = job_barrier.clone();
+    let job_url_b = core_b.url.clone();
+    let job_token_b = owner.token.clone();
+    let job_b = tokio::task::spawn_blocking(move || {
+        job_barrier_b.wait();
+        core_process_http_post(&job_url_b, &job_path, &job_token_b, &job_payload)
+    });
+    let (job_a, job_b) = tokio::join!(job_a, job_b);
+    let (job_status_a, job_a) = job_a.expect("join duplicate Job enqueue A");
+    let (job_status_b, job_b) = job_b.expect("join duplicate Job enqueue B");
+    assert_eq!(job_status_a, 202, "Core A Job enqueue: {job_a}");
+    assert_eq!(job_status_b, 202, "Core B duplicate Job enqueue: {job_b}");
+    let job_id = Uuid::parse_str(job_a["job_id"].as_str().unwrap()).unwrap();
+    assert_eq!(job_b["job_id"], job_id.to_string());
+    let task_job_count: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM work_plan_task_jobs WHERE tenant_id=$1 AND task_id=$2",
+            vec![owner.tenant_id.into(), task_id.into()],
+        ))
+        .await
+        .expect("count duplicate Task Job links")
+        .expect("Task Job count row exists")
+        .try_get_by("count")
+        .expect("decode Task Job count");
+    assert_eq!(
+        task_job_count, 1,
+        "two Core enqueue requests retain one logical Job"
+    );
+
+    let (final_job_status, job_result, final_task_status) =
+        wait_device_agent_mtu_job(&db, owner.tenant_id, job_id).await;
+    assert_eq!(
+        final_job_status, "succeeded",
+        "the single approved MTU Job must succeed"
+    );
+    assert_eq!(final_task_status, "succeeded");
+    let job_result = job_result.expect("successful MTU Job has a durable result");
+    assert_eq!(job_result["operation"], "resource.interface.mtu.set");
+    assert_eq!(job_result["outcome"], "apply_verified_readback_pending");
+    assert_eq!(job_result["desired_state_verified"], false);
+    assert_eq!(job_result["resource_id"], resource_id.to_string());
+    assert_eq!(job_result["interface"], interface);
+    assert_eq!(job_result["mtu"], desired_mtu);
+
+    let applied_interface = Command::new("/usr/sbin/ip")
+        .args(["-j", "link", "show", "dev", interface])
+        .output()
+        .expect("inspect isolated dummy interface after Apply and Verify");
+    assert!(applied_interface.status.success());
+    let applied_interface: Value = serde_json::from_slice(&applied_interface.stdout)
+        .expect("decode isolated interface after Apply and Verify");
+    assert_eq!(applied_interface[0]["mtu"], desired_mtu);
+
+    let convergence_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let final_reconciliation_state = loop {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status FROM resource_reconciliations WHERE tenant_id=$1 AND id=$2",
+                vec![owner.tenant_id.into(), reconciliation_id.into()],
+            ))
+            .await
+            .expect("read final Reconciliation state")
+            .expect("H Reconciliation remains persisted");
+        let status: String = row
+            .try_get_by("status")
+            .expect("decode Reconciliation state");
+        if matches!(
+            status.as_str(),
+            "converged" | "conflict" | "indeterminate" | "failed"
+        ) {
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < convergence_deadline,
+            "Reconciliation did not reach a terminal verification state, current={status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_reconciliation_state, "converged",
+        "fresh post-Apply Discovery must verify the Desired MTU"
+    );
+
+    let evidence = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT job.attempts, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='apply' AND run.status='succeeded')::bigint AS apply_runs, \
+                    (SELECT count(*) FROM operation_runs run WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='verify' AND run.status='succeeded')::bigint AS verify_runs, \
+                    (SELECT count(*) FROM operation_device_commands command JOIN operation_runs run ON run.tenant_id=command.tenant_id AND run.id=command.run_id WHERE run.tenant_id=job.tenant_id AND run.job_id=job.id AND run.phase='apply' AND command.status='succeeded')::bigint AS apply_commands, \
+                    (SELECT count(*) FROM resource_execution_ownerships owner WHERE owner.tenant_id=job.tenant_id AND owner.job_id=job.id) AS remaining_owners, \
+                    (SELECT count(*) FROM reconciliation_work_plan_task_bindings binding WHERE binding.tenant_id=job.tenant_id AND binding.reconciliation_id=$3 AND binding.operation_plan_id=$4 AND binding.work_plan_id=$5 AND binding.task_id=$6)::bigint AS immutable_bindings, \
+                    (SELECT count(*) FROM event_outbox event WHERE event.tenant_id=job.tenant_id AND event.aggregate_id=job.id)::bigint AS job_outbox_events \
+             FROM jobs job WHERE job.tenant_id=$1 AND job.id=$2",
+            vec![
+                owner.tenant_id.into(),
+                job_id.into(),
+                reconciliation_id.into(),
+                plan_id.into(),
+                work_plan_id.into(),
+                task_id.into(),
+            ],
+        ))
+        .await
+        .expect("inspect persisted H Run, ownership, binding, and Outbox evidence")
+        .expect("H Job evidence row exists");
+    assert_eq!(evidence.try_get_by::<i16, _>("attempts").unwrap(), 1);
+    assert_eq!(evidence.try_get_by::<i64, _>("apply_runs").unwrap(), 1);
+    assert_eq!(evidence.try_get_by::<i64, _>("verify_runs").unwrap(), 1);
+    assert_eq!(evidence.try_get_by::<i64, _>("apply_commands").unwrap(), 1);
+    assert_eq!(
+        evidence.try_get_by::<i64, _>("remaining_owners").unwrap(),
+        0
+    );
+    assert_eq!(
+        evidence.try_get_by::<i64, _>("immutable_bindings").unwrap(),
+        1
+    );
+    assert!(evidence.try_get_by::<i64, _>("job_outbox_events").unwrap() >= 1);
+
+    eprintln!(
+        "Phase 3.3-H single-Resource/two-Core evidence: resource={resource_id}, request={request_id}, reconciliation={reconciliation_id}, plan={plan_id}, work_plan={work_plan_id}, task={task_id}, job={job_id}, attempts=1, apply_runs=1, verify_runs=1, apply_commands=1, post_apply_observation={final_reconciliation_state}, owners=0, job_outbox_events={}",
+        evidence.try_get_by::<i64, _>("job_outbox_events").unwrap(),
+    );
+
+    agent.process.kill_and_wait();
+    core_a.process.kill_and_wait();
+    core_b.process.kill_and_wait();
+    db.close()
+        .await
+        .expect("close disposable Phase 3.3-H PostgreSQL database");
 }
