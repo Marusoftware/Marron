@@ -3554,13 +3554,21 @@ async fn phase3_d2_full_core_distinct_jobs_compete_for_one_resource_across_proce
     let winning_job_id = winners[0].id;
     let losing_job_id = losers[0].id;
     for job in &completed {
-        assert_eq!(job.attempts, 1, "neither competing Job may be replayed");
         let attempts = crate::jobs::list_job_attempts(&db, owner.tenant_id, job.id, 10)
             .await
             .expect("read each production Job Attempt");
-        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts.len(),
+            job.attempts as usize,
+            "the Job attempt counter must match its durable Attempt history"
+        );
         assert_eq!(attempts[0].status, job.status);
         if job.id == winning_job_id {
+            assert_eq!(
+                attempts.len(),
+                1,
+                "a Job with an unknown external outcome must not be replayed"
+            );
             assert!(attempts[0].external_started_at.is_some());
             assert_eq!(
                 attempts[0].error_code.as_deref(),
@@ -3568,8 +3576,16 @@ async fn phase3_d2_full_core_distinct_jobs_compete_for_one_resource_across_proce
             );
         } else {
             assert!(
-                attempts[0].external_started_at.is_none(),
-                "the competing Job must fail before its external-start marker"
+                attempts
+                    .iter()
+                    .all(|attempt| attempt.external_started_at.is_none()),
+                "the competing read-only Job must remain before its external boundary"
+            );
+            assert!(
+                attempts
+                    .iter()
+                    .all(|attempt| attempt.retry_safety == "idempotent"),
+                "retries while waiting for a Resource are permitted only for the read-only idempotent handler"
             );
         }
     }
