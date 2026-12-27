@@ -660,6 +660,133 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         "Resource B after explicit reconciliation",
     )?;
     assert_mtu("marron1", 1460).await?;
+
+    // Linux removes IPv4 secondary addresses with their primary when
+    // promote_secondaries is disabled. The Agent must refuse that collateral
+    // change and still permit removing a secondary on its own.
+    let primary = "198.51.100.20/24";
+    let secondary = "198.51.100.21/24";
+    for (generation, cidr) in [(4, primary), (5, secondary)] {
+        let add = address_command(
+            &spec_b,
+            generation,
+            "add_address",
+            cidr,
+            Some("global"),
+            "apply",
+            None,
+        );
+        let operation_id = add.envelope.operation_id;
+        assert_succeeded(
+            device_agent::submit_device_command(&spec_b.client, add).await?,
+            operation_id,
+            "IPv4 primary / secondary Add",
+        )?;
+        assert_address_present(&spec_b.interface, cidr, true).await?;
+    }
+    let remove_primary =
+        address_command(&spec_b, 6, "remove_address", primary, None, "apply", None);
+    let blocked_primary =
+        device_agent::submit_device_command(&spec_b.client, remove_primary).await?;
+    if blocked_primary.status != "failed" {
+        return Err(format!(
+            "removing an IPv4 primary with dependents should fail, got {}",
+            blocked_primary.status
+        ));
+    }
+    assert_address_present(&spec_b.interface, primary, true).await?;
+    assert_address_present(&spec_b.interface, secondary, true).await?;
+
+    let remove_secondary =
+        address_command(&spec_b, 7, "remove_address", secondary, None, "apply", None);
+    let remove_secondary_id = remove_secondary.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, remove_secondary).await?,
+        remove_secondary_id,
+        "IPv4 secondary Remove",
+    )?;
+    assert_address_present(&spec_b.interface, secondary, false).await?;
+    assert_address_present(&spec_b.interface, primary, true).await?;
+    let remove_primary =
+        address_command(&spec_b, 8, "remove_address", primary, None, "apply", None);
+    let remove_primary_id = remove_primary.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, remove_primary).await?,
+        remove_primary_id,
+        "IPv4 primary Remove after secondary cleanup",
+    )?;
+    assert_address_present(&spec_b.interface, primary, false).await?;
+
+    // Verify the inverse direction too. Removing an address and then
+    // compensating with an Add must restore it through the fenced Rollback.
+    let rollback_address = "203.0.113.30/24";
+    let add_for_remove_rollback = address_command(
+        &spec_b,
+        9,
+        "add_address",
+        rollback_address,
+        Some("global"),
+        "apply",
+        None,
+    );
+    let add_for_remove_rollback_id = add_for_remove_rollback.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, add_for_remove_rollback).await?,
+        add_for_remove_rollback_id,
+        "Remove Rollback fixture Add",
+    )?;
+    let remove_for_rollback = address_command(
+        &spec_b,
+        10,
+        "remove_address",
+        rollback_address,
+        None,
+        "apply",
+        None,
+    );
+    let remove_for_rollback_id = remove_for_rollback.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, remove_for_rollback).await?,
+        remove_for_rollback_id,
+        "Remove Rollback fixture Remove",
+    )?;
+    assert_address_present(&spec_b.interface, rollback_address, false).await?;
+    let restore_removed_address = address_command(
+        &spec_b,
+        11,
+        "add_address",
+        rollback_address,
+        Some("global"),
+        "rollback",
+        Some(remove_for_rollback_id),
+    );
+    let restore_removed_address_id = restore_removed_address.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, restore_removed_address).await?,
+        restore_removed_address_id,
+        "Remove Rollback restore Add",
+    )?;
+    assert_address_present(&spec_b.interface, rollback_address, true).await?;
+    let cleanup_restored_address = address_command(
+        &spec_b,
+        12,
+        "remove_address",
+        rollback_address,
+        None,
+        "apply",
+        None,
+    );
+    let cleanup_restored_address_id = cleanup_restored_address.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, cleanup_restored_address).await?,
+        cleanup_restored_address_id,
+        "Remove Rollback fixture cleanup",
+    )?;
+    assert_address_present(&spec_b.interface, rollback_address, false).await?;
+    println!(
+        "PASS: IPv4 primary removal preserves dependent secondary addresses and both address Rollback directions are fenced"
+    );
+
     println!("PASS: two independent Resources retain separate outcomes during a partial failure");
 
     agent_a.stop()?;

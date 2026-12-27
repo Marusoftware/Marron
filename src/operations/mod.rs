@@ -1744,6 +1744,31 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
             ));
         }
         if action == Some("remove_address") {
+            for observation in [
+                &source_observation.normalized_data,
+                &current_observation.normalized_data,
+            ] {
+                let interface_records =
+                    crate::interface_address::observed_interface_address_records(
+                        observation,
+                        &binding.interface_name,
+                    );
+                let target_records = interface_records
+                    .iter()
+                    .copied()
+                    .filter(|record| crate::adapters::address_record_matches(record, cidr))
+                    .collect::<Vec<_>>();
+                if target_records.len() == 1
+                    && crate::device_agent::ipv4_primary_removal_would_drop_secondaries(
+                        target_records[0],
+                        &interface_records,
+                    )
+                {
+                    return Err(OperationsError::Conflict(
+                        "removing this IPv4 primary would also remove secondary addresses in the same subnet",
+                    ));
+                }
+            }
             let target_ip = cidr
                 .split_once('/')
                 .and_then(|(host, _)| host.parse::<std::net::IpAddr>().ok());

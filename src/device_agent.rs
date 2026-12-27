@@ -2347,31 +2347,37 @@ impl DeviceAgent {
                 &["-j", "address", "show", "dev", interface],
             )
             .await?;
-        let mut matching = Vec::new();
-        for record in state.as_array().into_iter().flatten() {
-            for item in record
-                .get("addr_info")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+        let interface_records = state
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|record| record.get("ifname").and_then(Value::as_str) == Some(interface))
+            .flat_map(|record| {
+                record
+                    .get("addr_info")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        let matching = interface_records
+            .iter()
+            .copied()
+            .filter(|item| {
                 let Some(local) = item.get("local").and_then(Value::as_str) else {
-                    continue;
+                    return false;
                 };
                 let Some(prefix_length) = item.get("prefixlen").and_then(Value::as_u64) else {
-                    continue;
+                    return false;
                 };
                 let Ok(observed_ip) = local.parse::<std::net::IpAddr>() else {
-                    continue;
+                    return false;
                 };
-                if observed_ip == target_ip
+                observed_ip == target_ip
                     && observed_ip.is_ipv4() == target_ip.is_ipv4()
                     && prefix_length == u64::from(target_prefix)
-                {
-                    matching.push(item);
-                }
-            }
-        }
+            })
+            .collect::<Vec<_>>();
         let action = intent
             .get("action")
             .and_then(Value::as_str)
@@ -2394,6 +2400,13 @@ impl DeviceAgent {
             ));
         }
         let item = matching[0];
+        if ipv4_primary_removal_would_drop_secondaries(item, &interface_records) {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "ipv4_primary_has_secondary_dependents",
+                "removing this IPv4 primary would also remove secondary addresses in the same subnet",
+            ));
+        }
         let local = item
             .get("local")
             .and_then(Value::as_str)
@@ -2830,6 +2843,63 @@ fn validate_ip_cidr(value: Option<&Value>) -> AgentResult<String> {
         ));
     }
     Ok(format!("{ip}/{prefix}"))
+}
+
+/// Linux IPv4 removes secondary addresses in a subnet when its primary is
+/// deleted and `promote_secondaries` is disabled. Reject that primary removal
+/// when the same Interface currently has dependent secondary addresses.
+pub(crate) fn ipv4_primary_removal_would_drop_secondaries(
+    target_record: &Value,
+    interface_records: &[&Value],
+) -> bool {
+    let Some(target_address) = target_record
+        .get("local")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
+    else {
+        return false;
+    };
+    let Some(target_prefix) = target_record
+        .get("prefixlen")
+        .and_then(Value::as_u64)
+        .filter(|prefix| *prefix <= 32)
+    else {
+        return false;
+    };
+    if target_record.get("secondary").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+
+    let mask = if target_prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - target_prefix)
+    };
+    let target_network = u32::from(target_address) & mask;
+
+    interface_records.iter().any(|record| {
+        if record.get("secondary").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let Some(address) = record
+            .get("local")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
+        else {
+            return false;
+        };
+        let Some(prefix) = record
+            .get("prefixlen")
+            .and_then(Value::as_u64)
+            .filter(|prefix| *prefix <= 32)
+        else {
+            return false;
+        };
+        if prefix != target_prefix || address == target_address {
+            return false;
+        }
+        (u32::from(address) & mask) == target_network
+    })
 }
 
 fn valid_interface_name(value: &str) -> bool {

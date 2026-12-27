@@ -174,6 +174,26 @@ pub(crate) fn resolve_interface_address_state(
     Ok((state, pointer))
 }
 
+/// Return the address records observed on one authorized Interface.
+pub(crate) fn observed_interface_address_records<'a>(
+    normalized_observation: &'a Value,
+    interface_name: &str,
+) -> Vec<&'a Value> {
+    normalized_observation
+        .get("addresses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface_name))
+        .flat_map(|item| {
+            item.get("addr_info")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ManagedIpamAssignment {
     pub(crate) cidr: String,
@@ -306,6 +326,7 @@ mod tests {
         AddressDesiredState, AddressObservedState, canonical_unicast_cidr,
         cidr_from_desired_state_path, json_pointer_for_cidr, resolve_interface_address_state,
     };
+    use crate::device_agent::ipv4_primary_removal_would_drop_secondaries;
     use serde_json::json;
 
     #[test]
@@ -400,5 +421,29 @@ mod tests {
             resolve_interface_address_state(&duplicate_interface, "eth0", "2001:db8::10/64")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ipv4_address_primary_removal_is_blocked_when_linux_would_drop_secondaries() {
+        let primary = json!({"local":"192.0.2.10","prefixlen":24,"scope":"global"});
+        let secondary =
+            json!({"local":"192.0.2.11","prefixlen":24,"scope":"global","secondary":true});
+        let other_subnet =
+            json!({"local":"192.0.3.11","prefixlen":24,"scope":"global","secondary":true});
+        let different_prefix =
+            json!({"local":"192.0.2.130","prefixlen":25,"scope":"global","secondary":true});
+
+        assert!(ipv4_primary_removal_would_drop_secondaries(
+            &primary,
+            &[&primary, &secondary]
+        ));
+        assert!(!ipv4_primary_removal_would_drop_secondaries(
+            &secondary,
+            &[&primary, &secondary]
+        ));
+        assert!(!ipv4_primary_removal_would_drop_secondaries(
+            &primary,
+            &[&primary, &other_subnet, &different_prefix]
+        ));
     }
 }

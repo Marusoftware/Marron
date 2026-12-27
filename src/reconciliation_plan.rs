@@ -456,6 +456,25 @@ pub async fn create_typed_mtu_plan(
                     "the selected address is explicitly configured as a management endpoint and cannot be removed".into(),
                 ));
             }
+            let interface_records = crate::interface_address::observed_interface_address_records(
+                &source_observation.normalized_data,
+                &interface_name,
+            );
+            let target_records = interface_records
+                .iter()
+                .copied()
+                .filter(|record| crate::adapters::address_record_matches(record, cidr))
+                .collect::<Vec<_>>();
+            if target_records.len() == 1
+                && crate::device_agent::ipv4_primary_removal_would_drop_secondaries(
+                    target_records[0],
+                    &interface_records,
+                )
+            {
+                return Err(ReconciliationPlanError::Conflict(
+                    "removing this IPv4 primary would also remove secondary addresses in the same subnet".into(),
+                ));
+            }
         }
         Some((assignment, pointer))
     } else {

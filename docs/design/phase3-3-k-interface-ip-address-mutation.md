@@ -1,6 +1,6 @@
 # Phase 3.3-K — Interface IPv4 / IPv6 Address Mutation
 
-**Status:** Implementation and disposable Network Namespace Device Agent verification are complete. Core compilation and focused address unit tests pass. PostgreSQL-backed Reconciliation / IPAM integration coverage remains pending.
+**Status:** Implementation, Core tests, PostgreSQL-backed IPAM resolver / Observation projection tests, and disposable Network Namespace Device Agent verification are complete. The full address-specific Drift-to-Job execution lifecycle still needs one dedicated PostgreSQL end-to-end test.
 **Base:** `a938b5e7c273c6176b281e699dc7e16406d82380` (`origin/main` at implementation start).
 **Branch:** `codex/phase3-3-k-interface-address-mutation`.
 **Scope:** One Tenant, one Resource, one Inventory Interface, one explicitly managed unicast IPAM Assignment, and one IPv4 or IPv6 address Add / Remove mutation.
@@ -32,7 +32,7 @@ Plan provenance retains the existing Reconciliation, Desired State, Drift, Obser
 
 ## 3. Apply, Verify, Rollback, and fencing
 
-The Linux Native Adapter emits fixed `ip address add` or `ip address del` argument vectors. The enrolled Device Agent checks the exact address state immediately before dispatch. Add fails if the address is already present. Remove requires exactly one matching address on the selected Interface. The Agent does not accept an arbitrary executable, shell fragment, script, or caller-selected command option.
+The Linux Native Adapter emits fixed `ip address add` or `ip address del` argument vectors. The enrolled Device Agent checks the exact address state immediately before dispatch. Add fails if the address is already present. Remove requires exactly one matching address on the selected Interface. The Agent also refuses to remove an IPv4 primary while same-subnet secondary addresses are present. Linux can remove those secondary addresses with their primary when `promote_secondaries` is disabled, so the operation is rejected to preserve the Interface's other addresses. The Agent does not accept an arbitrary executable, shell fragment, script, or caller-selected command option.
 
 The older `set_address` / `ip address replace` action is disabled in both Core Adapter validation and Device Agent intent validation. It did not carry the IPAM-backed Reconciliation evidence or a supported fenced inverse operation, so leaving it enabled would provide a path around this contract.
 
@@ -65,7 +65,7 @@ Implemented:
 - Desired / Observed address-state projection and typed Drift-to-Plan transitions.
 - Preview, Digest, separate human Approval, Operations Ownership, and Device Agent fencing reuse.
 - Fixed Add / Remove, Verify, conservative Rollback, and NonReplayable / Indeterminate handling.
-- Disposable Network Namespace Agent tests for IPv4 / IPv6 Add / Remove, IPv6 link-local scope, duplicate Add rejection, finite-lifetime protection, and fenced Add Rollback.
+- Disposable Network Namespace Agent tests for IPv4 / IPv6 Add / Remove, IPv6 link-local scope, duplicate Add rejection, finite-lifetime protection, IPv4 primary / secondary preservation, and both fenced Rollback directions.
 
 Deferred or unsupported:
 
@@ -84,10 +84,10 @@ Completed in the isolated implementation Worktree:
 - `cargo fmt --all` — passed.
 - `cargo check` — passed.
 - `cargo check --features device-agent-netns-tests --bin marron-device-agent-netns-harness` — passed.
-- `cargo test --locked address_ -- --nocapture` — 7 passed.
-- `cargo test --locked` — 86 passed, 0 failed, 113 ignored because they require disposable PostgreSQL or separate-process integration infrastructure.
-- `bash scripts/test-device-agent-netns.sh` — passed. Output confirmed IPv4 / IPv6 Add / Remove, duplicate rejection, finite-lifetime protection, fenced Rollback, existing fencing / concurrency / restart / ambiguous-response checks, and namespace teardown. Host networking was not modified.
+- `cargo test --locked address_ -- --nocapture` — 8 passed.
+- `cargo test --locked` — 87 passed, 0 failed, 113 ignored because they require disposable PostgreSQL or separate-process integration infrastructure.
+- `bash scripts/test-device-agent-netns.sh` — passed. Output confirmed IPv4 / IPv6 Add / Remove, duplicate rejection, finite-lifetime protection, IPv4 primary / secondary preservation, fenced Add and Remove Rollback, existing fencing / concurrency / restart / ambiguous-response checks, and namespace teardown. Host networking was not modified.
 - `MARRON_TEST_FILTER=phase2_ipam_http_api_integration bash scripts/test-integration.sh` — passed against a fresh disposable PostgreSQL 18 container. The test directly exercised the mutation-side IPAM resolver for managed IPv4 / IPv6 Assignments, rejected a Resource / Interface mismatch and Prefixless Assignment, and verified `static`, `dynamic`, `absent`, and `unmanaged` Observation projections.
 - Existing PostgreSQL suites for IPAM, Operations, Reconciliation domain transitions, typed Plan provenance, and Preview / Digest / Approval invalidation — 5 passed against a disposable PostgreSQL 18 container.
 
-The disposable namespace harness exercises the real Device Agent process and kernel-visible state on dummy interfaces. PostgreSQL coverage now exercises the address IPAM resolver and Observation projection, as well as the existing Reconciliation and Plan foundations. The complete address-specific Drift-to-Plan-to-Job-to-convergence lifecycle remains deferred pending a dedicated end-to-end integration test.
+The disposable namespace harness exercises the real Device Agent process and kernel-visible state on dummy interfaces. PostgreSQL coverage exercises the address IPAM resolver and Observation projection, as well as the existing Reconciliation and Plan foundations. The complete address-specific Drift-to-Plan-to-Job-to-convergence lifecycle remains deferred pending a dedicated end-to-end integration test.
