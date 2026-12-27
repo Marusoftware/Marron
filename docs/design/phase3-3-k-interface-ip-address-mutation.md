@@ -1,6 +1,6 @@
 # Phase 3.3-K — Interface IPv4 / IPv6 Address Mutation
 
-**Status:** Implementation, Core tests, PostgreSQL-backed IPAM resolver / Observation projection tests, and disposable Network Namespace Device Agent verification are complete. The full address-specific Drift-to-Job execution lifecycle still needs one dedicated PostgreSQL end-to-end test.
+**Status:** Implementation, Core tests, PostgreSQL-backed IPAM resolver / Observation projection tests, address-specific Reconciliation Plan / Preview / Approval / WorkPlan Job handoff coverage, and disposable Network Namespace Device Agent verification are complete. Address-specific Apply / Verify / Rollback orchestration and final Reconciliation convergence still need a dedicated PostgreSQL end-to-end test.
 **Base:** `a938b5e7c273c6176b281e699dc7e16406d82380` (`origin/main` at implementation start).
 **Branch:** `codex/phase3-3-k-interface-address-mutation`.
 **Scope:** One Tenant, one Resource, one Inventory Interface, one explicitly managed unicast IPAM Assignment, and one IPv4 or IPv6 address Add / Remove mutation.
@@ -64,6 +64,7 @@ Implemented:
 - Read-only IPAM allocation, Prefix, VRF, L2Domain, scope, and duplicate validation.
 - Desired / Observed address-state projection and typed Drift-to-Plan transitions.
 - Preview, Digest, separate human Approval, Operations Ownership, and Device Agent fencing reuse.
+- PostgreSQL-backed address Drift mapping, immutable Interface provenance, Add / Remove Preview risk classification, separate human Approval, and NonReplayable WorkPlan Job handoff.
 - Fixed Add / Remove, Verify, conservative Rollback, and NonReplayable / Indeterminate handling.
 - Disposable Network Namespace Agent tests for IPv4 / IPv6 Add / Remove, IPv6 link-local scope, duplicate Add rejection, finite-lifetime protection, IPv4 primary / secondary preservation, and both fenced Rollback directions.
 
@@ -74,7 +75,7 @@ Deferred or unsupported:
 - DHCP / RA lease and protocol-service coordination. Dynamic addresses are protected and cannot be directly removed.
 - Removal protection against management endpoints that are not represented in the selected Discovery Authorization target. All Remove operations remain high risk.
 - Unusual point-to-point, custom broadcast, custom route, or other address attributes not preserved by the bounded inverse command.
-- Full PostgreSQL end-to-end tests for address-specific source Drift, typed address Plan / Preview / Approval, WorkPlan Job binding, Apply / Verify / Rollback orchestration, and final Reconciliation convergence. The IPAM assignment resolver and Observation projection are covered directly against PostgreSQL, while the complete address execution lifecycle is not yet covered by one end-to-end database test.
+- Full PostgreSQL end-to-end tests for address-specific Apply / Verify / Rollback orchestration and final Reconciliation convergence. Address Drift, typed Plan / Preview / Approval, WorkPlan Job binding, and the no-execution-on-enqueue boundary are covered. Device Agent Add / Remove and both Rollback directions are separately exercised against real dummy interfaces in the disposable namespace harness.
 - Real host networking changes or automatic production activation.
 
 ## 6. Verification evidence
@@ -85,9 +86,10 @@ Completed in the isolated implementation Worktree:
 - `cargo check` — passed.
 - `cargo check --features device-agent-netns-tests --bin marron-device-agent-netns-harness` — passed.
 - `cargo test --locked address_ -- --nocapture` — 8 passed.
-- `cargo test --locked` — 87 passed, 0 failed, 113 ignored because they require disposable PostgreSQL or separate-process integration infrastructure.
+- `cargo test --locked` — 87 passed, 0 failed, 114 ignored because they require disposable PostgreSQL or separate-process integration infrastructure.
 - `bash scripts/test-device-agent-netns.sh` — passed. Output confirmed IPv4 / IPv6 Add / Remove, duplicate rejection, finite-lifetime protection, IPv4 primary / secondary preservation, fenced Add and Remove Rollback, existing fencing / concurrency / restart / ambiguous-response checks, and namespace teardown. Host networking was not modified.
 - `MARRON_TEST_FILTER=phase2_ipam_http_api_integration bash scripts/test-integration.sh` — passed against a fresh disposable PostgreSQL 18 container. The test directly exercised the mutation-side IPAM resolver for managed IPv4 / IPv6 Assignments, rejected a Resource / Interface mismatch and Prefixless Assignment, and verified `static`, `dynamic`, `absent`, and `unmanaged` Observation projections.
+- `MARRON_TEST_FILTER=reconciliation_plan_maps_ipam_backed_interface_address_and_hands_off_non_replayable_job bash scripts/test-integration.sh` — passed against a fresh disposable PostgreSQL 18 container. It mapped IPv4 Add and Remove Drift, checked the immutable Interface / JSON Pointer binding and IPAM-derived Add scope, required separate human Approval, classified Remove as critical management-connection risk, and enqueued the address mutation as a NonReplayable Job without creating an Operation Run.
 - Existing PostgreSQL suites for IPAM, Operations, Reconciliation domain transitions, typed Plan provenance, and Preview / Digest / Approval invalidation — 5 passed against a disposable PostgreSQL 18 container.
 
-The disposable namespace harness exercises the real Device Agent process and kernel-visible state on dummy interfaces. PostgreSQL coverage exercises the address IPAM resolver and Observation projection, as well as the existing Reconciliation and Plan foundations. The complete address-specific Drift-to-Plan-to-Job-to-convergence lifecycle remains deferred pending a dedicated end-to-end integration test.
+The disposable namespace harness exercises the real Device Agent process and kernel-visible state on dummy interfaces. PostgreSQL coverage now exercises the address-specific path through queued Job handoff. Worker Apply / Verify / Rollback and final Reconciliation convergence remain covered by the shared execution implementation and its existing generic integration coverage, but do not yet have one dedicated address-specific PostgreSQL end-to-end test.

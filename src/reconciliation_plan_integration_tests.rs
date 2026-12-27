@@ -1,4 +1,4 @@
-//! PostgreSQL integration coverage for Phase 3.3-C typed MTU Plan mapping.
+//! PostgreSQL integration coverage for typed interface Reconciliation Plans.
 
 #[cfg(test)]
 mod tests {
@@ -301,19 +301,31 @@ mod tests {
                 .resource_ids
                 .first()
                 .ok_or_else(|| AdapterError::Failed("test Preview requires one Resource".into()))?;
+            let action = request
+                .desired_state
+                .get("action")
+                .and_then(serde_json::Value::as_str);
+            let management_connection_risk = action == Some("remove_address");
+            let risk_level = match action {
+                Some("add_address") => "high",
+                Some("remove_address") => "critical",
+                _ => "normal",
+            };
             Ok(AdapterPlan {
                 required_capabilities: vec!["config.validate".into()],
                 steps: vec![AdapterPlanStep {
                     resource_id: Some(resource_id),
                     capability: "config.validate".into(),
                     action: request.operation,
-                    description: "Validate the typed Linux MTU change".into(),
+                    description: "Validate the typed Linux interface change".into(),
                     before_state: Some(serde_json::json!({"mtu":9000})),
                     desired_state: request.desired_state,
                     rollback_supported: false,
-                    management_connection_risk: false,
+                    management_connection_risk,
                 }],
-                impact: vec![serde_json::json!({"resource_id":resource_id,"kind":"interface_mtu"})],
+                impact: vec![
+                    serde_json::json!({"resource_id":resource_id,"kind":"interface_mutation"}),
+                ],
                 validation: vec![ValidationResult {
                     severity: "info".into(),
                     code: "typed_mtu_preview".into(),
@@ -323,8 +335,8 @@ mod tests {
                 preconditions: serde_json::json!({"safe_preview_only":true}),
                 backup_supported: false,
                 rollback_supported: false,
-                management_connection_risk: false,
-                risk_level: "normal".into(),
+                management_connection_risk,
+                risk_level: risk_level.into(),
             })
         }
 
@@ -699,6 +711,175 @@ mod tests {
             tenant_id,
             principal_id,
             approver_id,
+            resource_id,
+            authorization_id,
+            interface_id,
+            reconciliation_id: reconciliation.id,
+        }
+    }
+
+    async fn interface_address_fixture(
+        desired_address_state: &str,
+        observed_address_state: &str,
+    ) -> Fixture {
+        assert!(matches!(desired_address_state, "static" | "absent"));
+        assert!(matches!(observed_address_state, "static" | "absent"));
+        assert_ne!(desired_address_state, observed_address_state);
+
+        // Reuse the isolated tenant and two active human principals, then put
+        // the address scenario on its own Resource so the original MTU fixture
+        // remains independent and untouched.
+        let base = fixture(1500, 9000, 9000).await;
+        let resource_id = Uuid::new_v4();
+        let source_id = Uuid::new_v4();
+        let authorization_id = Uuid::new_v4();
+        let interface_id = Uuid::new_v4();
+        let l2_domain_id = Uuid::new_v4();
+        let prefix_id = Uuid::new_v4();
+        let ip_address_id = Uuid::new_v4();
+        let assignment_id = Uuid::new_v4();
+        let desired_state_id = Uuid::new_v4();
+        let observation_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let drift_id = Uuid::new_v4();
+        let request_id = Uuid::new_v4();
+        let cidr = "198.51.100.10/24";
+        let desired_state = json!({
+            "network":{"addresses":{cidr:desired_address_state}}
+        });
+        let normalized = json!({
+            "interfaces":[{"name":"eth0","mtu":1500}],
+            "addresses":[{"ifname":"eth0","addr_info":if observed_address_state == "static" {
+                vec![json!({
+                    "local":"198.51.100.10",
+                    "prefixlen":24,
+                    "scope":"global",
+                    "protocol":"static",
+                    "valid_life_time":"forever",
+                    "preferred_life_time":"forever"
+                })]
+            } else {
+                Vec::new()
+            }}],
+            "network":{"addresses":{cidr:observed_address_state}}
+        });
+        let now = Utc::now();
+
+        for (sql, values) in [
+            (
+                "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','interface-address-fixture')",
+                vec![resource_id.into(), base.tenant_id.into()],
+            ),
+            (
+                "INSERT INTO policy_rules (id,tenant_id,principal_id,resource_id,action,effect) VALUES ($1,$2,$3,$4,'operations:approve','allow')",
+                vec![Uuid::new_v4().into(), base.tenant_id.into(), base.approver_id.into(), resource_id.into()],
+            ),
+            (
+                "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,'interface-address-fixture','test',$3)",
+                vec![source_id.into(), base.tenant_id.into(), base.principal_id.into()],
+            ),
+            (
+                "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) VALUES ($1,$2,$3,$4,'linux-native','[\"ssh\"]'::jsonb,'[\"network.read\",\"network.address.write\"]'::jsonb,$5::jsonb,true,true,true,$6)",
+                vec![
+                    authorization_id.into(), base.tenant_id.into(), source_id.into(), resource_id.into(),
+                    json!({"host":"192.0.2.10","interface":"eth0","tenant_id":base.tenant_id,"resource_id":resource_id,"management_address":"192.0.2.10"}).to_string().into(),
+                    base.principal_id.into(),
+                ],
+            ),
+            (
+                "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type,mtu) VALUES ($1,$2,$3,'eth0','ethernet',1500)",
+                vec![interface_id.into(), base.tenant_id.into(), resource_id.into()],
+            ),
+            (
+                "INSERT INTO l2_domains (id,tenant_id,name) VALUES ($1,$2,'interface-address-fixture-l2')",
+                vec![l2_domain_id.into(), base.tenant_id.into()],
+            ),
+            (
+                "INSERT INTO interface_l2_domain_memberships (tenant_id,interface_id,l2_domain_id) VALUES ($1,$2,$3)",
+                vec![base.tenant_id.into(), interface_id.into(), l2_domain_id.into()],
+            ),
+            (
+                "INSERT INTO ip_prefixes (id,tenant_id,prefix,l2_domain_id,vrf_id,management_state) VALUES ($1,$2,'198.51.100.0/24',$3,NULL,'managed')",
+                vec![prefix_id.into(), base.tenant_id.into(), l2_domain_id.into()],
+            ),
+            (
+                "INSERT INTO ip_addresses (id,tenant_id,address,address_type,scope,management_state) VALUES ($1,$2,'198.51.100.10','unicast','global','managed')",
+                vec![ip_address_id.into(), base.tenant_id.into()],
+            ),
+            (
+                "INSERT INTO ip_assignments (id,tenant_id,interface_id,ip_address_id,l2_domain_id,vrf_id,prefix_id,assignment_type,management_state) VALUES ($1,$2,$3,$4,$5,NULL,$6,'secondary','managed')",
+                vec![assignment_id.into(), base.tenant_id.into(), interface_id.into(), ip_address_id.into(), l2_domain_id.into(), prefix_id.into()],
+            ),
+            (
+                "INSERT INTO resource_desired_states (id,tenant_id,resource_id,state,version,updated_by_principal_id,created_at,updated_at) VALUES ($1,$2,$3,$4::jsonb,1,$5,$6,$6)",
+                vec![desired_state_id.into(), base.tenant_id.into(), resource_id.into(), desired_state.to_string().into(), base.principal_id.into(), now.into()],
+            ),
+            (
+                "INSERT INTO device_observations (id,tenant_id,authorization_id,resource_id,adapter_id,protocol,observed_at,received_at,success,normalized_data) VALUES ($1,$2,$3,$4,'linux-native','ssh',$5,$5,true,$6::jsonb)",
+                vec![observation_id.into(), base.tenant_id.into(), authorization_id.into(), resource_id.into(), now.into(), normalized.to_string().into()],
+            ),
+            (
+                "INSERT INTO device_snapshots (id,tenant_id,resource_id,observation_id,normalized_data,created_at) VALUES ($1,$2,$3,$4,$5::jsonb,$6)",
+                vec![snapshot_id.into(), base.tenant_id.into(), resource_id.into(), observation_id.into(), normalized.to_string().into(), now.into()],
+            ),
+            (
+                "INSERT INTO drift_candidates (id,tenant_id,resource_id,observation_id,snapshot_id,path,desired_value,observed_value,status) VALUES ($1,$2,$3,$4,$5,'/network/addresses/198.51.100.10~124',$6::jsonb,$7::jsonb,'plan_requested')",
+                vec![drift_id.into(), base.tenant_id.into(), resource_id.into(), observation_id.into(), snapshot_id.into(), json!(desired_address_state).to_string().into(), json!(observed_address_state).to_string().into()],
+            ),
+        ] {
+            base.db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    sql,
+                    values,
+                ))
+                .await
+                .expect("insert IPAM-backed Interface Address Plan fixture record");
+        }
+
+        let authorization = discovery_authorization::Entity::find_by_id(authorization_id)
+            .one(&base.db)
+            .await
+            .expect("read address fixture Authorization")
+            .expect("address fixture Authorization exists");
+        let source_path = "/network/addresses/198.51.100.10~124";
+        let payload = json!({
+            "drift_candidate_id":drift_id,
+            "resource_id":resource_id,
+            "observation_id":observation_id,
+            "snapshot_id":snapshot_id,
+            "path":source_path,
+            "desired_value":desired_address_state,
+            "observed_value":observed_address_state,
+            "requested_by_principal_id":base.principal_id,
+            "desired_state_id":desired_state_id,
+            "desired_state_version":1,
+            "desired_state_digest":reconciliation::digest_json(&desired_state).expect("digest address Desired State"),
+            "discovery_authorization_id":authorization_id,
+            "authorization_fingerprint":reconciliation::authorization_fingerprint(&authorization).expect("fingerprint address Authorization")
+        });
+        let fingerprint = reconciliation::request_fingerprint(base.tenant_id, &payload)
+            .expect("fingerprint immutable Interface Address Plan Request");
+        base.db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO device_plan_requests (id,tenant_id,resource_id,drift_candidate_id,requested_by_principal_id,request_payload,request_fingerprint,status,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,'pending',$8,$8)",
+                vec![request_id.into(), base.tenant_id.into(), resource_id.into(), drift_id.into(), base.principal_id.into(), payload.to_string().into(), fingerprint.into(), now.into()],
+            ))
+            .await
+            .expect("insert immutable Interface Address Plan Request");
+        let reconciliation =
+            reconciliation::create_from_device_plan_request(&base.db, base.tenant_id, request_id)
+                .await
+                .expect("create Interface Address source Reconciliation");
+
+        Fixture {
+            db: base.db,
+            peer_db: base.peer_db,
+            scoped_database_url: base.scoped_database_url,
+            tenant_id: base.tenant_id,
+            principal_id: base.principal_id,
+            approver_id: base.approver_id,
             resource_id,
             authorization_id,
             interface_id,
@@ -2159,6 +2340,145 @@ mod tests {
             .try_get_by("count")
             .expect("decode retained columns");
         assert_eq!(retained_columns, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn reconciliation_plan_maps_ipam_backed_interface_address_and_hands_off_non_replayable_job()
+     {
+        let add_fixture = interface_address_fixture("static", "absent").await;
+        let add_plan = create_plan(&add_fixture)
+            .await
+            .expect("map the IPAM-backed IPv4 Add Drift to a typed Plan");
+        assert_eq!(
+            add_plan.plan.desired_state,
+            json!({
+                "action":"add_address",
+                "interface":"eth0",
+                "address":"198.51.100.10/24",
+                "scope":"global"
+            })
+        );
+        let add_binding = add_plan
+            .plan
+            .reconciliation_binding
+            .as_ref()
+            .expect("Add Plan retains immutable Interface provenance");
+        assert_eq!(
+            add_binding["interface_id"],
+            add_fixture.interface_id.to_string()
+        );
+        assert_eq!(
+            add_binding["source_observation_json_pointer"],
+            "/network/addresses/198.51.100.10~124"
+        );
+
+        let add_preview = operations::preview_plan(
+            &add_fixture.db,
+            &PreviewOnlyBridge,
+            add_fixture.tenant_id,
+            add_fixture.principal_id,
+            add_plan.plan.id,
+        )
+        .await
+        .expect("Preview the bounded IPv4 Add Plan");
+        assert_eq!(add_preview.plan.risk_level, "high");
+        assert!(add_preview.plan.approval_required);
+        assert!(!add_preview.plan.management_connection_risk);
+        let add_digest = add_preview
+            .plan
+            .plan_digest
+            .clone()
+            .expect("Add Preview Digest");
+        operations::approve_plan(
+            &add_fixture.db,
+            add_fixture.tenant_id,
+            add_fixture.approver_id,
+            add_plan.plan.id,
+            operations::ApprovePlan {
+                plan_digest: add_digest,
+                decision: "approved".into(),
+                comment: Some("Approve the typed IPAM-backed Add".into()),
+            },
+        )
+        .await
+        .expect("a second human Principal approves the exact Add Preview");
+
+        let (context, work_plan, task) = create_approved_reconciliation_task(&add_fixture).await;
+        assert_eq!(task.task_kind, "resource.interface.address.mutate");
+        workplans::transition_work_plan(
+            &add_fixture.db,
+            &context,
+            work_plan.id,
+            work_plan.version + 1,
+            "start",
+            Some("Start the explicitly approved Interface Address task".into()),
+        )
+        .await
+        .expect("start WorkPlan after Add approval");
+        let mut registry = JobRegistry::new();
+        registry
+            .register(
+                "resource.interface.address.mutate",
+                JobRetrySafety::NonReplayable,
+                DormantMtuJobHandler,
+            )
+            .expect("register a dormant address Job handler for handoff verification");
+        let job = workplan_jobs::enqueue_task_job(
+            &add_fixture.db,
+            &context,
+            task.id,
+            task.version,
+            None,
+            false,
+            &registry,
+        )
+        .await
+        .expect("handoff the approved address Task to one NonReplayable Job");
+        assert_eq!(job.kind, "resource.interface.address.mutate");
+        assert_eq!(job.status, "queued");
+        assert_eq!(
+            reconciliation::get(
+                &add_fixture.db,
+                add_fixture.tenant_id,
+                add_fixture.reconciliation_id,
+            )
+            .await
+            .expect("read Add Reconciliation after handoff")
+            .status,
+            ReconciliationState::Executing.as_str()
+        );
+        assert_eq!(
+            after_count(
+                &add_fixture.db,
+                "SELECT count(*)::bigint AS count FROM operation_runs WHERE tenant_id=$1",
+                add_fixture.tenant_id,
+            )
+            .await,
+            0,
+            "enqueue must not execute a device mutation"
+        );
+
+        let remove_fixture = interface_address_fixture("absent", "static").await;
+        let (remove_plan_id, _) = preview_and_approve(&remove_fixture).await;
+        let remove_plan =
+            operations::get_plan(&remove_fixture.db, remove_fixture.tenant_id, remove_plan_id)
+                .await
+                .expect("read the approved Remove Plan");
+        assert_eq!(
+            remove_plan.plan.desired_state,
+            json!({
+                "action":"remove_address",
+                "interface":"eth0",
+                "address":"198.51.100.10/24"
+            })
+        );
+        assert_eq!(remove_plan.plan.risk_level, "critical");
+        assert!(remove_plan.plan.management_connection_risk);
+        assert!(remove_plan.plan.approval_required);
+        assert!(remove_plan.approvals.iter().any(|approval| {
+            approval.currently_valid && approval.approver_principal_id == remove_fixture.approver_id
+        }));
     }
 
     #[tokio::test]
