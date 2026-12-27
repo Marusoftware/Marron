@@ -1060,7 +1060,7 @@ impl DeviceAgent {
         // Expiry limits first acceptance. A retry of an already accepted
         // operation above remains queryable after the original window closes.
         self.validate_envelope(&request.envelope, true)?;
-        self.validate_intent(&request.intent)?;
+        self.validate_intent(&request.intent, &request.envelope.phase)?;
         self.ensure_runtime_ready().await?;
         let state: FenceStateRow = sqlx::query_as(
             "SELECT highest_accepted_generation,active_operation_id FROM resource_fence_state \
@@ -1287,7 +1287,7 @@ impl DeviceAgent {
                 "stored command intent does not match its immutable digest",
             ));
         }
-        if let Err(error) = self.validate_intent(&intent) {
+        if let Err(error) = self.validate_intent(&intent, &operation.phase) {
             self.fail_accepted_before_dispatch(&operation.operation_id, &error.message)
                 .await?;
             let failed = self
@@ -1296,7 +1296,7 @@ impl DeviceAgent {
                 .ok_or_else(|| AgentError::internal("rejected command record disappeared"))?;
             return stored_status(failed);
         }
-        let arguments = match self.validated_command(&intent).await {
+        let commands = match self.validated_commands(&intent, &operation.phase).await {
             Ok(arguments) => arguments,
             Err(error) => {
                 self.fail_accepted_before_dispatch(&operation.operation_id, &error.message)
@@ -1365,82 +1365,98 @@ impl DeviceAgent {
             .await?;
             return Err(error);
         }
-        let binary = if arguments.first().is_some_and(|value| value == "bridge") {
-            &self.config.bridge_binary
-        } else {
-            &self.config.ip_binary
-        };
-        let argv = arguments
-            .iter()
-            .skip(1)
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let mut command = Command::new(binary);
-        command
-            .args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let parent_pid = std::process::id() as libc::pid_t;
-        // SAFETY: The child-side closure uses only async-signal-safe libc calls.
-        // PR_SET_PDEATHSIG makes iproute2 exit if this Agent is killed abruptly;
-        // getppid closes the fork-to-prctl race.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() != parent_pid {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Device Agent exited before the command could start",
-                    ));
-                }
-                Ok(())
-            });
+        if commands.is_empty() {
+            return Err(AgentError::internal(
+                "validated device command sequence is empty",
+            ));
         }
-        let execution = timeout(COMMAND_TIMEOUT, command.output()).await;
-
-        let (status, summary, result_digest) = match execution {
-            Ok(Ok(output)) if output.status.success() => {
-                let mut bytes = output.stdout;
-                bytes.extend_from_slice(&output.stderr);
-                (
-                    "succeeded",
-                    "device command completed successfully".to_owned(),
-                    Some(digest_hex(&bytes)),
-                )
+        let mut output_bytes = Vec::new();
+        let mut status = "succeeded";
+        let mut summary = "device command sequence completed successfully".to_owned();
+        for (index, arguments) in commands.iter().enumerate() {
+            let binary = if arguments.first().is_some_and(|value| value == "bridge") {
+                &self.config.bridge_binary
+            } else {
+                &self.config.ip_binary
+            };
+            let argv = arguments
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let mut command = Command::new(binary);
+            command
+                .args(argv)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let parent_pid = std::process::id() as libc::pid_t;
+            // SAFETY: The child-side closure uses only async-signal-safe libc calls.
+            // PR_SET_PDEATHSIG makes iproute2 exit if this Agent is killed abruptly;
+            // getppid closes the fork-to-prctl race.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Device Agent exited before the command could start",
+                        ));
+                    }
+                    Ok(())
+                });
             }
-            Ok(Ok(output)) => {
-                let mut bytes = output.stdout;
-                bytes.extend_from_slice(&output.stderr);
-                (
-                    "unknown",
-                    format!(
-                        "device command exited with status {}; outcome requires reconciliation",
+            match timeout(COMMAND_TIMEOUT, command.output()).await {
+                Ok(Ok(output)) if output.status.success() => {
+                    output_bytes.extend_from_slice(&output.stdout);
+                    output_bytes.extend_from_slice(&output.stderr);
+                }
+                Ok(Ok(output)) => {
+                    output_bytes.extend_from_slice(&output.stdout);
+                    output_bytes.extend_from_slice(&output.stderr);
+                    status = "unknown";
+                    summary = format!(
+                        "device command {} of {} exited with status {}; the command sequence may be partially applied and requires reconciliation",
+                        index + 1,
+                        commands.len(),
                         output
                             .status
                             .code()
                             .map_or_else(|| "signal".to_owned(), |code| code.to_string())
-                    ),
-                    Some(digest_hex(&bytes)),
-                )
+                    );
+                    break;
+                }
+                Ok(Err(error)) => {
+                    status = if index == 0 { "failed" } else { "unknown" };
+                    summary = format!(
+                        "device command {} of {} could not be started: {}{}",
+                        index + 1,
+                        commands.len(),
+                        bounded(&error.to_string()),
+                        if index == 0 {
+                            String::new()
+                        } else {
+                            ". Earlier commands succeeded, so the configuration may be partially applied and requires reconciliation".into()
+                        }
+                    );
+                    break;
+                }
+                Err(_) => {
+                    status = "unknown";
+                    summary = format!(
+                        "device command {} of {} timed out; the command sequence may be partially applied and requires reconciliation",
+                        index + 1,
+                        commands.len()
+                    );
+                    break;
+                }
             }
-            Ok(Err(error)) => (
-                "failed",
-                format!(
-                    "device command could not be started: {}",
-                    bounded(&error.to_string())
-                ),
-                None,
-            ),
-            Err(_) => (
-                "unknown",
-                "device command timed out; outcome requires reconciliation".to_owned(),
-                None,
-            ),
-        };
+        }
+        let result_digest =
+            (status == "succeeded" || !output_bytes.is_empty()).then(|| digest_hex(&output_bytes));
         self.persist_completion(
             &operation.operation_id,
             status,
@@ -1972,7 +1988,7 @@ impl DeviceAgent {
         Ok(())
     }
 
-    fn validate_intent(&self, intent: &Value) -> AgentResult<()> {
+    fn validate_intent(&self, intent: &Value, phase: &str) -> AgentResult<()> {
         let object = intent.as_object().ok_or_else(|| {
             AgentError::new(
                 StatusCode::BAD_REQUEST,
@@ -2031,6 +2047,16 @@ impl DeviceAgent {
             "set_address" => &["action", "interface", "address"],
             "add_bridge_vlan" | "remove_bridge_vlan" => &["action", "interface", "vlan_id"],
             "set_bridge_vlan_filtering" => &["action", "interface", "enabled"],
+            "set_bridge_vlan_membership" => &[
+                "action",
+                "interface",
+                "bridge_interface",
+                "vlan_id",
+                "present",
+                "tagged",
+                "pvid",
+                "previous_pvid_vlan_id",
+            ],
             _ => {
                 return Err(AgentError::new(
                     StatusCode::BAD_REQUEST,
@@ -2039,10 +2065,23 @@ impl DeviceAgent {
                 ));
             }
         };
+        let required_keys: &[&str] = if action == "set_bridge_vlan_membership" {
+            &[
+                "action",
+                "interface",
+                "bridge_interface",
+                "vlan_id",
+                "present",
+                "tagged",
+                "pvid",
+            ]
+        } else {
+            allowed_keys
+        };
         if object
             .keys()
             .any(|key| !allowed_keys.contains(&key.as_str()))
-            || allowed_keys.iter().any(|key| !object.contains_key(*key))
+            || required_keys.iter().any(|key| !object.contains_key(*key))
         {
             return Err(AgentError::new(
                 StatusCode::BAD_REQUEST,
@@ -2102,13 +2141,83 @@ impl DeviceAgent {
                     ));
                 }
             }
+            "set_bridge_vlan_membership" => {
+                let bridge_interface = object
+                    .get("bridge_interface")
+                    .and_then(Value::as_str)
+                    .filter(|value| valid_interface_name(value) && *value != interface)
+                    .ok_or_else(|| {
+                        AgentError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_bridge_interface",
+                            "bridge_interface must be a different valid Linux interface name",
+                        )
+                    })?;
+                if !self
+                    .config
+                    .allowed_interfaces
+                    .iter()
+                    .any(|allowed| allowed == bridge_interface)
+                {
+                    return Err(AgentError::new(
+                        StatusCode::FORBIDDEN,
+                        "bridge_interface_out_of_scope",
+                        "bridge_interface is outside this Agent enrollment's configured mutation scope",
+                    ));
+                }
+                if !object
+                    .get("vlan_id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|value| (1..=4094).contains(&value))
+                {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_vlan",
+                        "vlan_id must be between 1 and 4094",
+                    ));
+                }
+                let present = object.get("present").and_then(Value::as_bool);
+                let tagged = object.get("tagged").and_then(Value::as_bool);
+                let pvid = object.get("pvid").and_then(Value::as_bool);
+                if present.is_none() || tagged.is_none() || pvid.is_none() {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_vlan_membership_flags",
+                        "present, tagged, and pvid must be booleans",
+                    ));
+                }
+                let (present, tagged, pvid) = (present.unwrap(), tagged.unwrap(), pvid.unwrap());
+                if (pvid && tagged) || (!tagged && !present) {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_vlan_membership_flags",
+                        "PVID must be untagged, and an absent membership cannot carry VLAN flags",
+                    ));
+                }
+                if let Some(previous_pvid) = object.get("previous_pvid_vlan_id")
+                    && (phase != "rollback"
+                        || !previous_pvid
+                            .as_u64()
+                            .is_some_and(|value| (1..=4094).contains(&value)))
+                {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_previous_pvid",
+                        "previous_pvid_vlan_id is permitted only on Rollback and must be a VLAN ID between 1 and 4094",
+                    ));
+                }
+            }
             _ => unreachable!("supported command actions are validated above"),
         }
         Ok(())
     }
 
-    async fn validated_command(&self, intent: &Value) -> AgentResult<Vec<String>> {
-        self.validate_intent(intent)?;
+    async fn validated_commands(
+        &self,
+        intent: &Value,
+        phase: &str,
+    ) -> AgentResult<Vec<Vec<String>>> {
+        self.validate_intent(intent, phase)?;
         let action = intent
             .get("action")
             .and_then(Value::as_str)
@@ -2195,6 +2304,72 @@ impl DeviceAgent {
                     },
                 ]
             }
+            "set_bridge_vlan_membership" => {
+                let bridge_interface = intent["bridge_interface"].as_str().unwrap_or_default();
+                let bridge = self
+                    .read_json(
+                        &self.config.ip_binary,
+                        &["-j", "-d", "link", "show", "dev", bridge_interface],
+                    )
+                    .await?;
+                let bridge_is_vlan_filtering = bridge.as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.pointer("/linkinfo/info_kind").and_then(Value::as_str)
+                            == Some("bridge")
+                            && item.pointer("/linkinfo/info_data/vlan_filtering").and_then(
+                                |value| {
+                                    value
+                                        .as_bool()
+                                        .or_else(|| value.as_u64().map(|enabled| enabled != 0))
+                                },
+                            ) == Some(true)
+                    })
+                });
+                if !bridge_is_vlan_filtering {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "not_a_vlan_filtering_bridge",
+                        "bridge_interface must be an existing VLAN-filtering Bridge",
+                    ));
+                }
+                let port = self
+                    .read_json(
+                        &self.config.ip_binary,
+                        &["-j", "-d", "link", "show", "dev", interface],
+                    )
+                    .await?;
+                let port_is_member = port.as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("master").and_then(Value::as_str) == Some(bridge_interface)
+                    })
+                });
+                if !port_is_member {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "bridge_port_mismatch",
+                        "interface must currently be a member of bridge_interface",
+                    ));
+                }
+                let present = intent["present"].as_bool().unwrap_or(false);
+                let tagged = intent["tagged"].as_bool().unwrap_or(true);
+                let pvid = intent["pvid"].as_bool().unwrap_or(false);
+                let mut args = vec![
+                    "vlan".into(),
+                    if present { "add".into() } else { "del".into() },
+                    "dev".into(),
+                    interface.into(),
+                    "vid".into(),
+                    intent["vlan_id"].as_u64().unwrap_or_default().to_string(),
+                ];
+                if present && !tagged {
+                    args.push("untagged".into());
+                }
+                if present && pvid {
+                    args.push("pvid".into());
+                }
+                args.insert(0, "bridge".into());
+                args
+            }
             _ => {
                 return Err(AgentError::new(
                     StatusCode::BAD_REQUEST,
@@ -2203,7 +2378,10 @@ impl DeviceAgent {
                 ));
             }
         };
-        let command = if action == "add_bridge_vlan" || action == "remove_bridge_vlan" {
+        let command = if action == "add_bridge_vlan"
+            || action == "remove_bridge_vlan"
+            || action == "set_bridge_vlan_membership"
+        {
             self.config.bridge_binary.as_path()
         } else {
             self.config.ip_binary.as_path()
@@ -2215,7 +2393,18 @@ impl DeviceAgent {
                 "configured iproute2 command is unavailable",
             ));
         }
-        Ok(args)
+        let mut commands = vec![args];
+        if action == "set_bridge_vlan_membership"
+            && phase == "rollback"
+            && let Some(previous_pvid_command) = previous_pvid_restore_command(
+                interface,
+                intent["vlan_id"].as_u64().unwrap_or_default(),
+                intent.get("previous_pvid_vlan_id").and_then(Value::as_u64),
+            )
+        {
+            commands.push(previous_pvid_command);
+        }
+        Ok(commands)
     }
 
     async fn read_json(&self, binary: &Path, arguments: &[&str]) -> AgentResult<Value> {
@@ -2319,6 +2508,28 @@ impl DeviceAgent {
         .await
         .map_err(|error| AgentError::internal(format!("could not read Device Agent operation record: {error}")))
     }
+}
+
+fn previous_pvid_restore_command(
+    interface: &str,
+    target_vlan_id: u64,
+    previous_pvid_vlan_id: Option<u64>,
+) -> Option<Vec<String>> {
+    let previous_pvid_vlan_id = previous_pvid_vlan_id?;
+    if previous_pvid_vlan_id == target_vlan_id {
+        return None;
+    }
+    Some(vec![
+        "bridge".into(),
+        "vlan".into(),
+        "add".into(),
+        "dev".into(),
+        interface.into(),
+        "vid".into(),
+        previous_pvid_vlan_id.to_string(),
+        "untagged".into(),
+        "pvid".into(),
+    ])
 }
 
 async fn submit_command(
@@ -2789,5 +3000,30 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod bridge_vlan_command_tests {
+    use super::previous_pvid_restore_command;
+
+    #[test]
+    fn rollback_restores_a_different_previous_pvid_after_target_membership() {
+        assert_eq!(
+            previous_pvid_restore_command("eth0", 20, Some(1)),
+            Some(vec![
+                "bridge".to_owned(),
+                "vlan".to_owned(),
+                "add".to_owned(),
+                "dev".to_owned(),
+                "eth0".to_owned(),
+                "vid".to_owned(),
+                "1".to_owned(),
+                "untagged".to_owned(),
+                "pvid".to_owned(),
+            ])
+        );
+        assert_eq!(previous_pvid_restore_command("eth0", 20, Some(20)), None);
+        assert_eq!(previous_pvid_restore_command("eth0", 20, None), None);
     }
 }

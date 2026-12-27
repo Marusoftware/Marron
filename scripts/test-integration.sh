@@ -56,6 +56,7 @@ integration_tests=(
   phase3_workplan_migration_up_down_up_is_safe
   phase3_protection_migration_up_backfill_down_and_barrier
   phase3_maintenance_migration_up_down_up_is_safe
+  phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology
   phase2_operations_http_api_integration
   phase3_jobs_worker_outbox_postgres_integration
   phase3_d2_shared_postgres_job_claim_across_processes

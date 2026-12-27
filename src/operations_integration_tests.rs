@@ -1963,24 +1963,38 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
     }
 
     async fn plan(&self, request: AdapterPlanRequest) -> Result<AdapterPlan, AdapterError> {
+        let bridge_vlan_action = matches!(
+            request.desired_state.get("action").and_then(Value::as_str),
+            Some("set_bridge_vlan_filtering" | "set_bridge_vlan_membership")
+        );
+        let capability = if bridge_vlan_action {
+            "config.validate"
+        } else {
+            "config.apply"
+        };
+        let action = request
+            .desired_state
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("set_mtu");
         let steps = request
             .resource_ids
             .iter()
             .map(|resource_id| AdapterPlanStep {
                 resource_id: Some(*resource_id),
-                capability: "config.apply".into(),
-                action: "set_mtu".into(),
-                description: "Set the interface MTU".into(),
+                capability: capability.into(),
+                action: action.into(),
+                description: "Validate a typed test operation".into(),
                 before_state: Some(json!({"mtu": 1500})),
                 desired_state: request.desired_state.clone(),
                 rollback_supported: true,
-                management_connection_risk: false,
+                management_connection_risk: bridge_vlan_action,
             })
             .collect();
         Ok(AdapterPlan {
-            required_capabilities: vec!["config.apply".into()],
+            required_capabilities: vec![capability.into()],
             steps,
-            impact: vec![json!({"scope": "interface", "effect": "mtu-change"})],
+            impact: vec![json!({"scope": "interface", "effect": action})],
             validation: vec![ValidationResult {
                 severity: "info".into(),
                 code: "fake-validation-passed".into(),
@@ -1990,7 +2004,7 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
             preconditions: json!({"generation": "stable"}),
             backup_supported: true,
             rollback_supported: true,
-            management_connection_risk: false,
+            management_connection_risk: bridge_vlan_action,
             // Exercise separate-principal approval through the full HTTP flow.
             risk_level: "high".into(),
         })
@@ -9657,6 +9671,284 @@ async fn phase3_d2_job_policy_revocation_while_execution_waits_for_resource_lock
     db.close()
         .await
         .expect("close execution-lock Policy race integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Bridge VLAN Inventory integration PostgreSQL");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations");
+
+    let owner = create_identity(&db, None, "bridge-vlan-owner").await;
+    grant_operations_actions(&db, &owner).await;
+    let resource_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','bridge-vlan-inventory-test')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create Bridge VLAN Inventory Resource");
+
+    let bridge_id = Uuid::new_v4();
+    let port_id = Uuid::new_v4();
+    let unrelated_port_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type,vlan_filtering) VALUES \
+         ($1,$2,$3,'br0','bridge',true),($4,$2,$3,'eth0','physical',false),($5,$2,$3,'eth1','physical',false)",
+        vec![
+            bridge_id.into(),
+            owner.tenant_id.into(),
+            resource_id.into(),
+            port_id.into(),
+            unrelated_port_id.into(),
+        ],
+    ))
+    .await
+    .expect("create one VLAN-filtering Bridge and two physical Ports");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interface_relations (tenant_id,source_interface_id,target_interface_id,kind) VALUES ($1,$2,$3,'bridge_member')",
+        vec![owner.tenant_id.into(), bridge_id.into(), port_id.into()],
+    ))
+    .await
+    .expect("bind eth0 to br0 in the Inventory");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO vlans (tenant_id,resource_id,scope_interface_id,vlan_id,name) VALUES ($1,$2,$3,20,'bridge-vlan-20')",
+        vec![owner.tenant_id.into(), resource_id.into(), bridge_id.into()],
+    ))
+    .await
+    .expect("create VLAN 20 scoped to br0");
+
+    let apply_calls = Arc::new(AtomicUsize::new(0));
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let rollback_calls = Arc::new(AtomicUsize::new(0));
+    let adapter_bridge = FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls,
+        verify_calls,
+        rollback_calls,
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
+        verify_fails: false,
+        rollback_fails: false,
+    };
+
+    async fn create_authorization(
+        db: &sea_orm::DatabaseConnection,
+        tenant_id: Uuid,
+        principal_id: Uuid,
+        resource_id: Uuid,
+        interface: &str,
+    ) -> Uuid {
+        let source_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,$3,'fake-operations',$4)",
+            vec![source_id.into(), tenant_id.into(), format!("bridge-vlan-{interface}-source").into(), principal_id.into()],
+        ))
+        .await
+        .expect("create interface-specific Bridge VLAN Discovery source");
+        let authorization_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) \
+             VALUES ($1,$2,$3,$4,'fake-operations','[]'::jsonb,'[]'::jsonb,$5,true,true,true,$6)",
+            vec![
+                authorization_id.into(),
+                tenant_id.into(),
+                source_id.into(),
+                resource_id.into(),
+                json!({"interface":interface}).into(),
+                principal_id.into(),
+            ],
+        ))
+        .await
+        .expect("create interface-targeted Bridge VLAN Discovery Authorization");
+        authorization_id
+    }
+
+    async fn preview(
+        db: &sea_orm::DatabaseConnection,
+        adapter_bridge: &dyn OperationsAdapterBridge,
+        owner: &Identity,
+        resource_id: Uuid,
+        authorization_id: Uuid,
+        desired_state: Value,
+        title: &str,
+    ) -> Result<operations::PlanDetails, OperationsError> {
+        let created = operations::create_plan(
+            db,
+            owner.tenant_id,
+            owner.principal_id,
+            CreatePlan {
+                title: title.into(),
+                operation: "configure-interface".into(),
+                adapter_id: "fake-operations".into(),
+                resource_ids: vec![resource_id],
+                authorization_ids: [(resource_id, authorization_id)].into(),
+                desired_state,
+            },
+        )
+        .await?;
+        operations::preview_plan(
+            db,
+            adapter_bridge,
+            owner.tenant_id,
+            owner.principal_id,
+            created.plan.id,
+        )
+        .await
+    }
+
+    let port_authorization = create_authorization(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        resource_id,
+        "eth0",
+    )
+    .await;
+    let valid_membership = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        port_authorization,
+        json!({
+            "action":"set_bridge_vlan_membership",
+            "interface":"eth0",
+            "bridge_interface":"br0",
+            "vlan_id":20,
+            "present":true,
+            "tagged":true,
+            "pvid":false
+        }),
+        "Valid Bridge VLAN membership",
+    )
+    .await
+    .expect("Preview accepts a Port, Bridge relation, and Bridge-scoped VLAN from one Resource");
+    assert!(valid_membership.plan.approval_required);
+    assert!(valid_membership.plan.rollback_supported);
+    assert!(valid_membership.plan.management_connection_risk);
+
+    let filtering_authorization =
+        create_authorization(&db, owner.tenant_id, owner.principal_id, resource_id, "br0").await;
+    let filtering_disable = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        filtering_authorization,
+        json!({
+            "action":"set_bridge_vlan_filtering",
+            "interface":"br0",
+            "enabled":false
+        }),
+        "Disable Bridge VLAN filtering",
+    )
+    .await
+    .expect("Preview allows filtering disable on an Inventory Bridge");
+    assert!(filtering_disable.plan.approval_required);
+    assert!(filtering_disable.plan.management_connection_risk);
+
+    let unrelated_port_authorization = create_authorization(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        resource_id,
+        "eth1",
+    )
+    .await;
+    let unrelated_port = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        unrelated_port_authorization,
+        json!({
+            "action":"set_bridge_vlan_membership",
+            "interface":"eth1",
+            "bridge_interface":"br0",
+            "vlan_id":20,
+            "present":true,
+            "tagged":true,
+            "pvid":false
+        }),
+        "Reject unrelated Bridge VLAN Port",
+    )
+    .await;
+    assert!(
+        matches!(unrelated_port, Err(OperationsError::Conflict(_))),
+        "a Port on the same Resource without the exact bridge_member relation must be rejected"
+    );
+
+    let wrong_filtering_target = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        port_authorization,
+        json!({
+            "action":"set_bridge_vlan_filtering",
+            "interface":"eth0",
+            "enabled":true
+        }),
+        "Reject VLAN filtering on a member Port",
+    )
+    .await;
+    assert!(
+        matches!(wrong_filtering_target, Err(OperationsError::Conflict(_))),
+        "VLAN filtering must target an Inventory Bridge"
+    );
+
+    let missing_vlan = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        port_authorization,
+        json!({
+            "action":"set_bridge_vlan_membership",
+            "interface":"eth0",
+            "bridge_interface":"br0",
+            "vlan_id":21,
+            "present":true,
+            "tagged":true,
+            "pvid":false
+        }),
+        "Reject missing Bridge-scoped VLAN",
+    )
+    .await;
+    assert!(
+        matches!(missing_vlan, Err(OperationsError::Conflict(_))),
+        "membership must reference a VLAN record scoped to the selected Bridge"
+    );
+
+    db.close()
+        .await
+        .expect("close Bridge VLAN Inventory integration database");
 }
 
 #[tokio::test]

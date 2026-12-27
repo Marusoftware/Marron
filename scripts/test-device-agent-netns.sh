@@ -4,7 +4,7 @@ set -Eeuo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-for command_name in cargo unshare ip python3; do
+for command_name in cargo unshare ip bridge python3; do
   command -v "$command_name" >/dev/null || {
     echo "$command_name is required" >&2
     exit 1
