@@ -446,6 +446,7 @@ struct VerifiedOperationRecoveryCandidate {
     preview_id: Uuid,
     preview_revision: i64,
     interface_name: String,
+    task_kind: String,
 }
 
 #[derive(FromQueryResult)]
@@ -492,7 +493,7 @@ pub(crate) async fn recover_verified_workplan_job_once(
         "SELECT job.tenant_id,job.id AS job_id,job.attempts AS attempt_number,job.generation, \
                 attempt.lease_owner,binding.task_id,binding.work_plan_id,binding.resource_id, \
                 binding.operation_plan_id,binding.plan_digest,binding.preview_id,binding.preview_revision, \
-                binding.interface_name \
+                binding.interface_name,task.task_kind \
          FROM jobs job \
          JOIN job_attempts attempt ON attempt.tenant_id=job.tenant_id AND attempt.job_id=job.id \
            AND attempt.attempt_number=job.attempts AND attempt.generation=job.generation \
@@ -505,12 +506,12 @@ pub(crate) async fn recover_verified_workplan_job_once(
          JOIN work_plans work_plan ON work_plan.tenant_id=link.tenant_id AND work_plan.id=link.work_plan_id \
          JOIN work_plan_tasks task ON task.tenant_id=link.tenant_id AND task.work_plan_id=link.work_plan_id \
            AND task.id=link.task_id \
-         WHERE job.status='indeterminate' AND job.kind='resource.interface.mtu.set' \
+         WHERE job.status='indeterminate' AND job.kind IN ('resource.interface.mtu.set','resource.interface.address.mutate') \
            AND job.retry_safety='non_replayable' \
            AND reconciliation.status IN ('executing','indeterminate','verification_pending') \
            AND work_plan.status IN ('in_progress','verification') \
            AND task.status IN ('running','indeterminate') \
-           AND task.task_type='automated' AND task.task_kind='resource.interface.mtu.set' \
+           AND task.task_type='automated' AND task.task_kind IN ('resource.interface.mtu.set','resource.interface.address.mutate') \
          ORDER BY job.updated_at,job.id \
          LIMIT 1 FOR UPDATE OF job,attempt SKIP LOCKED",
         vec![],
@@ -636,6 +637,7 @@ pub(crate) async fn recover_verified_workplan_job_once(
 
     let evidence = json!({
         "recovery":"operation_runs_verified",
+        "task_kind":candidate.task_kind,
         "job_id":candidate.job_id,
         "attempt_number":candidate.attempt_number,
         "generation":candidate.generation,
@@ -648,7 +650,7 @@ pub(crate) async fn recover_verified_workplan_job_once(
         "resource_ownership_released_after_apply_verify":true
     });
     let result = json!({
-        "operation":"resource.interface.mtu.set",
+        "operation":candidate.task_kind,
         "operation_plan_id":candidate.operation_plan_id,
         "plan_digest":candidate.plan_digest,
         "apply_run_id":apply_run_id,

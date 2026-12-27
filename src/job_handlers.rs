@@ -24,6 +24,7 @@ use crate::{
 
 pub const RESOURCE_STATE_COLLECT_KIND: &str = "resource.state.collect";
 pub const RESOURCE_INTERFACE_MTU_SET_KIND: &str = "resource.interface.mtu.set";
+pub const RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND: &str = "resource.interface.address.mutate";
 const MAX_TARGET_BYTES: usize = 16 * 1024;
 const MAX_JOB_RESULT_BYTES: usize = 64 * 1024;
 
@@ -433,6 +434,11 @@ pub fn register_production_handlers(
     if mutations::registration_enabled_from_env() {
         registry.register(
             RESOURCE_INTERFACE_MTU_SET_KIND,
+            JobRetrySafety::NonReplayable,
+            mutations::LinuxInterfaceMtuSetHandler::new(db.clone(), adapter_bridge.clone()),
+        )?;
+        registry.register(
+            RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND,
             JobRetrySafety::NonReplayable,
             mutations::LinuxInterfaceMtuSetHandler::new(db, adapter_bridge),
         )?;

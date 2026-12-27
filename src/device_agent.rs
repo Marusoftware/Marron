@@ -2028,7 +2028,8 @@ impl DeviceAgent {
         let allowed_keys: &[&str] = match action {
             "set_mtu" => &["action", "interface", "mtu"],
             "set_link_state" => &["action", "interface", "state"],
-            "set_address" => &["action", "interface", "address"],
+            "add_address" => &["action", "interface", "address", "scope", "label"],
+            "remove_address" => &["action", "interface", "address"],
             "add_bridge_vlan" | "remove_bridge_vlan" => &["action", "interface", "vlan_id"],
             "set_bridge_vlan_filtering" => &["action", "interface", "enabled"],
             _ => {
@@ -2042,7 +2043,16 @@ impl DeviceAgent {
         if object
             .keys()
             .any(|key| !allowed_keys.contains(&key.as_str()))
-            || allowed_keys.iter().any(|key| !object.contains_key(*key))
+            || ["action", "interface"]
+                .iter()
+                .any(|key| !object.contains_key(*key))
+            || !object.contains_key(match action {
+                "set_mtu" => "mtu",
+                "set_link_state" => "state",
+                "add_address" | "remove_address" => "address",
+                "add_bridge_vlan" | "remove_bridge_vlan" => "vlan_id",
+                _ => "enabled",
+            })
         {
             return Err(AgentError::new(
                 StatusCode::BAD_REQUEST,
@@ -2077,8 +2087,94 @@ impl DeviceAgent {
                     ));
                 }
             }
-            "set_address" => {
-                validate_ip_cidr(object.get("address"))?;
+            "add_address" | "remove_address" => {
+                let cidr = validate_ip_cidr(object.get("address"))?;
+                let (address, prefix) = cidr.split_once('/').expect("validated CIDR");
+                let parsed = address.parse::<std::net::IpAddr>().expect("validated IP");
+                let prefix = prefix.parse::<u8>().expect("validated prefix");
+                let invalid = match parsed {
+                    std::net::IpAddr::V4(ip) => {
+                        let raw = u32::from(ip);
+                        let endpoints = if prefix <= 30 {
+                            let mask = if prefix == 0 {
+                                0
+                            } else {
+                                u32::MAX << (32 - prefix)
+                            };
+                            let network = raw & mask;
+                            raw == network || raw == (network | !mask)
+                        } else {
+                            false
+                        };
+                        ip.is_unspecified()
+                            || ip.is_loopback()
+                            || ip.is_multicast()
+                            || ip.is_broadcast()
+                            || ip.octets()[0] == 0
+                            || ip.octets()[0] >= 240
+                            || endpoints
+                    }
+                    std::net::IpAddr::V6(ip) => {
+                        let segments = ip.segments();
+                        ip.is_unspecified()
+                            || ip.is_loopback()
+                            || ip.is_multicast()
+                            || (segments[0] & 0xffc0) == 0xfec0
+                            || (segments[..5].iter().all(|segment| *segment == 0)
+                                && matches!(segments[5], 0 | 0xffff))
+                    }
+                };
+                if invalid {
+                    return Err(AgentError::new(
+                        StatusCode::BAD_REQUEST,
+                        "unsupported_address_scope",
+                        "unspecified, loopback, broadcast, and multicast addresses cannot be mutated",
+                    ));
+                }
+                if let Some(scope) = object.get("scope") {
+                    if action != "add_address"
+                        || !scope.as_str().is_some_and(|value| {
+                            matches!(value, "global" | "link" | "host" | "site" | "nowhere")
+                        })
+                    {
+                        return Err(AgentError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_address_scope",
+                            "address scope is invalid for this action",
+                        ));
+                    }
+                }
+                if action == "add_address" {
+                    let scope = object.get("scope").and_then(Value::as_str);
+                    let link_local = match parsed {
+                        std::net::IpAddr::V4(ip) => ip.is_link_local(),
+                        std::net::IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0) == 0xfe80,
+                    };
+                    if scope != Some(if link_local { "link" } else { "global" }) {
+                        return Err(AgentError::new(
+                            StatusCode::BAD_REQUEST,
+                            "address_scope_mismatch",
+                            "Add requires an IPAM-derived scope matching the address family and address scope",
+                        ));
+                    }
+                }
+                if let Some(label) = object.get("label") {
+                    if action != "add_address"
+                        || !label.as_str().is_some_and(|value| {
+                            !value.is_empty()
+                                && value.len() <= 15
+                                && value.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte)
+                                })
+                        })
+                    {
+                        return Err(AgentError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_address_label",
+                            "address label is invalid for this action",
+                        ));
+                    }
+                }
             }
             "add_bridge_vlan" | "remove_bridge_vlan" => {
                 if !object
@@ -2117,6 +2213,10 @@ impl DeviceAgent {
             .get("interface")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if matches!(action, "add_address" | "remove_address") {
+            self.validate_address_mutation_precondition(intent, interface)
+                .await?;
+        }
         let args = match action {
             "set_mtu" => vec![
                 "ip".into(),
@@ -2135,14 +2235,28 @@ impl DeviceAgent {
                 interface.into(),
                 intent["state"].as_str().unwrap_or_default().into(),
             ],
-            "set_address" => vec![
-                "ip".into(),
-                "address".into(),
-                "replace".into(),
-                intent["address"].as_str().unwrap_or_default().into(),
-                "dev".into(),
-                interface.into(),
-            ],
+            "add_address" | "remove_address" => {
+                let verb = if action == "add_address" {
+                    "add"
+                } else {
+                    "del"
+                };
+                let mut command = vec![
+                    "ip".into(),
+                    "address".into(),
+                    verb.into(),
+                    validate_ip_cidr(intent.get("address"))?,
+                    "dev".into(),
+                    interface.into(),
+                ];
+                if let Some(scope) = intent.get("scope").and_then(Value::as_str) {
+                    command.extend(["scope".into(), scope.into()]);
+                }
+                if let Some(label) = intent.get("label").and_then(Value::as_str) {
+                    command.extend(["label".into(), label.into()]);
+                }
+                command
+            }
             "add_bridge_vlan" | "remove_bridge_vlan" => {
                 let vlan_action = if action == "add_bridge_vlan" {
                     "add"
@@ -2216,6 +2330,188 @@ impl DeviceAgent {
             ));
         }
         Ok(args)
+    }
+
+    async fn validate_address_mutation_precondition(
+        &self,
+        intent: &Value,
+        interface: &str,
+    ) -> AgentResult<()> {
+        let address = validate_ip_cidr(intent.get("address"))?;
+        let (host, prefix) = address.split_once('/').expect("validated CIDR");
+        let target_ip = host.parse::<std::net::IpAddr>().expect("validated address");
+        let target_prefix = prefix.parse::<u8>().expect("validated prefix");
+        let state = self
+            .read_json(
+                &self.config.ip_binary,
+                &["-j", "address", "show", "dev", interface],
+            )
+            .await?;
+        let mut matching = Vec::new();
+        for record in state.as_array().into_iter().flatten() {
+            for item in record
+                .get("addr_info")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(local) = item.get("local").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(prefix_length) = item.get("prefixlen").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let Ok(observed_ip) = local.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                if observed_ip == target_ip
+                    && observed_ip.is_ipv4() == target_ip.is_ipv4()
+                    && prefix_length == u64::from(target_prefix)
+                {
+                    matching.push(item);
+                }
+            }
+        }
+        let action = intent
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if action == "add_address" {
+            if !matching.is_empty() {
+                return Err(AgentError::new(
+                    StatusCode::CONFLICT,
+                    "address_already_present",
+                    "the exact address is already present on this Interface, so Add was not dispatched",
+                ));
+            }
+            return Ok(());
+        }
+        if matching.len() != 1 {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "address_remove_precondition_failed",
+                "Remove requires exactly one matching address on the selected Interface",
+            ));
+        }
+        let item = matching[0];
+        let local = item
+            .get("local")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<std::net::IpAddr>().ok());
+        let expected_scope = match local {
+            Some(std::net::IpAddr::V4(address)) if address.is_link_local() => "link",
+            Some(std::net::IpAddr::V6(address)) if (address.segments()[0] & 0xffc0) == 0xfe80 => {
+                "link"
+            }
+            Some(_) => "global",
+            None => {
+                return Err(AgentError::new(
+                    StatusCode::CONFLICT,
+                    "invalid_address_record",
+                    "the observed address record is missing a valid local address",
+                ));
+            }
+        };
+        if item.get("scope").and_then(Value::as_str) != Some(expected_scope) {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "unsupported_address_scope",
+                "nonstandard address scopes cannot be removed by this mutation contract",
+            ));
+        }
+        if item.get("peer").is_some() {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "peer_address_protected",
+                "point-to-point peer addresses cannot be removed by this mutation contract",
+            ));
+        }
+        if item
+            .get("protocol")
+            .and_then(Value::as_str)
+            .is_some_and(|protocol| !matches!(protocol, "static" | "kernel"))
+        {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "dynamic_address_protected",
+                "DHCP or Router Advertisement addresses are protected from removal",
+            ));
+        }
+        if item.get("dynamic").and_then(Value::as_bool) == Some(true)
+            || item
+                .get("flags")
+                .and_then(Value::as_array)
+                .is_some_and(|flags| {
+                    flags.iter().filter_map(Value::as_str).any(|flag| {
+                        matches!(
+                            flag.to_ascii_lowercase().as_str(),
+                            "temporary"
+                                | "tentative"
+                                | "dadfailed"
+                                | "deprecated"
+                                | "optimistic"
+                                | "mngtmpaddr"
+                                | "dynamic"
+                                | "noprefixroute"
+                                | "home"
+                        )
+                    })
+                })
+        {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "transient_address_protected",
+                "temporary, transient, or non-default route addresses cannot be removed",
+            ));
+        }
+        if ["valid_life_time", "preferred_life_time"]
+            .iter()
+            .any(|field| {
+                item.get(*field).is_some_and(|value| {
+                    value.as_str().is_some_and(|text| text != "forever")
+                        || value
+                            .as_u64()
+                            .is_some_and(|seconds| seconds != u64::from(u32::MAX))
+                })
+            })
+        {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "finite_lifetime_address_protected",
+                "finite-lifetime DHCP or Router Advertisement addresses cannot be removed",
+            ));
+        }
+        if let Some(broadcast) = item.get("broadcast").and_then(Value::as_str) {
+            let local = item
+                .get("local")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok());
+            let prefix = item
+                .get("prefixlen")
+                .and_then(Value::as_u64)
+                .filter(|value| *value <= 32);
+            let expected = local.zip(prefix).and_then(|(local, prefix)| {
+                (prefix <= 30).then(|| {
+                    let raw = u32::from(local);
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    std::net::Ipv4Addr::from((raw & mask) | !mask)
+                })
+            });
+            if expected.is_none_or(|expected| {
+                broadcast.parse::<std::net::Ipv4Addr>().ok() != Some(expected)
+            }) {
+                return Err(AgentError::new(
+                    StatusCode::CONFLICT,
+                    "custom_broadcast_protected",
+                    "custom IPv4 broadcast values cannot be preserved by the approved inverse command",
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn read_json(&self, binary: &Path, arguments: &[&str]) -> AgentResult<Value> {

@@ -321,16 +321,32 @@ pub(crate) async fn create_from_device_plan_request_in(
             "Device Plan Request identity does not match its captured source".into(),
         ));
     }
-    if source.path != "/network/mtu" {
+    let is_mtu_path = source.path == "/network/mtu";
+    let is_address_path =
+        crate::interface_address::cidr_from_desired_state_path(&source.path).is_some();
+    if !is_mtu_path && !is_address_path {
         return Err(ReconciliationError::Unsupported(
-            "Drift source path is outside the Phase 3.3 initial MTU intake contract".into(),
+            "Drift source path is outside the supported interface MTU and address contract".into(),
         ));
     }
-    if !source.desired_value.as_ref().is_some_and(Value::is_number)
-        || !source.observed_value.as_ref().is_some_and(Value::is_number)
-    {
+    let values_valid = if is_mtu_path {
+        source.desired_value.as_ref().is_some_and(Value::is_number)
+            && source.observed_value.as_ref().is_some_and(Value::is_number)
+    } else {
+        source
+            .desired_value
+            .as_ref()
+            .and_then(crate::interface_address::AddressDesiredState::from_value)
+            .is_some()
+            && source
+                .observed_value
+                .as_ref()
+                .and_then(crate::interface_address::AddressObservedState::from_value)
+                .is_some()
+    };
+    if !values_valid {
         return Err(ReconciliationError::Unsupported(
-            "MTU Drift evidence must contain numeric desired and observed values".into(),
+            "interface Drift evidence must contain a supported MTU or address state value".into(),
         ));
     }
 
