@@ -74,7 +74,7 @@ Deferred or unsupported:
 - DHCP / RA lease and protocol-service coordination. Dynamic addresses are protected and cannot be directly removed.
 - Removal protection against management endpoints that are not represented in the selected Discovery Authorization target. All Remove operations remain high risk.
 - Unusual point-to-point, custom broadcast, custom route, or other address attributes not preserved by the bounded inverse command.
-- PostgreSQL integration tests for IPAM projection, source Drift, Preview / Approval, WorkPlan Job binding, and convergence. The code compiles, but those DB-backed paths are not claimed as integration-tested by this increment.
+- Full PostgreSQL end-to-end tests for address-specific source Drift, typed address Plan / Preview / Approval, WorkPlan Job binding, Apply / Verify / Rollback orchestration, and final Reconciliation convergence. The IPAM assignment resolver and Observation projection are covered directly against PostgreSQL, while the complete address execution lifecycle is not yet covered by one end-to-end database test.
 - Real host networking changes or automatic production activation.
 
 ## 6. Verification evidence
@@ -87,5 +87,7 @@ Completed in the isolated implementation Worktree:
 - `cargo test --locked address_ -- --nocapture` — 7 passed.
 - `cargo test --locked` — 86 passed, 0 failed, 113 ignored because they require disposable PostgreSQL or separate-process integration infrastructure.
 - `bash scripts/test-device-agent-netns.sh` — passed. Output confirmed IPv4 / IPv6 Add / Remove, duplicate rejection, finite-lifetime protection, fenced Rollback, existing fencing / concurrency / restart / ambiguous-response checks, and namespace teardown. Host networking was not modified.
+- `MARRON_TEST_FILTER=phase2_ipam_http_api_integration bash scripts/test-integration.sh` — passed against a fresh disposable PostgreSQL 18 container. The test directly exercised the mutation-side IPAM resolver for managed IPv4 / IPv6 Assignments, rejected a Resource / Interface mismatch and Prefixless Assignment, and verified `static`, `dynamic`, `absent`, and `unmanaged` Observation projections.
+- Existing PostgreSQL suites for IPAM, Operations, Reconciliation domain transitions, typed Plan provenance, and Preview / Digest / Approval invalidation — 5 passed against a disposable PostgreSQL 18 container.
 
-The disposable namespace harness exercises the real Device Agent process and kernel-visible state on dummy interfaces. It does not provision PostgreSQL or exercise the full Core IPAM / Reconciliation API path. The PostgreSQL-backed path and the broader Rust suite must pass before this increment is considered fully verified.
+The disposable namespace harness exercises the real Device Agent process and kernel-visible state on dummy interfaces. PostgreSQL coverage now exercises the address IPAM resolver and Observation projection, as well as the existing Reconciliation and Plan foundations. The complete address-specific Drift-to-Plan-to-Job-to-convergence lifecycle remains deferred pending a dedicated end-to-end integration test.

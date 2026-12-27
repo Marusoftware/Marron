@@ -1049,7 +1049,7 @@ struct InterfaceNameCount {
 /// The value at each CIDR is `static`, `dynamic`, `ambiguous`, `absent`, or `unmanaged`.
 /// Keys are scoped to the single Interface selected by the Authorization, so
 /// an IPv6 link-local address on another Interface is never considered equal.
-async fn project_ipam_interface_address_states(
+pub(crate) async fn project_ipam_interface_address_states(
     db: &DatabaseConnection,
     authorization: &discovery_authorization::Model,
     mut observed: Value,
