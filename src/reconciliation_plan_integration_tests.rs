@@ -34,7 +34,7 @@ mod tests {
         reconciliation::{self, ReconciliationState},
         reconciliation_execution::{self, CreateReconciliationTask},
         reconciliation_plan::{self, ReconciliationPlanError},
-        workplan_jobs,
+        reconciliation_read, workplan_jobs,
         workplans::{self, AddResourceTarget, AssignWorkPlan, CreateWorkPlan},
     };
 
@@ -3455,7 +3455,7 @@ mod tests {
             WorkerConfig {
                 poll_interval: Duration::from_millis(50),
                 lease_duration: Duration::from_secs(8),
-                heartbeat_interval: Duration::from_millis(100),
+                heartbeat_interval: Duration::from_secs(1),
                 base_backoff: Duration::from_millis(100),
                 max_backoff: Duration::from_secs(1),
             },
@@ -4047,5 +4047,80 @@ mod tests {
         )
         .await;
         assert_eq!(binding_count, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn phase3_3_h_concurrent_detail_reads_during_plan_and_task_transitions() {
+        let fixture = fixture(1500, 9000, 9000).await;
+        let tenant_id = fixture.tenant_id;
+        let reconciliation_id = fixture.reconciliation_id;
+        let read_db = fixture.peer_db.clone();
+        let readers = (0..4)
+            .map(|_| {
+                let db = read_db.clone();
+                tokio::spawn(async move {
+                    for _ in 0..8 {
+                        let detail = reconciliation_read::get(&db, tenant_id, reconciliation_id)
+                            .await
+                            .expect("concurrent detail projection remains readable");
+                        let reconciliation = &detail["reconciliation"];
+                        assert_eq!(reconciliation["id"], reconciliation_id.to_string());
+                        assert!(matches!(
+                            reconciliation["status"].as_str(),
+                            Some("pending" | "plan_ready" | "ready_to_execute")
+                        ));
+                        assert!(detail["resource"]["id"].is_string());
+                        assert!(detail["history"].is_array());
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let (plan_id, digest) = preview_and_approve(&fixture).await;
+        let (context, work_plan) = create_reconciliation_work_plan(&fixture).await;
+        let task = reconciliation_execution::create_work_plan_task(
+            &fixture.db,
+            &context,
+            fixture.reconciliation_id,
+            CreateReconciliationTask {
+                work_plan_id: work_plan.id,
+                expected_work_plan_version: work_plan.version,
+                client_request_id: Uuid::new_v4(),
+            },
+        )
+        .await
+        .expect("atomically bind the approved MTU Plan to its WorkPlan Task");
+
+        for reader in readers {
+            reader
+                .await
+                .expect("concurrent detail reader process completes");
+        }
+
+        let final_detail =
+            reconciliation_read::get(&fixture.db, fixture.tenant_id, fixture.reconciliation_id)
+                .await
+                .expect("read the complete approved detail projection");
+        assert_eq!(
+            final_detail["reconciliation"]["status"],
+            ReconciliationState::ReadyToExecute.as_str()
+        );
+        assert_eq!(
+            final_detail["reconciliation"]["plan_id"],
+            plan_id.to_string()
+        );
+        assert_eq!(
+            final_detail["reconciliation"]["work_plan_id"],
+            work_plan.id.to_string()
+        );
+        assert_eq!(
+            final_detail["reconciliation"]["work_plan_task_id"],
+            task.id.to_string()
+        );
+        assert_eq!(final_detail["plan"]["plan_digest"], digest);
+        assert_eq!(final_detail["plan"]["status"], "approved");
+        assert_eq!(final_detail["task"]["id"], task.id.to_string());
     }
 }

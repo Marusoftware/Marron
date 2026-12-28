@@ -2761,9 +2761,21 @@ async fn get_reconciliation(
     Extension(context): Extension<AuthContext>,
     Path(reconciliation_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let current = crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id)
-        .await
-        .map_err(reconciliation_api_error)?;
+    let current =
+        match crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id).await {
+            Ok(current) => current,
+            Err(crate::reconciliation::ReconciliationError::NotFound) => {
+                // Do not disclose whether an unknown ID exists in another scope.
+                // A caller without even the tenant-wide read capability receives
+                // the same denial used for an existing but unauthorized record.
+                require_action(&state.db, &context, "operations:read", None).await?;
+                return Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    "Reconciliation not found".into(),
+                ));
+            }
+            Err(error) => return Err(reconciliation_api_error(error)),
+        };
     let mut permissions =
         reconciliation_read_permissions(&state.db, &context, &[current.resource_id]).await?;
     extend_reconciliation_linked_permissions(
@@ -2802,9 +2814,20 @@ async fn list_reconciliation_events(
     Extension(context): Extension<AuthContext>,
     Path(reconciliation_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let current = crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id)
-        .await
-        .map_err(reconciliation_api_error)?;
+    let current =
+        match crate::reconciliation::get(&state.db, context.tenant_id, reconciliation_id).await {
+            Ok(current) => current,
+            Err(crate::reconciliation::ReconciliationError::NotFound) => {
+                // A missing ID must not reveal whether a Reconciliation exists
+                // outside the caller's authorized Resource scope.
+                require_action(&state.db, &context, "audit:read", None).await?;
+                return Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    "Reconciliation not found".into(),
+                ));
+            }
+            Err(error) => return Err(reconciliation_api_error(error)),
+        };
     let mut permissions =
         reconciliation_read_permissions(&state.db, &context, &[current.resource_id]).await?;
     extend_reconciliation_linked_permissions(

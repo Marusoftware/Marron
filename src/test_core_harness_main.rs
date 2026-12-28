@@ -28,6 +28,12 @@ mod network;
 mod operations;
 mod protection;
 mod racks;
+#[allow(dead_code)]
+mod reconciliation;
+mod reconciliation_execution;
+mod reconciliation_plan;
+mod reconciliation_read;
+mod reconciliation_worker;
 mod relations;
 mod resources;
 mod serde_helpers;

@@ -229,7 +229,7 @@ struct VerificationSnapshot {
 
 #[derive(FromQueryResult)]
 struct DesiredStateRow {
-    version: i32,
+    version: i64,
     state: JsonValue,
 }
 
@@ -1027,7 +1027,7 @@ impl ReconciliationVerificationWorker {
         ).await?.ok_or(ReconciliationExecutionError::Conflict("captured Desired State no longer exists"))?;
         let desired_digest = reconciliation::digest_json(&desired.state)
             .map_err(ReconciliationExecutionError::Reconciliation)?;
-        if desired.version as i64 != binding.desired_state_version
+        if desired.version != binding.desired_state_version
             || desired_digest != binding.desired_state_digest
         {
             self.finish_verification(lease, false, json!({"reason":"desired_state_changed_during_execution","observation_id":observation.id,"snapshot_id":snapshot.id})).await?;
