@@ -496,7 +496,9 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         let mut rollback_supported = true;
         let management_connection_risk =
             request.desired_state.get("action").and_then(Value::as_str) == Some("set_link_state")
-                && request.desired_state.get("state").and_then(Value::as_str) == Some("down");
+                && request.desired_state.get("state").and_then(Value::as_str) == Some("down")
+                || request.desired_state.get("action").and_then(Value::as_str)
+                    == Some("remove_address");
         let mut steps = Vec::with_capacity(request.resource_ids.len());
         let mut impact = Vec::with_capacity(request.resource_ids.len());
         let mut validation = Vec::with_capacity(request.resource_ids.len());

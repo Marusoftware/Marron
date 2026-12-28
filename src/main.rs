@@ -9,6 +9,7 @@ mod entities;
 mod httpapi;
 #[cfg(test)]
 mod httpapi_integration_tests;
+mod interface_address;
 mod ipam;
 mod ipam_httpapi;
 #[cfg(test)]
@@ -41,6 +42,7 @@ mod reconciliation_integration_tests;
 mod reconciliation_plan;
 #[cfg(test)]
 mod reconciliation_plan_integration_tests;
+mod reconciliation_read;
 mod reconciliation_worker;
 mod relations;
 mod resources;

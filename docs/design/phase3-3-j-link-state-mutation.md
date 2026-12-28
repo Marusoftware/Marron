@@ -1,7 +1,7 @@
 # Phase 3.3-J — Typed Linux Interface Link State Mutation
 
-**Status:** Implementation is present on `codex/phase3-3-j-link-state-mutation`. Five focused Handler unit tests, the opt-in registration test, the existing Adapter Rollback test, formatting, Clippy, and the Device Agent namespace campaign pass. Handler-level PostgreSQL / real-Agent end-to-end coverage remains incomplete. The branch has not yet been published.
-**Baseline:** Cached `origin/main` commit `a938b5e7c273c6176b281e699dc7e16406d82380` (2026-12-24).
+**Status:** Implementation is published in PR #25 from `codex/phase3-3-j-link-state-mutation`. Five focused Handler unit tests, the opt-in registration test, the existing Adapter Rollback test, formatting, Clippy, and the Device Agent namespace campaign pass. Handler-level PostgreSQL / real-Agent end-to-end coverage remains incomplete.
+**Baseline:** `a938b5e7c273c6176b281e699dc7e16406d82380` (2026-12-24), before the PR #28 Phase 3.3-K merge.
 **Scope:** One Tenant, one Resource, one Discovery-Authorization-selected Linux Native interface, and one UP / DOWN transition through the existing Operations and Device Agent execution path.
 
 ## 1. Implemented contract

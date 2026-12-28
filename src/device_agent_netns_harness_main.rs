@@ -196,6 +196,177 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     wait_agent_ready(&spec_b.client).await?;
     println!("PASS: both Resource Agents are ready over protected Unix sockets");
 
+    // Address mutation coverage is restricted to disposable dummy interfaces.
+    let ipv4 = "192.0.2.10/24";
+    let add_ipv4 = address_command(
+        &spec_a,
+        10,
+        "add_address",
+        ipv4,
+        Some("global"),
+        "apply",
+        None,
+    );
+    let add_ipv4_id = add_ipv4.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, add_ipv4).await?,
+        add_ipv4_id,
+        "IPv4 Add",
+    )?;
+    assert_address_present(&spec_a.interface, ipv4, true).await?;
+
+    let duplicate_ipv4 = address_command(
+        &spec_a,
+        11,
+        "add_address",
+        ipv4,
+        Some("global"),
+        "apply",
+        None,
+    );
+    let duplicate_status =
+        device_agent::submit_device_command(&spec_a.client, duplicate_ipv4).await?;
+    if duplicate_status.status != "failed" {
+        return Err(format!(
+            "duplicate IPv4 Add should fail before dispatch, got {}",
+            duplicate_status.status
+        ));
+    }
+    assert_address_present(&spec_a.interface, ipv4, true).await?;
+
+    let remove_ipv4 = address_command(&spec_a, 12, "remove_address", ipv4, None, "apply", None);
+    let remove_ipv4_id = remove_ipv4.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, remove_ipv4).await?,
+        remove_ipv4_id,
+        "IPv4 Remove",
+    )?;
+    assert_address_present(&spec_a.interface, ipv4, false).await?;
+
+    for (generation, cidr, scope) in [
+        (13, "2001:db8::10/64", "global"),
+        (15, "fe80::10/64", "link"),
+    ] {
+        let add = address_command(
+            &spec_a,
+            generation,
+            "add_address",
+            cidr,
+            Some(scope),
+            "apply",
+            None,
+        );
+        let operation_id = add.envelope.operation_id;
+        assert_succeeded(
+            device_agent::submit_device_command(&spec_a.client, add).await?,
+            operation_id,
+            "IPv6 Add",
+        )?;
+        assert_address_present(&spec_a.interface, cidr, true).await?;
+        let remove = address_command(
+            &spec_a,
+            generation + 1,
+            "remove_address",
+            cidr,
+            None,
+            "apply",
+            None,
+        );
+        let remove_id = remove.envelope.operation_id;
+        assert_succeeded(
+            device_agent::submit_device_command(&spec_a.client, remove).await?,
+            remove_id,
+            "IPv6 Remove",
+        )?;
+        assert_address_present(&spec_a.interface, cidr, false).await?;
+    }
+
+    // Finite-lifetime address emulates an externally managed DHCP/RA address.
+    let finite = Command::new("/usr/sbin/ip")
+        .args([
+            "address",
+            "add",
+            "198.51.100.10/24",
+            "dev",
+            &spec_a.interface,
+            "valid_lft",
+            "300",
+            "preferred_lft",
+            "200",
+        ])
+        .output()
+        .map_err(|error| format!("create disposable finite-lifetime address: {error}"))?;
+    if !finite.status.success() {
+        return Err("could not create disposable finite-lifetime address".into());
+    }
+    let protected = address_command(
+        &spec_a,
+        17,
+        "remove_address",
+        "198.51.100.10/24",
+        None,
+        "apply",
+        None,
+    );
+    let protected_status = device_agent::submit_device_command(&spec_a.client, protected).await?;
+    if protected_status.status != "failed" {
+        return Err(format!(
+            "finite-lifetime address removal should fail, got {}",
+            protected_status.status
+        ));
+    }
+    assert_address_present(&spec_a.interface, "198.51.100.10/24", true).await?;
+    let cleanup = Command::new("/usr/sbin/ip")
+        .args([
+            "address",
+            "del",
+            "198.51.100.10/24",
+            "dev",
+            &spec_a.interface,
+        ])
+        .status()
+        .map_err(|error| format!("remove disposable finite-lifetime address: {error}"))?;
+    if !cleanup.success() {
+        return Err("could not clean up disposable finite-lifetime address".into());
+    }
+
+    // Exercise the endpoint's compensating Rollback phase.
+    let rollback_address = "203.0.113.20/24";
+    let rollback_add = address_command(
+        &spec_a,
+        18,
+        "add_address",
+        rollback_address,
+        Some("global"),
+        "apply",
+        None,
+    );
+    let rollback_add_id = rollback_add.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, rollback_add).await?,
+        rollback_add_id,
+        "Rollback fixture Add",
+    )?;
+    let rollback_remove = address_command(
+        &spec_a,
+        19,
+        "remove_address",
+        rollback_address,
+        None,
+        "rollback",
+        Some(rollback_add_id),
+    );
+    let rollback_remove_id = rollback_remove.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, rollback_remove).await?,
+        rollback_remove_id,
+        "address Rollback",
+    )?;
+    assert_address_present(&spec_a.interface, rollback_address, false).await?;
+    println!(
+        "PASS: IPv4 / IPv6 Add, Remove, duplicate rejection, finite-lifetime protection, and fenced Rollback in disposable netns"
+    );
+
     let first = command(&spec_a, 20, 1400);
     let first_id = first.envelope.operation_id;
     assert_succeeded(
@@ -489,6 +660,133 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         "Resource B after explicit reconciliation",
     )?;
     assert_mtu("marron1", 1460).await?;
+
+    // Linux removes IPv4 secondary addresses with their primary when
+    // promote_secondaries is disabled. The Agent must refuse that collateral
+    // change and still permit removing a secondary on its own.
+    let primary = "198.51.100.20/24";
+    let secondary = "198.51.100.21/24";
+    for (generation, cidr) in [(4, primary), (5, secondary)] {
+        let add = address_command(
+            &spec_b,
+            generation,
+            "add_address",
+            cidr,
+            Some("global"),
+            "apply",
+            None,
+        );
+        let operation_id = add.envelope.operation_id;
+        assert_succeeded(
+            device_agent::submit_device_command(&spec_b.client, add).await?,
+            operation_id,
+            "IPv4 primary / secondary Add",
+        )?;
+        assert_address_present(&spec_b.interface, cidr, true).await?;
+    }
+    let remove_primary =
+        address_command(&spec_b, 6, "remove_address", primary, None, "apply", None);
+    let blocked_primary =
+        device_agent::submit_device_command(&spec_b.client, remove_primary).await?;
+    if blocked_primary.status != "failed" {
+        return Err(format!(
+            "removing an IPv4 primary with dependents should fail, got {}",
+            blocked_primary.status
+        ));
+    }
+    assert_address_present(&spec_b.interface, primary, true).await?;
+    assert_address_present(&spec_b.interface, secondary, true).await?;
+
+    let remove_secondary =
+        address_command(&spec_b, 7, "remove_address", secondary, None, "apply", None);
+    let remove_secondary_id = remove_secondary.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, remove_secondary).await?,
+        remove_secondary_id,
+        "IPv4 secondary Remove",
+    )?;
+    assert_address_present(&spec_b.interface, secondary, false).await?;
+    assert_address_present(&spec_b.interface, primary, true).await?;
+    let remove_primary =
+        address_command(&spec_b, 8, "remove_address", primary, None, "apply", None);
+    let remove_primary_id = remove_primary.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, remove_primary).await?,
+        remove_primary_id,
+        "IPv4 primary Remove after secondary cleanup",
+    )?;
+    assert_address_present(&spec_b.interface, primary, false).await?;
+
+    // Verify the inverse direction too. Removing an address and then
+    // compensating with an Add must restore it through the fenced Rollback.
+    let rollback_address = "203.0.113.30/24";
+    let add_for_remove_rollback = address_command(
+        &spec_b,
+        9,
+        "add_address",
+        rollback_address,
+        Some("global"),
+        "apply",
+        None,
+    );
+    let add_for_remove_rollback_id = add_for_remove_rollback.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, add_for_remove_rollback).await?,
+        add_for_remove_rollback_id,
+        "Remove Rollback fixture Add",
+    )?;
+    let remove_for_rollback = address_command(
+        &spec_b,
+        10,
+        "remove_address",
+        rollback_address,
+        None,
+        "apply",
+        None,
+    );
+    let remove_for_rollback_id = remove_for_rollback.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, remove_for_rollback).await?,
+        remove_for_rollback_id,
+        "Remove Rollback fixture Remove",
+    )?;
+    assert_address_present(&spec_b.interface, rollback_address, false).await?;
+    let restore_removed_address = address_command(
+        &spec_b,
+        11,
+        "add_address",
+        rollback_address,
+        Some("global"),
+        "rollback",
+        Some(remove_for_rollback_id),
+    );
+    let restore_removed_address_id = restore_removed_address.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, restore_removed_address).await?,
+        restore_removed_address_id,
+        "Remove Rollback restore Add",
+    )?;
+    assert_address_present(&spec_b.interface, rollback_address, true).await?;
+    let cleanup_restored_address = address_command(
+        &spec_b,
+        12,
+        "remove_address",
+        rollback_address,
+        None,
+        "apply",
+        None,
+    );
+    let cleanup_restored_address_id = cleanup_restored_address.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, cleanup_restored_address).await?,
+        cleanup_restored_address_id,
+        "Remove Rollback fixture cleanup",
+    )?;
+    assert_address_present(&spec_b.interface, rollback_address, false).await?;
+    println!(
+        "PASS: IPv4 primary removal preserves dependent secondary addresses and both address Rollback directions are fenced"
+    );
+
     println!("PASS: two independent Resources retain separate outcomes during a partial failure");
 
     agent_a.stop()?;
@@ -603,6 +901,93 @@ fn command_with_ids(
         },
         intent,
     }
+}
+
+fn address_command(
+    spec: &AgentSpec,
+    generation: i64,
+    action: &str,
+    cidr: &str,
+    scope: Option<&str>,
+    phase: &str,
+    compensates_operation_id: Option<Uuid>,
+) -> DeviceCommandRequest {
+    let mut intent = serde_json::Map::new();
+    intent.insert("action".into(), json!(action));
+    intent.insert("interface".into(), json!(spec.interface));
+    intent.insert("address".into(), json!(cidr));
+    if let Some(scope) = scope {
+        intent.insert("scope".into(), json!(scope));
+    }
+    let intent = Value::Object(intent);
+    let operation_id = Uuid::new_v4();
+    let issued_at = Utc::now();
+    let intent_digest = digest_hex(&serde_json::to_vec(&intent).expect("serialize address intent"));
+    DeviceCommandRequest {
+        envelope: DeviceCommandEnvelope {
+            schema_version: 1,
+            tenant_id: spec.client.tenant_id,
+            resource_id: spec.client.resource_id,
+            device_identity: spec.client.device_identity,
+            device_epoch: spec.client.device_epoch,
+            operation_run_id: Uuid::new_v4(),
+            operation_id,
+            phase: phase.into(),
+            step_id: Uuid::new_v4(),
+            ownership_generation: generation,
+            plan_digest: digest_hex(format!("address-plan-{}", spec.client.resource_id).as_bytes()),
+            intent_digest,
+            actor_principal_id: Uuid::new_v4(),
+            issued_at,
+            expires_at: issued_at + chrono::Duration::minutes(5),
+            compensates_operation_id,
+            retries_operation_id: None,
+            request_signature: String::new(),
+        },
+        intent,
+    }
+}
+
+async fn assert_address_present(interface: &str, cidr: &str, expected: bool) -> Result<(), String> {
+    let (host, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("invalid test CIDR {cidr}"))?;
+    let expected_ip = host
+        .parse::<std::net::IpAddr>()
+        .map_err(|error| error.to_string())?;
+    let expected_prefix = prefix.parse::<u64>().map_err(|error| error.to_string())?;
+    let output = Command::new("/usr/sbin/ip")
+        .args(["-j", "address", "show", "dev", interface])
+        .output()
+        .map_err(|error| format!("inspect disposable interface {interface}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("could not inspect addresses for {interface}"));
+    }
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("parse {interface} addresses: {error}"))?;
+    let present = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| {
+            item.get("addr_info")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .any(|item| {
+            item.get("local")
+                .and_then(Value::as_str)
+                .and_then(|local| local.parse::<std::net::IpAddr>().ok())
+                == Some(expected_ip)
+                && item.get("prefixlen").and_then(Value::as_u64) == Some(expected_prefix)
+        });
+    if present != expected {
+        return Err(format!(
+            "{interface} address {cidr} expected present={expected}, got {present}"
+        ));
+    }
+    Ok(())
 }
 
 async fn wait_agent_ready(config: &DeviceAgentClientConfig) -> Result<(), String> {

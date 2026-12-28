@@ -180,76 +180,92 @@ pub async fn create_typed_mtu_plan(
         ));
     }
 
-    if current.source_path != SUPPORTED_DRIFT_PATH {
-        mark_terminal(
-            db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Unsupported,
-            "unsupported_drift_path",
-            "The Drift path is outside the initial Linux interface MTU mapping contract.",
+    let is_mtu_path = current.source_path == SUPPORTED_DRIFT_PATH;
+    let address_cidr = if is_mtu_path {
+        None
+    } else {
+        Some(
+            crate::interface_address::cidr_from_desired_state_path(&current.source_path)
+                .ok_or_else(|| {
+                    ReconciliationPlanError::Unsupported(
+                        "Drift path is outside the supported interface MTU and IP address contract"
+                            .into(),
+                    )
+                })?,
         )
-        .await?;
-        return Err(ReconciliationPlanError::Unsupported(
-            "only /network/mtu Drift can produce an initial Operations Plan".into(),
-        ));
-    }
-
-    let Some(desired_mtu) = bounded_mtu(&current.desired_value) else {
-        let error = ReconciliationPlanError::Unsupported(
-            "Desired MTU must be an integer between 576 and 65535".into(),
-        );
-        return Err(terminal_rejection(
-            db,
-            TerminalRejectionContext {
-                tenant_id,
-                principal_id,
-                current: &current,
-                next_state: ReconciliationState::Unsupported,
-                reason_code: "invalid_desired_mtu",
-                reason: "The captured Desired MTU is missing, malformed, or outside 576..65535.",
-            },
-            error,
-        )
-        .await?);
     };
-    let Some(source_observed_mtu) = bounded_mtu(&current.observed_value) else {
-        let error = ReconciliationPlanError::Unsupported(
-            "captured Observed MTU must be an integer between 576 and 65535".into(),
-        );
-        return Err(terminal_rejection(
-            db,
-            TerminalRejectionContext {
-                tenant_id,
-                principal_id,
-                current: &current,
-                next_state: ReconciliationState::Unsupported,
-                reason_code: "invalid_source_observed_mtu",
-                reason: "The captured Observed MTU is missing, malformed, or outside 576..65535.",
-            },
-            error,
-        )
-        .await?);
-    };
-    if desired_mtu == source_observed_mtu {
-        let error = ReconciliationPlanError::Conflict(
-            "captured Drift no longer represents an MTU difference".into(),
-        );
-        return Err(terminal_rejection(
-            db,
-            TerminalRejectionContext {
-                tenant_id,
-                principal_id,
-                current: &current,
-                next_state: ReconciliationState::Conflict,
-                reason_code: "mtu_drift_no_longer_exists",
-                reason: "Captured Desired and Observed MTU values are equal.",
-            },
-            error,
-        )
-        .await?);
-    }
+    let (desired_mtu, source_observed_mtu, address_action, source_observed_address_state) =
+        if is_mtu_path {
+            let Some(desired) = bounded_mtu(&current.desired_value) else {
+                return Err(terminal_rejection(
+                    db,
+                    TerminalRejectionContext {
+                        tenant_id,
+                        principal_id,
+                        current: &current,
+                        next_state: ReconciliationState::Unsupported,
+                        reason_code: "invalid_desired_mtu",
+                        reason: "The captured Desired MTU is missing, malformed, or outside 576..65535.",
+                    },
+                    ReconciliationPlanError::Unsupported("Desired MTU must be between 576 and 65535".into()),
+                )
+                .await?);
+            };
+            let Some(observed) = bounded_mtu(&current.observed_value) else {
+                return Err(terminal_rejection(
+                    db,
+                    TerminalRejectionContext {
+                        tenant_id,
+                        principal_id,
+                        current: &current,
+                        next_state: ReconciliationState::Unsupported,
+                        reason_code: "invalid_source_observed_mtu",
+                        reason: "The captured Observed MTU is missing, malformed, or outside 576..65535.",
+                    },
+                    ReconciliationPlanError::Unsupported("Observed MTU must be between 576 and 65535".into()),
+                )
+                .await?);
+            };
+            if desired == observed {
+                return Err(terminal_rejection(
+                    db,
+                    TerminalRejectionContext {
+                        tenant_id,
+                        principal_id,
+                        current: &current,
+                        next_state: ReconciliationState::Conflict,
+                        reason_code: "mtu_drift_no_longer_exists",
+                        reason: "Captured Desired and Observed MTU values are equal.",
+                    },
+                    ReconciliationPlanError::Conflict("captured MTU Drift no longer exists".into()),
+                )
+                .await?);
+            }
+            (Some(desired), Some(observed), None, None)
+        } else {
+            let desired =
+                crate::interface_address::AddressDesiredState::from_value(&current.desired_value);
+            let observed =
+                crate::interface_address::AddressObservedState::from_value(&current.observed_value);
+            let action = match (desired, observed) {
+                (Some(crate::interface_address::AddressDesiredState::Static), Some(crate::interface_address::AddressObservedState::Absent)) => "add_address",
+                (Some(crate::interface_address::AddressDesiredState::Absent), Some(crate::interface_address::AddressObservedState::Static)) => "remove_address",
+                (Some(_), Some(crate::interface_address::AddressObservedState::Dynamic | crate::interface_address::AddressObservedState::Ambiguous | crate::interface_address::AddressObservedState::Unmanaged)) => {
+                    return Err(ReconciliationPlanError::Unsupported(
+                        "dynamic, ambiguous, or unmanaged IPAM address state cannot be mutated".into(),
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(ReconciliationPlanError::Conflict(
+                        "captured IP address Drift no longer represents a supported add or remove change".into(),
+                    ));
+                }
+                _ => return Err(ReconciliationPlanError::Unsupported(
+                    "Desired IP address state must be static or absent and Observed state must be static, absent, dynamic, ambiguous, or unmanaged".into(),
+                )),
+            };
+            (None, None, Some(action), observed)
+        };
 
     let source_observation = device_observation::Entity::find_by_id(current.source_observation_id)
         .filter(device_observation::Column::TenantId.eq(tenant_id))
@@ -270,7 +286,7 @@ pub async fn create_typed_mtu_plan(
         || source_snapshot.normalized_data != source_observation.normalized_data
         || source_observation
             .normalized_data
-            .pointer(SUPPORTED_DRIFT_PATH)
+            .pointer(&current.source_path)
             != Some(&current.observed_value)
     {
         mark_terminal(
@@ -395,43 +411,104 @@ pub async fn create_typed_mtu_plan(
         }
         Err(error) => return Err(error),
     };
-    let source_interface_evidence =
-        match resolve_interface_mtu(&source_observation.normalized_data, &interface_name) {
-            Ok(evidence) => evidence,
-            Err(message) => {
-                mark_terminal(
-                    db,
-                    tenant_id,
-                    principal_id,
-                    &current,
-                    ReconciliationState::Unsupported,
-                    "unsupported_source_interface_mtu_evidence",
-                    &message,
-                )
-                .await?;
-                return Err(ReconciliationPlanError::Unsupported(message));
-            }
-        };
-    if source_interface_evidence.mtu != source_observed_mtu
-        || source_observation
-            .normalized_data
-            .pointer(SUPPORTED_DRIFT_PATH)
-            != Some(&json!(source_interface_evidence.mtu))
-    {
-        mark_terminal(
+    let address_assignment = if let Some(cidr) = address_cidr.as_deref() {
+        let (observed_state, pointer) = crate::interface_address::resolve_interface_address_state(
+            &source_observation.normalized_data,
+            &interface_name,
+            cidr,
+        )
+        .map_err(|message| ReconciliationPlanError::Unsupported(message.into()))?;
+        if Some(observed_state) != source_observed_address_state {
+            return Err(ReconciliationPlanError::Conflict(
+                "the source Observation address state differs from the captured Drift".into(),
+            ));
+        }
+        let assignment = crate::interface_address::resolve_managed_ipam_assignment(
             db,
             tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Superseded,
-            "source_interface_pointer_mismatch",
-            "The captured logical MTU Drift does not match the authorized Interface's immutable normalized field.",
+            current.resource_id,
+            interface_id,
+            cidr,
         )
-        .await?;
-        return Err(ReconciliationPlanError::Conflict(
-            "the source MTU Drift does not match the authorized Interface's normalized Observation field".into(),
-        ));
-    }
+        .await
+        .map_err(|message| ReconciliationPlanError::Unsupported(message.into()))?;
+        if assignment.cidr != cidr {
+            return Err(ReconciliationPlanError::Conflict(
+                "the IPAM assignment Prefix differs from the Desired State CIDR".into(),
+            ));
+        }
+        if address_action == Some("remove_address") {
+            let target_ip = cidr
+                .split_once('/')
+                .and_then(|(host, _)| host.parse::<std::net::IpAddr>().ok());
+            let management_ip = ["management_address", "management_ip", "ssh_host"]
+                .iter()
+                .filter_map(|field| {
+                    source_authorization
+                        .target
+                        .get(*field)
+                        .and_then(Value::as_str)
+                })
+                .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
+                .find(|value| Some(*value) == target_ip);
+            if management_ip.is_some() {
+                return Err(ReconciliationPlanError::Conflict(
+                    "the selected address is explicitly configured as a management endpoint and cannot be removed".into(),
+                ));
+            }
+            let interface_records = crate::interface_address::observed_interface_address_records(
+                &source_observation.normalized_data,
+                &interface_name,
+            );
+            let target_records = interface_records
+                .iter()
+                .copied()
+                .filter(|record| crate::adapters::address_record_matches(record, cidr))
+                .collect::<Vec<_>>();
+            if target_records.len() == 1
+                && crate::device_agent::ipv4_primary_removal_would_drop_secondaries(
+                    target_records[0],
+                    &interface_records,
+                )
+            {
+                return Err(ReconciliationPlanError::Conflict(
+                    "removing this IPv4 primary would also remove secondary addresses in the same subnet".into(),
+                ));
+            }
+        }
+        Some((assignment, pointer))
+    } else {
+        let evidence = resolve_interface_mtu(&source_observation.normalized_data, &interface_name)
+            .map_err(ReconciliationPlanError::Unsupported)?;
+        if Some(evidence.mtu) != source_observed_mtu
+            || source_observation
+                .normalized_data
+                .pointer(SUPPORTED_DRIFT_PATH)
+                != Some(&json!(evidence.mtu))
+        {
+            mark_terminal(
+                db,
+                tenant_id,
+                principal_id,
+                &current,
+                ReconciliationState::Superseded,
+                "source_interface_pointer_mismatch",
+                "The captured logical MTU Drift does not match the authorized Interface's immutable normalized field.",
+            )
+            .await?;
+            return Err(ReconciliationPlanError::Conflict(
+                "the source MTU Drift does not match the authorized Interface's normalized Observation field".into(),
+            ));
+        }
+        None
+    };
+    let source_evidence_pointer = if let Some((_, pointer)) = address_assignment.as_ref() {
+        pointer.clone()
+    } else {
+        resolve_interface_mtu(&source_observation.normalized_data, &interface_name)
+            .map_err(ReconciliationPlanError::Unsupported)?
+            .pointer
+    };
 
     let latest = latest_observation(db, tenant_id, current.resource_id).await?;
     let fresh = latest.as_ref().is_some_and(|observation| {
@@ -564,43 +641,59 @@ pub async fn create_typed_mtu_plan(
         .await?);
     }
 
-    let interface_evidence =
-        match resolve_interface_mtu(&current_observation.normalized_data, &interface_name) {
-            Ok(evidence) => evidence,
-            Err(message) => {
-                mark_terminal(
-                    db,
-                    tenant_id,
-                    principal_id,
-                    &current,
-                    ReconciliationState::Unsupported,
-                    "unsupported_interface_mtu_evidence",
-                    &message,
-                )
-                .await?;
-                return Err(ReconciliationPlanError::Unsupported(message));
-            }
-        };
-    if interface_evidence.mtu != source_observed_mtu
-        || current_observation
-            .normalized_data
-            .pointer(SUPPORTED_DRIFT_PATH)
-            != Some(&json!(interface_evidence.mtu))
-    {
-        mark_terminal(
-            db,
-            tenant_id,
-            principal_id,
-            &current,
-            ReconciliationState::Superseded,
-            "source_mtu_superseded",
-            "A fresh authorized Observation reports a different MTU from the immutable Drift source.",
+    let current_evidence_pointer = if let Some(cidr) = address_cidr.as_deref() {
+        let (observed_state, pointer) = crate::interface_address::resolve_interface_address_state(
+            &current_observation.normalized_data,
+            &interface_name,
+            cidr,
         )
-        .await?;
-        return Err(ReconciliationPlanError::Conflict(
-            "a fresh authorized Observation superseded the captured Drift MTU".into(),
-        ));
-    }
+        .map_err(|message| ReconciliationPlanError::Unsupported(message.into()))?;
+        if Some(observed_state) != source_observed_address_state
+            || current_observation
+                .normalized_data
+                .pointer(&current.source_path)
+                != Some(&current.observed_value)
+        {
+            mark_terminal(
+                db,
+                tenant_id,
+                principal_id,
+                &current,
+                ReconciliationState::Superseded,
+                "source_address_superseded",
+                "A fresh authorized Observation reports a different IP address state from the immutable Drift source.",
+            )
+            .await?;
+            return Err(ReconciliationPlanError::Conflict(
+                "a fresh authorized Observation superseded the captured IP address state".into(),
+            ));
+        }
+        pointer
+    } else {
+        let evidence = resolve_interface_mtu(&current_observation.normalized_data, &interface_name)
+            .map_err(ReconciliationPlanError::Unsupported)?;
+        if Some(evidence.mtu) != source_observed_mtu
+            || current_observation
+                .normalized_data
+                .pointer(SUPPORTED_DRIFT_PATH)
+                != Some(&json!(evidence.mtu))
+        {
+            mark_terminal(
+                db,
+                tenant_id,
+                principal_id,
+                &current,
+                ReconciliationState::Superseded,
+                "source_mtu_superseded",
+                "A fresh authorized Observation reports a different MTU from the immutable Drift source.",
+            )
+            .await?;
+            return Err(ReconciliationPlanError::Conflict(
+                "a fresh authorized Observation superseded the captured Drift MTU".into(),
+            ));
+        }
+        evidence.pointer
+    };
 
     let next_revision = current.revision.checked_add(2).ok_or_else(|| {
         ReconciliationPlanError::Invalid("Reconciliation revision overflow".into())
@@ -617,22 +710,42 @@ pub async fn create_typed_mtu_plan(
         source_observed_value: current.observed_value.clone(),
         source_observation_id: current.source_observation_id,
         source_snapshot_id: current.source_snapshot_id,
-        source_observation_json_pointer: source_interface_evidence.pointer,
+        source_observation_json_pointer: source_evidence_pointer,
         current_observation_id: current_observation.id,
         current_snapshot_id: current_snapshot.id,
-        current_observation_json_pointer: interface_evidence.pointer,
+        current_observation_json_pointer: current_evidence_pointer,
         authorization_id: source_authorization.id,
         authorization_fingerprint: authorization_fingerprint.clone(),
         authorization_revision: source_authorization.updated_at,
         interface_id,
         interface_name: interface_name.clone(),
     };
-    let desired_state = serde_json::to_value(LinuxMtuDesiredState {
-        action: "set_mtu",
-        interface: interface_name.clone(),
-        mtu: desired_mtu,
-    })
-    .map_err(|_| ReconciliationPlanError::Invalid("could not serialize typed MTU Plan".into()))?;
+    let desired_state = if let Some(cidr) = address_cidr.as_deref() {
+        let assignment = &address_assignment
+            .as_ref()
+            .expect("address assignment is required")
+            .0;
+        let mut target = serde_json::Map::new();
+        target.insert(
+            "action".into(),
+            json!(address_action.expect("address action is required")),
+        );
+        target.insert("interface".into(), json!(interface_name));
+        target.insert("address".into(), json!(cidr));
+        if address_action == Some("add_address") {
+            target.insert("scope".into(), json!(assignment.linux_scope));
+        }
+        Value::Object(target)
+    } else {
+        serde_json::to_value(LinuxMtuDesiredState {
+            action: "set_mtu",
+            interface: interface_name.clone(),
+            mtu: desired_mtu.expect("MTU Desired State was validated"),
+        })
+        .map_err(|_| {
+            ReconciliationPlanError::Invalid("could not serialize typed MTU Plan".into())
+        })?
+    };
     let binding_value = serde_json::to_value(&binding).map_err(|_| {
         ReconciliationPlanError::Invalid("could not serialize Reconciliation provenance".into())
     })?;

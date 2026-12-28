@@ -997,6 +997,8 @@ pub async fn run_authorization(
                 }
                 Err(error) => return Err(error),
             };
+            let normalized =
+                project_ipam_interface_address_states(db, &authorization, normalized).await?;
             persist_successful_observation(
                 db,
                 &authorization,
@@ -1019,6 +1021,150 @@ pub async fn run_authorization(
             .await
         }
     }
+}
+
+#[derive(FromQueryResult)]
+struct AssignedInterfaceAddress {
+    address: String,
+    prefix_length: i32,
+    assignment_count: i64,
+    address_type: String,
+    address_management_state: String,
+    assignment_management_state: String,
+    prefix_management_state: Option<String>,
+    interface_vrf_matches: bool,
+    prefix_vrf_matches: bool,
+    prefix_l2_matches: bool,
+    l2_membership_exists: bool,
+    address_in_prefix: Option<bool>,
+    prefix_exists: bool,
+}
+
+#[derive(FromQueryResult)]
+struct InterfaceNameCount {
+    count: i64,
+}
+
+/// Add an IPAM-keyed address projection to the immutable Observation.
+/// The value at each CIDR is `static`, `dynamic`, `ambiguous`, `absent`, or `unmanaged`.
+/// Keys are scoped to the single Interface selected by the Authorization, so
+/// an IPv6 link-local address on another Interface is never considered equal.
+pub(crate) async fn project_ipam_interface_address_states(
+    db: &DatabaseConnection,
+    authorization: &discovery_authorization::Model,
+    mut observed: Value,
+) -> Result<Value, DeviceDiscoveryError> {
+    let Some(interface_name) = authorization
+        .target
+        .get("interface")
+        .and_then(Value::as_str)
+    else {
+        return Ok(observed);
+    };
+    let tenant_id = authorization.tenant_id;
+    let resource_id = authorization.resource_id;
+    let interface_count: InterfaceNameCount = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM interfaces WHERE tenant_id=$1 AND resource_id=$2 AND name=$3",
+            vec![tenant_id.into(), resource_id.into(), interface_name.into()],
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom("Interface identity query returned no row".into()))
+        .map(|row| InterfaceNameCount::from_query_result(&row, ""))??;
+    if interface_count.count != 1 {
+        return Ok(observed);
+    }
+
+    let assignments = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT host(address.address) AS address, \
+                    COALESCE(masklen(prefix.prefix), CASE family(address.address) WHEN 4 THEN 32 ELSE 128 END)::integer AS prefix_length, \
+                    count(*) OVER (PARTITION BY host(address.address), COALESCE(masklen(prefix.prefix), CASE family(address.address) WHEN 4 THEN 32 ELSE 128 END), assignment.l2_domain_id, assignment.vrf_id)::bigint AS assignment_count, \
+                    address.address_type, address.management_state AS address_management_state, \
+                    assignment.management_state AS assignment_management_state, prefix.management_state AS prefix_management_state, \
+                    interface.vrf_id IS NOT DISTINCT FROM assignment.vrf_id AS interface_vrf_matches, \
+                    (prefix.id IS NOT NULL AND prefix.vrf_id IS NOT DISTINCT FROM assignment.vrf_id) AS prefix_vrf_matches, \
+                    (prefix.id IS NOT NULL AND (prefix.l2_domain_id IS NULL OR prefix.l2_domain_id=assignment.l2_domain_id)) AS prefix_l2_matches, \
+                    EXISTS (SELECT 1 FROM interface_l2_domain_memberships membership WHERE membership.tenant_id=assignment.tenant_id AND membership.interface_id=assignment.interface_id AND membership.l2_domain_id=assignment.l2_domain_id) AS l2_membership_exists, \
+                    (prefix.id IS NOT NULL AND address.address <<= prefix.prefix) AS address_in_prefix, (prefix.id IS NOT NULL) AS prefix_exists \
+             FROM ip_assignments assignment \
+             JOIN ip_addresses address ON address.tenant_id=assignment.tenant_id AND address.id=assignment.ip_address_id \
+             LEFT JOIN ip_prefixes prefix ON prefix.tenant_id=assignment.tenant_id AND prefix.id=assignment.prefix_id \
+             JOIN interfaces interface ON interface.tenant_id=assignment.tenant_id AND interface.id=assignment.interface_id \
+             WHERE assignment.tenant_id=$1 AND interface.resource_id=$2 AND interface.name=$3 \
+             ORDER BY address.address, prefix_length, assignment.id",
+            vec![tenant_id.into(), resource_id.into(), interface_name.into()],
+        ))
+        .await?
+        .iter()
+        .map(|row| AssignedInterfaceAddress::from_query_result(row, ""))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let raw_addresses = observed
+        .get("addresses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface_name))
+        .collect::<Vec<_>>();
+    let mut projected = serde_json::Map::new();
+    for assignment in assignments {
+        let Ok(address) = assignment.address.parse::<IpAddr>() else {
+            continue;
+        };
+        let maximum_prefix = if address.is_ipv4() { 32 } else { 128 };
+        if assignment.prefix_length < 0 || assignment.prefix_length > maximum_prefix {
+            continue;
+        }
+        let cidr = format!("{address}/{}", assignment.prefix_length);
+        let matching_records = raw_addresses
+            .iter()
+            .flat_map(|record| {
+                record
+                    .get("addr_info")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|record| crate::adapters::address_record_matches(record, &cidr))
+            .collect::<Vec<_>>();
+        let state = if assignment.assignment_count != 1 || matching_records.len() > 1 {
+            "ambiguous"
+        } else if assignment.address_type != "unicast"
+            || assignment.address_management_state != "managed"
+            || assignment.assignment_management_state != "managed"
+            || assignment.prefix_management_state.as_deref() != Some("managed")
+            || !assignment.interface_vrf_matches
+            || !assignment.prefix_vrf_matches
+            || !assignment.prefix_l2_matches
+            || !assignment.l2_membership_exists
+            || assignment.address_in_prefix != Some(true)
+            || !assignment.prefix_exists
+        {
+            "unmanaged"
+        } else if let Some(record) = matching_records.first() {
+            if crate::adapters::validate_static_address_record(record).is_ok() {
+                "static"
+            } else {
+                "dynamic"
+            }
+        } else {
+            "absent"
+        };
+        let state = if projected.contains_key(&cidr) {
+            "ambiguous"
+        } else {
+            state
+        };
+        projected.insert(cidr, json!(state));
+    }
+    if !observed.get("network").is_some_and(Value::is_object) {
+        observed["network"] = json!({});
+    }
+    observed["network"]["addresses"] = Value::Object(projected);
+    Ok(observed)
 }
 
 async fn persist_successful_observation(

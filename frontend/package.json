@@ -3,10 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "packageManager": "pnpm@10.30.3",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "test": "node --test src/lib/physical-port-graph.test.js",
+    "test": "node --test src/lib/physical-port-graph.test.js src/lib/reconciliation-view.test.js",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {

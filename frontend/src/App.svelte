@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import MapCanvas from './components/MapCanvas.svelte';
+  import ReconciliationsView from './components/ReconciliationsView.svelte';
   import PhysicalPortView from './components/PhysicalPortView.svelte';
   import RackView from './components/RackView.svelte';
   import StatCard from './components/StatCard.svelte';
@@ -633,6 +634,33 @@
     selectedResourceExtras = { drift, observations, snapshots };
   }
 
+  async function requestReconciliation(drift) {
+    if (!drift?.id || !['pending', 'plan_requested'].includes(drift.status)) return;
+    if (!window.confirm(`Drift「${drift.path}」から Reconciliation Plan Request を作成しますか。保存済み Observation と Desired State が使用されます。`)) return;
+    const result = await runAction('reconciliation-request', async () => {
+      const response = await api(`/drift/${drift.id}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'plan', note: 'Requested from Reconciliation UI' })
+      });
+      await loadResourceExtras(drift.resource_id);
+      return response;
+    });
+    if (result) {
+      page = 'reconciliations';
+      notice = 'Reconciliation Request を受け付けました。処理状況は Reconciliation 画面で確認できます。';
+    }
+  }
+
+  async function openResourceFromReconciliation(resourceId) {
+    const resource = graph.resources.find((item) => item.id === resourceId);
+    if (!resource) return;
+    selectedResourceIds = [resource.id];
+    selectedResource = resource;
+    selectedNetworkEntity = null;
+    page = 'map';
+    await loadResourceExtras(resource.id);
+  }
+
   function handleMapMove(event) {
     positions = {
       ...positions,
@@ -876,6 +904,9 @@
               <span class="ml-auto rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-800">{plans.filter((item) => item.status === 'approval_required').length}</span>
             {/if}
           </button>
+          <button class:active={page === 'reconciliations'} class="nav-item" on:click={() => page = 'reconciliations'}>
+            <span class="nav-icon">⇄</span>Reconciliation
+          </button>
           <button class:active={page === 'protection'} class="nav-item" on:click={() => page = 'protection'}>
             <span class="nav-icon">◈</span>Work & Maintenance
             {#if protections.length}<span class="ml-auto rounded-full bg-sky-100 px-2 py-0.5 text-[10px] text-sky-800">{protections.length}</span>{/if}
@@ -922,9 +953,9 @@
     <main class="main-content">
       <header class="topbar">
         <div>
-          <p class="eyebrow">{page === 'map' ? 'Infrastructure Overview' : page === 'operations' ? 'Change Management' : page === 'protection' ? 'Resource Protection' : 'Inventory Discovery'}</p>
+          <p class="eyebrow">{page === 'map' ? 'Infrastructure Overview' : page === 'operations' ? 'Change Management' : page === 'reconciliations' ? 'Desired State Lifecycle' : page === 'protection' ? 'Resource Protection' : 'Inventory Discovery'}</p>
           <h1 class="mt-1 text-xl font-bold tracking-tight">
-            {page === 'map' ? 'インフラストラクチャマップ' : page === 'operations' ? 'Operations' : page === 'protection' ? '作業・メンテナンス保護' : 'Discovery候補'}
+            {page === 'map' ? 'インフラストラクチャマップ' : page === 'operations' ? 'Operations' : page === 'reconciliations' ? 'Reconciliation' : page === 'protection' ? '作業・メンテナンス保護' : 'Discovery候補'}
           </h1>
         </div>
         <div class="flex items-center gap-3">
@@ -935,6 +966,8 @@
             <button class="btn-primary" on:click={openPlanDialog} disabled={!selectedResourceIds.length}>＋ Plan作成</button>
           {:else if page === 'operations'}
             <button class="btn-secondary" on:click={() => { refreshPlans(); }}>↻ 更新</button>
+          {:else if page === 'reconciliations'}
+            <span class="text-[11px] text-slate-400">Plan / Approval / Job / Read-back</span>
           {:else if page === 'protection'}
             <button class="btn-secondary" on:click={refreshProtections}>↻ 更新</button>
           {:else}
@@ -1137,6 +1170,19 @@
                     <div class="mt-2 flex justify-between text-xs"><span class="text-muted">Observations</span><b>{selectedResourceExtras.observations?.length || 0}</b></div>
                     <div class="mt-1 flex justify-between text-xs"><span class="text-muted">Snapshots</span><b>{selectedResourceExtras.snapshots?.length || 0}</b></div>
                     <div class="mt-1 flex justify-between text-xs"><span class="text-muted">Drift</span><b>{selectedResourceExtras.drift?.length || 0}</b></div>
+                    {#if selectedResourceExtras.drift?.length}
+                      <div class="mt-3 space-y-2">
+                        {#each selectedResourceExtras.drift.filter((item) => !['resolved', 'accepted', 'ignored'].includes(item.status)) as drift}
+                          <div class="rounded-xl bg-slate-50 p-2.5">
+                            <div class="flex items-start justify-between gap-2"><span class="break-all text-[10px] font-semibold text-slate-700">{drift.path}</span><StatusBadge status={drift.status} /></div>
+                            <p class="mt-1 text-[10px] text-slate-500">Desired {JSON.stringify(drift.desired_value)} · Observed {JSON.stringify(drift.observed_value)}</p>
+                            {#if ['pending', 'plan_requested'].includes(drift.status)}
+                              <button class="btn-secondary mt-2 w-full" on:click={() => requestReconciliation(drift)} disabled={busyAction !== ''}>Reconciliation Plan Request</button>
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
                   </div>
                 </section>
               {:else}
@@ -1279,6 +1325,13 @@
             {/if}
           </section>
         </div>
+      {:else if page === 'reconciliations'}
+        <ReconciliationsView
+          {api}
+          resources={graph.resources || []}
+          on:openPlan={(event) => openPlan(event.detail.planId)}
+          on:openResource={(event) => openResourceFromReconciliation(event.detail.resourceId)}
+        />
       {:else if page === 'protection'}
         <div class="protection-layout mt-5">
           <section class="panel p-5">
