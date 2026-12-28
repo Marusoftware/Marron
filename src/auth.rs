@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use chrono::{DateTime, Duration, Utc};
 use rand_core::OsRng;
@@ -652,6 +654,63 @@ pub async fn authorize_principal(
         return Ok(true);
     }
     Ok(matching.iter().any(|rule| rule.effect == "allow"))
+}
+
+/// Evaluate several Resource-scoped read actions in one Policy query.
+///
+/// The result contains an entry for every requested `(action, resource_id)`
+/// pair. Its semantics intentionally match `authorize_principal`: a matching
+/// deny (global or Resource-scoped) wins over allow and system-admin access;
+/// otherwise system admins are allowed, Jam Principals retain their restricted
+/// observer behavior, and regular Principals require an explicit allow.
+pub async fn authorize_resource_actions(
+    db: &impl ConnectionTrait,
+    context: &AuthContext,
+    actions: &[&str],
+    resource_ids: &[Uuid],
+) -> Result<HashMap<(String, Uuid), bool>, DbErr> {
+    let mut result = HashMap::new();
+    if actions.is_empty() || resource_ids.is_empty() {
+        return Ok(result);
+    }
+
+    let unique_resource_ids: HashSet<Uuid> = resource_ids.iter().copied().collect();
+    let unique_actions: HashSet<&str> = actions.iter().copied().collect();
+    let query = policy_rule::Entity::find()
+        .filter(policy_rule::Column::TenantId.eq(context.tenant_id))
+        .filter(policy_rule::Column::PrincipalId.eq(context.principal_id))
+        .filter(policy_rule::Column::Action.is_in(unique_actions.iter().copied()))
+        .filter(
+            Condition::any()
+                .add(policy_rule::Column::ResourceId.is_null())
+                .add(policy_rule::Column::ResourceId.is_in(unique_resource_ids.iter().copied())),
+        );
+    // Do not change the order of Policy evaluation: all matching rows are
+    // collected so a Resource-specific deny cannot be hidden by a global allow.
+    let rules = query.all(db).await?;
+
+    for action in unique_actions {
+        for resource_id in &unique_resource_ids {
+            let mut matching = rules.iter().filter(|rule| {
+                rule.action == action
+                    && (rule.resource_id.is_none() || rule.resource_id == Some(*resource_id))
+            });
+            let has_deny = matching.clone().any(|rule| rule.effect == "deny");
+            let denied = has_deny || (context.kind == "jam" && !JAM_ACTIONS.contains(&action));
+            let allowed = if denied {
+                false
+            } else if context.is_system_admin {
+                true
+            } else if context.kind == "jam" {
+                JAM_ACTIONS.contains(&action)
+            } else {
+                matching.any(|rule| rule.effect == "allow")
+            };
+            result.insert((action.to_owned(), *resource_id), allowed);
+        }
+    }
+
+    Ok(result)
 }
 
 pub async fn create_policy_rule(
