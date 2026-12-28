@@ -1382,6 +1382,18 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
                 "Plan has Reconciliation provenance without a Reconciliation identity",
             ));
         }
+        if matches!(
+            details
+                .plan
+                .desired_state
+                .get("action")
+                .and_then(JsonValue::as_str),
+            Some("add_address" | "remove_address")
+        ) {
+            return Err(OperationsError::Conflict(
+                "Interface address mutation requires an IPAM-backed Desired State Reconciliation binding",
+            ));
+        }
         return Ok(());
     };
     let binding: ReconciliationMtuBinding =
@@ -1391,36 +1403,63 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
         .map_err(|_| {
             OperationsError::Conflict("Reconciliation Plan source evidence is malformed")
         })?;
+    let desired_state = &details.plan.desired_state;
+    let action = desired_state.get("action").and_then(JsonValue::as_str);
+    let is_mtu = binding.source_path == "/network/mtu";
+    let address_cidr = crate::interface_address::cidr_from_desired_state_path(&binding.source_path);
+    let shape_valid = if is_mtu {
+        desired_state
+            .as_object()
+            .is_some_and(|object| object.len() == 3)
+            && action == Some("set_mtu")
+            && desired_state
+                .get("mtu")
+                .and_then(JsonValue::as_u64)
+                .is_some_and(|mtu| (576..=65_535).contains(&mtu))
+    } else if let Some(cidr) = address_cidr.as_deref() {
+        let desired_address = crate::interface_address::AddressDesiredState::from_value(
+            &binding.source_desired_value,
+        );
+        let observed_address = crate::interface_address::AddressObservedState::from_value(
+            &binding.source_observed_value,
+        );
+        let expected_action = match (desired_address, observed_address) {
+            (
+                Some(crate::interface_address::AddressDesiredState::Static),
+                Some(crate::interface_address::AddressObservedState::Absent),
+            ) => Some("add_address"),
+            (
+                Some(crate::interface_address::AddressDesiredState::Absent),
+                Some(crate::interface_address::AddressObservedState::Static),
+            ) => Some("remove_address"),
+            _ => None,
+        };
+        expected_action == action
+            && desired_state.get("address").and_then(JsonValue::as_str) == Some(cidr)
+            && desired_state.as_object().is_some_and(|object| {
+                object.len() == if action == Some("add_address") { 4 } else { 3 }
+                    && object.keys().all(|key| {
+                        ["action", "interface", "address", "scope"].contains(&key.as_str())
+                    })
+            })
+            && (action != Some("add_address")
+                || desired_state
+                    .get("scope")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|scope| matches!(scope, "global" | "link")))
+    } else {
+        false
+    };
     if binding.reconciliation_id != reconciliation_id
         || details.plan.operation != "configure-interface"
         || details.plan.adapter_id != "linux-native"
         || details.resource_ids.len() != 1
-        || details
-            .plan
-            .desired_state
-            .as_object()
-            .is_none_or(|object| object.len() != 3)
-        || details
-            .plan
-            .desired_state
-            .get("action")
-            .and_then(JsonValue::as_str)
-            != Some("set_mtu")
-        || details
-            .plan
-            .desired_state
-            .get("interface")
-            .and_then(JsonValue::as_str)
+        || !shape_valid
+        || desired_state.get("interface").and_then(JsonValue::as_str)
             != Some(binding.interface_name.as_str())
-        || details
-            .plan
-            .desired_state
-            .get("mtu")
-            .and_then(JsonValue::as_u64)
-            .is_none_or(|mtu| !(576..=65_535).contains(&mtu))
     {
         return Err(OperationsError::Conflict(
-            "Reconciliation Preview is outside the single Linux MTU operation contract",
+            "Reconciliation Preview is outside the typed Linux interface mutation contract",
         ));
     }
 
@@ -1462,7 +1501,6 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
         || reconciliation.source_snapshot_id != binding.source_snapshot_id
         || reconciliation.discovery_authorization_id != binding.authorization_id
         || reconciliation.authorization_fingerprint != binding.authorization_fingerprint
-        || binding.source_path != "/network/mtu"
     {
         return Err(OperationsError::Conflict(
             "Reconciliation revision or immutable source evidence changed after Plan creation",
@@ -1493,12 +1531,9 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
         || desired_digest != binding.desired_state_digest
         || desired.state != reconciliation.desired_state_snapshot
         || desired.state.pointer(&binding.source_path) != Some(&binding.source_desired_value)
-        || details
-            .plan
-            .desired_state
-            .get("mtu")
-            .and_then(JsonValue::as_u64)
-            != binding.source_desired_value.as_u64()
+        || (is_mtu
+            && desired_state.get("mtu").and_then(JsonValue::as_u64)
+                != binding.source_desired_value.as_u64())
     {
         return Err(OperationsError::Conflict(
             "Desired State version or canonical digest changed after Plan creation",
@@ -1628,17 +1663,13 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
             .normalized_data
             .pointer(&binding.source_observation_json_pointer)
             != Some(&binding.source_observed_value)
-        || source_observation.normalized_data.pointer("/network/mtu")
-            != Some(&binding.source_observed_value)
         || current_observation
             .normalized_data
             .pointer(&binding.current_observation_json_pointer)
             != Some(&binding.source_observed_value)
-        || current_observation.normalized_data.pointer("/network/mtu")
-            != Some(&binding.source_observed_value)
     {
         return Err(OperationsError::Conflict(
-            "Observation or Snapshot contents no longer match the immutable MTU evidence",
+            "Observation or Snapshot contents no longer match the immutable interface mutation evidence",
         ));
     }
 
@@ -1683,6 +1714,96 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
         return Err(OperationsError::Conflict(
             "Inventory Interface identity or name changed after Plan creation",
         ));
+    }
+    if let Some(cidr) = address_cidr.as_deref() {
+        let observed_state = crate::interface_address::AddressObservedState::from_value(
+            &binding.source_observed_value,
+        )
+        .ok_or(OperationsError::Conflict(
+            "address Drift has an unsupported observed state",
+        ))?;
+        let (source_state, _) = crate::interface_address::resolve_interface_address_state(
+            &source_observation.normalized_data,
+            &binding.interface_name,
+            cidr,
+        )
+        .map_err(|_| {
+            OperationsError::Conflict("source Observation address evidence is inconsistent")
+        })?;
+        let (current_state, _) = crate::interface_address::resolve_interface_address_state(
+            &current_observation.normalized_data,
+            &binding.interface_name,
+            cidr,
+        )
+        .map_err(|_| {
+            OperationsError::Conflict("current Observation address evidence is inconsistent")
+        })?;
+        if source_state != observed_state || current_state != observed_state {
+            return Err(OperationsError::Conflict(
+                "the captured address state no longer matches the authorized Interface Observation",
+            ));
+        }
+        let assignment = crate::interface_address::resolve_managed_ipam_assignment(
+            db,
+            details.plan.tenant_id,
+            resource_id,
+            binding.interface_id,
+            cidr,
+        )
+        .await
+        .map_err(|_| {
+            OperationsError::Conflict(
+                "address is not backed by one managed, VRF/L2-consistent IPAM Assignment",
+            )
+        })?;
+        if action == Some("add_address")
+            && desired_state.get("scope").and_then(JsonValue::as_str)
+                != Some(assignment.linux_scope.as_str())
+        {
+            return Err(OperationsError::Conflict(
+                "Address scope differs from the managed IPAM address scope",
+            ));
+        }
+        if action == Some("remove_address") {
+            for observation in [
+                &source_observation.normalized_data,
+                &current_observation.normalized_data,
+            ] {
+                let interface_records =
+                    crate::interface_address::observed_interface_address_records(
+                        observation,
+                        &binding.interface_name,
+                    );
+                let target_records = interface_records
+                    .iter()
+                    .copied()
+                    .filter(|record| crate::adapters::address_record_matches(record, cidr))
+                    .collect::<Vec<_>>();
+                if target_records.len() == 1
+                    && crate::device_agent::ipv4_primary_removal_would_drop_secondaries(
+                        target_records[0],
+                        &interface_records,
+                    )
+                {
+                    return Err(OperationsError::Conflict(
+                        "removing this IPv4 primary would also remove secondary addresses in the same subnet",
+                    ));
+                }
+            }
+            let target_ip = cidr
+                .split_once('/')
+                .and_then(|(host, _)| host.parse::<std::net::IpAddr>().ok());
+            let management_ip = ["management_address", "management_ip", "ssh_host"]
+                .iter()
+                .filter_map(|field| authorization.target.get(*field).and_then(JsonValue::as_str))
+                .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
+                .find(|value| Some(*value) == target_ip);
+            if management_ip.is_some() {
+                return Err(OperationsError::Conflict(
+                    "the address is configured as a management endpoint and cannot be removed",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -4886,7 +5007,7 @@ fn device_agent_intent_for_phase(
         let field = match action {
             "set_mtu" => "mtu",
             "set_link_state" => "state",
-            "set_address" => "address",
+            "add_address" | "remove_address" => "address",
             "add_bridge_vlan" | "remove_bridge_vlan" => "vlan_id",
             "set_bridge_vlan_filtering" => "enabled",
             _ => {
@@ -4899,7 +5020,32 @@ fn device_agent_intent_for_phase(
             "Linux Device Agent Apply intent is missing a required action value",
         ))?;
         intent.insert(field.into(), value);
+        if action == "add_address" {
+            for optional in ["scope", "label"] {
+                if let Some(value) = target.get(optional) {
+                    intent.insert(optional.into(), value.clone());
+                }
+            }
+        }
         return Ok(JsonValue::Object(intent));
+    }
+
+    if matches!(action, "add_address" | "remove_address") {
+        let backups = request
+            .backup_payloads
+            .as_ref()
+            .and_then(JsonValue::as_object)
+            .ok_or(OperationsError::Conflict(
+                "Address Rollback requires the stored backup payload set",
+            ))?;
+        let backup = backups
+            .get(&resource_id.to_string())
+            .ok_or(OperationsError::Conflict(
+                "Address Rollback backup is missing for a Resource",
+            ))?;
+        return crate::adapters::LinuxNativeAdapter::rollback_agent_intent(target, backup).map_err(
+            |_| OperationsError::Conflict("Address Rollback backup is unsafe or incomplete"),
+        );
     }
 
     let backups = request
@@ -7321,7 +7467,12 @@ async fn validate_reconciliation_job_task_binding(
         && binding.linked_work_plan_id == Some(work_plan_id)
         && binding.linked_task_id == Some(task_id)
         && binding.linked_job_id == Some(lease.job_id)
-        && binding.task_kind == "resource.interface.mtu.set"
+        && binding.task_kind
+            == if source.source_path == "/network/mtu" {
+                "resource.interface.mtu.set"
+            } else {
+                "resource.interface.address.mutate"
+            }
         && payload_plan == Some(expected_plan_id.as_str())
         && payload_digest == details.plan.plan_digest.as_deref();
     if !valid {

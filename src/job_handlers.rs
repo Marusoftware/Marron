@@ -27,6 +27,7 @@ pub const RESOURCE_STATE_COLLECT_KIND: &str = "resource.state.collect";
 pub const RESOURCE_INTERFACE_MTU_SET_KIND: &str = "resource.interface.mtu.set";
 pub const RESOURCE_BRIDGE_VLAN_FILTERING_SET_KIND: &str = "resource.bridge.vlan.filtering.set";
 pub const RESOURCE_BRIDGE_VLAN_MEMBERSHIP_SET_KIND: &str = "resource.bridge.vlan.membership.set";
+pub const RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND: &str = "resource.interface.address.mutate";
 pub const RESOURCE_INTERFACE_LINK_STATE_SET_KIND: &str = "resource.interface.link_state.set";
 const MAX_TARGET_BYTES: usize = 16 * 1024;
 const MAX_JOB_RESULT_BYTES: usize = 64 * 1024;
@@ -461,6 +462,11 @@ pub fn register_production_handlers(
             ),
         )?;
         registry.register(
+            RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND,
+            JobRetrySafety::NonReplayable,
+            mutations::LinuxInterfaceMtuSetHandler::new(db.clone(), adapter_bridge.clone()),
+        )?;
+        registry.register(
             RESOURCE_INTERFACE_LINK_STATE_SET_KIND,
             JobRetrySafety::NonReplayable,
             link_state::LinuxInterfaceLinkStateSetHandler::new(db, adapter_bridge),
@@ -473,9 +479,9 @@ pub fn register_production_handlers(
 mod tests {
     use super::{
         RESOURCE_BRIDGE_VLAN_FILTERING_SET_KIND, RESOURCE_BRIDGE_VLAN_MEMBERSHIP_SET_KIND,
-        RESOURCE_INTERFACE_LINK_STATE_SET_KIND, RESOURCE_INTERFACE_MTU_SET_KIND,
-        RESOURCE_STATE_COLLECT_KIND,
-        mutations::{registration_enabled, validate_operation_plan_task_input},
+        RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND, RESOURCE_INTERFACE_LINK_STATE_SET_KIND,
+        RESOURCE_INTERFACE_MTU_SET_KIND, RESOURCE_STATE_COLLECT_KIND,
+        mutations::{registration_enabled, validate_mtu_task_input},
         validate_state_collect_input,
     };
     use serde_json::json;
@@ -504,6 +510,10 @@ mod tests {
             "resource.bridge.vlan.membership.set"
         );
         assert_eq!(
+            RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND,
+            "resource.interface.address.mutate"
+        );
+        assert_eq!(
             RESOURCE_INTERFACE_LINK_STATE_SET_KIND,
             "resource.interface.link_state.set"
         );
@@ -520,14 +530,14 @@ mod tests {
 
     #[test]
     fn mtu_task_payload_accepts_only_a_plan_id_and_digest() {
-        let valid = validate_operation_plan_task_input(json!({
+        let valid = validate_mtu_task_input(json!({
             "operation_plan_id": "8f5e3a7c-4e61-4d93-98a3-17c9da7b2e40",
             "plan_digest": "a".repeat(64)
         }))
         .expect("typed MTU task payload is valid");
         assert_eq!(valid.plan_digest, "a".repeat(64));
         assert!(
-            validate_operation_plan_task_input(json!({
+            validate_mtu_task_input(json!({
                 "operation_plan_id": "8f5e3a7c-4e61-4d93-98a3-17c9da7b2e40",
                 "plan_digest": "a".repeat(64),
                 "command": "ip link set dev eth0 mtu 9000"
@@ -535,7 +545,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            validate_operation_plan_task_input(json!({
+            validate_mtu_task_input(json!({
                 "operation_plan_id": "8f5e3a7c-4e61-4d93-98a3-17c9da7b2e40",
                 "plan_digest": "short"
             }))

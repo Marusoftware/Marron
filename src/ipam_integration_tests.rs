@@ -563,6 +563,134 @@ async fn phase2_ipam_http_api_integration() {
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
 
+    // The mutation-side resolver accepts only one fully managed Assignment
+    // whose explicit Prefix, VRF, L2Domain, and Interface all agree.
+    let ipv4_binding = crate::interface_address::resolve_managed_ipam_assignment(
+        &db,
+        owner.tenant_id,
+        fixture.resource_one,
+        fixture.interface_default_one,
+        "198.51.100.10/24",
+    )
+    .await
+    .expect("resolve the explicitly managed IPv4 Assignment");
+    assert_eq!(ipv4_binding.cidr, "198.51.100.10/24");
+    assert_eq!(ipv4_binding.linux_scope, "global");
+
+    let ipv6_binding = crate::interface_address::resolve_managed_ipam_assignment(
+        &db,
+        owner.tenant_id,
+        fixture.resource_one,
+        fixture.interface_default_one,
+        "2001:db8:1::10/64",
+    )
+    .await
+    .expect("resolve the explicitly managed IPv6 Assignment");
+    assert_eq!(ipv6_binding.cidr, "2001:db8:1::10/64");
+    assert_eq!(ipv6_binding.linux_scope, "global");
+
+    assert!(
+        crate::interface_address::resolve_managed_ipam_assignment(
+            &db,
+            owner.tenant_id,
+            fixture.resource_one,
+            fixture.interface_default_two,
+            "198.51.100.10/24",
+        )
+        .await
+        .is_err(),
+        "an Assignment on another Resource / Interface must not bind"
+    );
+
+    // Prefixless Assignments remain valid IPAM rows but are deliberately
+    // ineligible for a mutation because the kernel prefix is not backed by IPAM.
+    assert!(
+        crate::interface_address::resolve_managed_ipam_assignment(
+            &db,
+            owner.tenant_id,
+            fixture.resource_one,
+            fixture.interface_default_one,
+            "198.51.100.11/32",
+        )
+        .await
+        .is_err(),
+        "a Prefixless Assignment must not be accepted for mutation"
+    );
+
+    let now = Utc::now();
+    let authorization = crate::entities::discovery_authorization::Model {
+        id: Uuid::new_v4(),
+        tenant_id: owner.tenant_id,
+        source_id: Uuid::new_v4(),
+        resource_id: fixture.resource_one,
+        adapter_id: "linux-native".into(),
+        protocols: json!(["ssh"]),
+        capabilities: json!(["network.read", "network.address.write"]),
+        target: json!({"interface":"eth0"}),
+        credential_id: None,
+        poll_interval_seconds: 300,
+        read_allowed: true,
+        config_change_allowed: true,
+        enabled: true,
+        next_run_at: now,
+        consecutive_failures: 0,
+        last_error_code: None,
+        last_error_message: None,
+        lease_until: None,
+        lease_owner: None,
+        created_by_principal_id: owner.principal_id,
+        created_at: now,
+        updated_at: now,
+    };
+    let normalized = json!({
+        "interfaces":[{"name":"eth0"}],
+        "addresses":[{"ifname":"eth0","addr_info":[
+            {"local":"198.51.100.10","prefixlen":24,"scope":"global"},
+            {"local":"2001:db8:1::10","prefixlen":64,"scope":"global"}
+        ]}]
+    });
+    let projected = crate::device_discovery::project_ipam_interface_address_states(
+        &db,
+        &authorization,
+        normalized.clone(),
+    )
+    .await
+    .expect("project managed IPv4 and IPv6 assignment states");
+    assert_eq!(
+        projected["network"]["addresses"]["198.51.100.10/24"],
+        "static"
+    );
+    assert_eq!(
+        projected["network"]["addresses"]["2001:db8:1::10/64"],
+        "static"
+    );
+    assert_eq!(
+        projected["network"]["addresses"]["198.51.100.11/32"],
+        "unmanaged"
+    );
+
+    let dynamic = json!({
+        "interfaces":[{"name":"eth0"}],
+        "addresses":[{"ifname":"eth0","addr_info":[
+            {"local":"198.51.100.10","prefixlen":24,"scope":"global","protocol":"dhcp"}
+        ]}]
+    });
+    let projected_dynamic = crate::device_discovery::project_ipam_interface_address_states(
+        &db,
+        &authorization,
+        dynamic,
+    )
+    .await
+    .expect("project dynamic IPAM-backed address state");
+    assert_eq!(
+        projected_dynamic["network"]["addresses"]["198.51.100.10/24"],
+        "dynamic"
+    );
+    assert_eq!(
+        projected_dynamic["network"]["addresses"]["2001:db8:1::10/64"],
+        "absent"
+    );
+
     // Ansible can bind to a Resource only through one unambiguous unicast
     // IPAM address. The same address reused on another Resource in a different
     // L2Domain / VRF is deliberately rejected as an ambiguous endpoint.

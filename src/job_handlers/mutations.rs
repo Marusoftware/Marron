@@ -22,6 +22,7 @@ use super::{execution_error, fetch_all, fetch_one, map_boundary_error};
 
 const MUTATING_JOB_REGISTRATION_ENV: &str = "MARRON_ENABLE_DEVICE_AGENT_MUTATING_JOBS";
 const MUTATION_KIND: &str = super::RESOURCE_INTERFACE_MTU_SET_KIND;
+const ADDRESS_MUTATION_KIND: &str = super::RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND;
 
 #[derive(Clone)]
 pub struct LinuxInterfaceMtuSetHandler {
@@ -49,7 +50,7 @@ struct WorkPlanJobPayload {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct OperationPlanTaskInput {
+pub(super) struct MtuTaskInput {
     pub(super) operation_plan_id: Uuid,
     pub(super) plan_digest: String,
 }
@@ -72,10 +73,12 @@ struct ResourceTarget {
     resource_id: Uuid,
 }
 
-struct ValidatedMtuPlan {
-    input: OperationPlanTaskInput,
+struct ValidatedInterfaceMutationPlan {
+    input: MtuTaskInput,
     interface: String,
-    mtu: u64,
+    action: String,
+    mtu: Option<u64>,
+    address: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +130,6 @@ fn failed(code: &'static str, message: &'static str) -> JobHandlerError {
     execution_error(code, message, false)
 }
 
-fn bridge_vlan_verify_requires_rollback(status: &str) -> bool {
-    status == "failed"
-}
-
 fn map_jobs_error(error: JobsError) -> JobHandlerError {
     match error {
         JobsError::Database(_) => failed(
@@ -158,10 +157,8 @@ pub(super) fn registration_enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-pub(super) fn validate_operation_plan_task_input(
-    value: JsonValue,
-) -> Result<OperationPlanTaskInput, &'static str> {
-    let input: OperationPlanTaskInput = serde_json::from_value(value)
+pub(super) fn validate_mtu_task_input(value: JsonValue) -> Result<MtuTaskInput, &'static str> {
+    let input: MtuTaskInput = serde_json::from_value(value)
         .map_err(|_| "task_payload must contain only operation_plan_id and plan_digest")?;
     if input.plan_digest.len() != 64
         || !input
@@ -194,37 +191,110 @@ async fn validate_plan(
     tenant_id: Uuid,
     requester_id: Uuid,
     resource_id: Uuid,
-    input: OperationPlanTaskInput,
-) -> Result<ValidatedMtuPlan, JobHandlerError> {
+    task_kind: &str,
+    input: MtuTaskInput,
+) -> Result<ValidatedInterfaceMutationPlan, JobHandlerError> {
     let details = operations::get_plan(db, tenant_id, input.operation_plan_id)
         .await
         .map_err(|_| {
             failed(
-                "mtu_operation_plan_unavailable",
+                "interface_operation_plan_unavailable",
                 "The referenced Operation Plan is unavailable in this Tenant",
             )
         })?;
-    validate_plan_details(&details, tenant_id, requester_id, resource_id, &input)?;
+    operations::validate_reconciliation_mtu_evidence(db, &details, false)
+        .await
+        .map_err(|_| {
+            failed(
+                "interface_reconciliation_evidence_invalid",
+                "The immutable Reconciliation, Observation, Authorization, and IPAM evidence is no longer valid",
+            )
+        })?;
+    validate_plan_details(
+        &details,
+        tenant_id,
+        requester_id,
+        resource_id,
+        task_kind,
+        &input,
+    )?;
 
     let desired = &details.plan.desired_state;
-    let mtu = desired["mtu"].as_u64().ok_or_else(|| {
-        failed(
-            "invalid_mtu_operation_plan",
-            "The Operation Plan must contain an integer MTU value",
-        )
-    })?;
+    let action = desired
+        .get("action")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let interface = desired
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            failed(
+                "invalid_interface_operation_plan",
+                "The Operation Plan must identify one Interface",
+            )
+        })?
+        .to_owned();
+    let (mtu, address) = if task_kind == MUTATION_KIND && action == "set_mtu" {
+        let mtu = desired
+            .get("mtu")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                failed(
+                    "invalid_mtu_operation_plan",
+                    "The Operation Plan must contain an integer MTU value",
+                )
+            })?;
+        validate_mtu_values(&interface, mtu).map_err(|_| {
+            failed(
+                "invalid_mtu_operation_plan",
+                "The Interface or MTU value is outside the supported schema",
+            )
+        })?;
+        (Some(mtu), None)
+    } else if task_kind == ADDRESS_MUTATION_KIND
+        && matches!(action.as_str(), "add_address" | "remove_address")
+    {
+        let address = desired
+            .get("address")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                failed(
+                    "invalid_address_operation_plan",
+                    "The Operation Plan must contain an IPv4 or IPv6 CIDR",
+                )
+            })?;
+        if crate::interface_address::canonical_unicast_cidr(address).as_deref() != Some(address) {
+            return Err(failed(
+                "invalid_address_operation_plan",
+                "The Operation Plan address must be a canonical unicast CIDR",
+            ));
+        }
+        if !valid_linux_interface_name(&interface) {
+            return Err(failed(
+                "invalid_address_operation_plan",
+                "The Operation Plan Interface name is invalid",
+            ));
+        }
+        (None, Some(address.to_owned()))
+    } else {
+        return Err(failed(
+            "interface_operation_task_kind_mismatch",
+            "The WorkPlan Task kind does not match the approved interface mutation action",
+        ));
+    };
 
     let authorization_ids: BTreeMap<Uuid, Uuid> =
         serde_json::from_value(details.plan.adapter_authorizations.clone()).map_err(|_| {
             failed(
-                "invalid_mtu_operation_plan",
+                "interface_discovery_authorization_mismatch",
                 "The Operation Plan Discovery Authorization mapping is invalid",
             )
         })?;
     if authorization_ids.len() != 1 || !authorization_ids.contains_key(&resource_id) {
         return Err(failed(
-            "mtu_discovery_authorization_mismatch",
-            "The MTU Plan must use exactly one Discovery Authorization for its sole WorkPlan Resource",
+            "interface_discovery_authorization_mismatch",
+            "The Plan must use exactly one Discovery Authorization for its sole WorkPlan Resource",
         ));
     }
     let authorization_id = authorization_ids[&resource_id];
@@ -232,8 +302,8 @@ async fn validate_plan(
         .await
         .map_err(|_| {
             failed(
-                "mtu_discovery_authorization_unavailable",
-                "The MTU Plan Discovery Authorization is unavailable",
+                "interface_discovery_authorization_unavailable",
+                "The Plan Discovery Authorization is unavailable",
             )
         })?;
     if authorization.resource_id != resource_id
@@ -241,44 +311,77 @@ async fn validate_plan(
         || !authorization.enabled
         || !authorization.read_allowed
         || !authorization.config_change_allowed
+        || authorization
+            .target
+            .get("interface")
+            .and_then(JsonValue::as_str)
+            != Some(interface.as_str())
     {
         return Err(failed(
-            "mtu_discovery_authorization_mismatch",
-            "The selected Discovery Authorization does not permit MTU changes on this Resource",
+            "interface_discovery_authorization_mismatch",
+            "The selected Discovery Authorization does not permit this mutation on the target Interface",
         ));
     }
-    let interface = authorization.target["interface"]
-        .as_str()
-        .ok_or_else(|| {
-            failed(
-                "mtu_discovery_authorization_mismatch",
-                "The selected Discovery Authorization must identify one interface",
-            )
-        })?
-        .to_owned();
-    if desired
-        .get("interface")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|planned| planned != interface)
-    {
-        return Err(failed(
-            "mtu_discovery_authorization_mismatch",
-            "The Plan interface differs from its approved Discovery Authorization target",
-        ));
-    }
-
-    validate_mtu_values(&interface, mtu).map_err(|_| {
-        failed(
-            "invalid_mtu_operation_plan",
-            "The Operation Plan interface or MTU value is outside the supported schema",
+    if let Some(address) = address.as_deref() {
+        let binding: operations::ReconciliationMtuBinding = serde_json::from_value(
+            details.plan.reconciliation_binding.clone().ok_or_else(|| {
+                failed(
+                    "address_reconciliation_binding_missing",
+                    "The address Plan has no immutable Interface binding",
+                )
+            })?,
         )
-    })?;
+        .map_err(|_| {
+            failed(
+                "address_reconciliation_binding_invalid",
+                "The address Plan Interface binding is invalid",
+            )
+        })?;
+        let assignment = crate::interface_address::resolve_managed_ipam_assignment(
+            db,
+            tenant_id,
+            resource_id,
+            binding.interface_id,
+            address,
+        )
+        .await;
+        // Inventory Interface identity is bound by the immutable Reconciliation
+        // evidence. The shared Operations validator rechecks that binding and
+        // the IPAM assignment before every Preview / Apply / Rollback phase.
+        if assignment.is_err() {
+            return Err(failed(
+                "address_ipam_assignment_missing",
+                "The address is no longer backed by a fully managed IPAM Assignment",
+            ));
+        }
+        if action == "add_address" {
+            let assignment = assignment.expect("checked above");
+            if desired.get("scope").and_then(JsonValue::as_str)
+                != Some(assignment.linux_scope.as_str())
+            {
+                return Err(failed(
+                    "address_scope_mismatch",
+                    "The Operation Plan scope differs from the assigned IPAM address scope",
+                ));
+            }
+        }
+    }
 
-    Ok(ValidatedMtuPlan {
+    Ok(ValidatedInterfaceMutationPlan {
         input,
         interface,
+        action,
         mtu,
+        address,
     })
+}
+
+fn valid_linux_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
 fn validate_plan_details(
@@ -286,16 +389,46 @@ fn validate_plan_details(
     tenant_id: Uuid,
     requester_id: Uuid,
     resource_id: Uuid,
-    input: &OperationPlanTaskInput,
+    task_kind: &str,
+    input: &MtuTaskInput,
 ) -> Result<(), JobHandlerError> {
     let desired = &details.plan.desired_state;
-    let allowed_desired_keys = ["action", "interface", "mtu"];
+    let action = desired.get("action").and_then(JsonValue::as_str);
+    let allowed_desired_keys: &[&str] = if task_kind == MUTATION_KIND {
+        &["action", "interface", "mtu"]
+    } else if task_kind == ADDRESS_MUTATION_KIND {
+        &["action", "interface", "address", "scope"]
+    } else {
+        &[]
+    };
     let desired_keys_valid = desired.as_object().is_some_and(|object| {
-        object.len() >= 2
+        object.len() >= 3
             && object
                 .keys()
                 .all(|key| allowed_desired_keys.contains(&key.as_str()))
     });
+    let address_action_valid = task_kind == ADDRESS_MUTATION_KIND
+        && matches!(action, Some("add_address" | "remove_address"))
+        && desired
+            .get("address")
+            .and_then(JsonValue::as_str)
+            .and_then(crate::interface_address::canonical_unicast_cidr)
+            .as_deref()
+            == desired.get("address").and_then(JsonValue::as_str)
+        && (if action == Some("add_address") {
+            desired.as_object().is_some_and(|object| object.len() == 4)
+                && desired
+                    .get("scope")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|scope| matches!(scope, "global" | "link"))
+        } else {
+            desired.as_object().is_some_and(|object| object.len() == 3)
+                && desired.get("scope").is_none()
+        });
+    let mutation_action_valid = (task_kind == MUTATION_KIND
+        && action == Some("set_mtu")
+        && desired["mtu"].as_u64().is_some())
+        || address_action_valid;
     let digest_matches = details.plan.plan_digest.as_deref() == Some(input.plan_digest.as_str());
     let approval_matches = details.approvals.iter().any(|approval| {
         approval.currently_valid
@@ -309,7 +442,6 @@ fn validate_plan_details(
                 .expires_at
                 .is_some_and(|preview_expiry| approval.expires_at <= preview_expiry)
     });
-
     if details.plan.tenant_id != tenant_id
         || details.plan.id != input.operation_plan_id
         || details.plan.adapter_id != "linux-native"
@@ -332,12 +464,11 @@ fn validate_plan_details(
         || details.steps[0].resource_id != Some(resource_id)
         || details.steps[0].capability != "config.validate"
         || !desired_keys_valid
-        || desired["action"] != "set_mtu"
-        || desired["mtu"].as_u64().is_none()
+        || !mutation_action_valid
     {
         return Err(failed(
-            "mtu_operation_plan_rejected",
-            "The Plan must be current, approved for this requester and Resource, and contain one rollback-capable Linux MTU operation",
+            "interface_operation_plan_rejected",
+            "The Plan must be current, approved for this requester and Resource, and contain one rollback-capable typed Linux interface mutation",
         ));
     }
     Ok(())
@@ -385,18 +516,21 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
             || binding.task_id != job_payload.task_id
             || binding.execution_number != job_payload.execution_number
             || binding.task_payload != job_payload.task_payload
-            || binding.task_kind != MUTATION_KIND
+            || !matches!(
+                binding.task_kind.as_str(),
+                MUTATION_KIND | ADDRESS_MUTATION_KIND
+            )
             || binding.task_type != "automated"
             || binding.task_status != "running"
             || binding.work_plan_status != "in_progress"
         {
             return Err(failed(
                 "mtu_task_execution_binding_changed",
-                "The WorkPlan Task no longer matches this MTU Job execution",
+                "The WorkPlan Task no longer matches this interface mutation Job execution",
             ));
         }
 
-        let input = validate_operation_plan_task_input(binding.task_payload).map_err(|_| {
+        let input = validate_mtu_task_input(binding.task_payload).map_err(|_| {
             failed(
                 "invalid_mtu_task_input",
                 "The Task payload must contain only an Operation Plan ID and Plan digest",
@@ -426,6 +560,7 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
             context.lease().tenant_id,
             binding.requested_by_principal_id,
             resource_id,
+            &binding.task_kind,
             input,
         )
         .await?;
@@ -518,7 +653,7 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
                 )
             })?;
             let result = json!({
-                "operation": MUTATION_KIND,
+                "operation": plan.action,
                 "operation_plan_id": plan.input.operation_plan_id,
                 "plan_digest": plan.input.plan_digest,
                 "apply_run_id": applied.run.id,
@@ -526,6 +661,7 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
                 "resource_id": resource_id,
                 "interface": plan.interface,
                 "mtu": plan.mtu,
+                "address": plan.address,
                 "outcome": "apply_verified_readback_pending",
                 "desired_state_verified": false,
                 "readback_required": true
@@ -569,6 +705,10 @@ impl JobHandler for LinuxInterfaceMtuSetHandler {
             ),
         ))
     }
+}
+
+fn bridge_vlan_verify_requires_rollback(status: &str) -> bool {
+    status == "failed"
 }
 
 /// A narrowly scoped WorkPlan handler for the two Linux Bridge VLAN
@@ -652,7 +792,7 @@ impl BridgeVlanMutationIntent {
 }
 
 struct ValidatedBridgeVlanPlan {
-    input: OperationPlanTaskInput,
+    input: MtuTaskInput,
     intent: BridgeVlanMutationIntent,
 }
 
@@ -661,7 +801,7 @@ fn validate_bridge_vlan_intent(
 ) -> Result<BridgeVlanMutationIntent, &'static str> {
     let intent: BridgeVlanMutationIntent = serde_json::from_value(value.clone())
         .map_err(|_| "desired_state must match one supported typed Bridge VLAN mutation")?;
-    if !valid_linux_interface_name(intent.interface()) {
+    if !valid_bridge_vlan_interface_name(intent.interface()) {
         return Err("Bridge VLAN mutation interface must be a valid Linux interface name");
     }
     match &intent {
@@ -674,7 +814,8 @@ fn validate_bridge_vlan_intent(
             tagged,
             pvid,
         } => {
-            if !valid_linux_interface_name(bridge_interface) || bridge_interface == interface {
+            if !valid_bridge_vlan_interface_name(bridge_interface) || bridge_interface == interface
+            {
                 return Err("Bridge VLAN membership requires a different valid Bridge interface");
             }
             if !(1..=4094).contains(vlan_id) {
@@ -690,7 +831,7 @@ fn validate_bridge_vlan_intent(
     Ok(intent)
 }
 
-fn valid_linux_interface_name(value: &str) -> bool {
+fn valid_bridge_vlan_interface_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 15
         && value != "."
@@ -705,7 +846,7 @@ fn validate_bridge_vlan_plan_details(
     tenant_id: Uuid,
     requester_id: Uuid,
     resource_id: Uuid,
-    input: &OperationPlanTaskInput,
+    input: &MtuTaskInput,
     expected_action: &str,
 ) -> Result<BridgeVlanMutationIntent, JobHandlerError> {
     let intent = validate_bridge_vlan_intent(&details.plan.desired_state).map_err(|_| {
@@ -763,7 +904,7 @@ async fn validate_bridge_vlan_plan(
     tenant_id: Uuid,
     requester_id: Uuid,
     resource_id: Uuid,
-    input: OperationPlanTaskInput,
+    input: MtuTaskInput,
     expected_action: &str,
 ) -> Result<ValidatedBridgeVlanPlan, JobHandlerError> {
     let details = operations::get_plan(db, tenant_id, input.operation_plan_id)
@@ -875,7 +1016,7 @@ impl JobHandler for LinuxBridgeVlanMutationHandler {
                 "The WorkPlan Task no longer matches this Bridge VLAN Job execution",
             ));
         }
-        let input = validate_operation_plan_task_input(binding.task_payload).map_err(|_| {
+        let input = validate_mtu_task_input(binding.task_payload).map_err(|_| {
             failed(
                 "invalid_bridge_vlan_task_input",
                 "The Bridge VLAN Task payload must contain only an Operation Plan ID and Plan digest",
@@ -1038,11 +1179,12 @@ impl JobHandler for LinuxBridgeVlanMutationHandler {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::{
         BridgeVlanMutationIntent, MtuCancellationBoundary, bridge_vlan_verify_requires_rollback,
         should_honor_cancellation, validate_bridge_vlan_intent,
     };
-    use serde_json::json;
 
     #[test]
     fn mtu_cancellation_is_only_honored_before_resource_reservation_or_handoff() {

@@ -2693,3 +2693,113 @@ async fn phase2_p1_rack_ports_map_group_http_api_integration() {
         .await
         .expect("close Phase 2 P1 integration database");
 }
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn reconciliation_read_api_requires_operations_and_audit_permissions() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect integration PostgreSQL database");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations");
+    let app = httpapi::router(db.clone());
+    let reader = create_identity(&db, "reconciliation-reader").await;
+    let reconciliation_id = Uuid::new_v4();
+
+    let response = request(&app, Method::GET, "/api/v1/reconciliations", None, None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/reconciliations",
+        Some(&reader.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    auth::create_policy_rule(
+        &db,
+        reader.tenant_id,
+        CreatePolicyRule {
+            principal_id: reader.principal_id,
+            resource_id: None,
+            action: "operations:read".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant Operations read");
+
+    let response = request(
+        &app,
+        Method::GET,
+        "/api/v1/reconciliations?limit=10&offset=0",
+        Some(&reader.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = json_body(response).await;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(0));
+    assert_eq!(page["limit"], 10);
+    assert_eq!(page["offset"], 0);
+    assert_eq!(page["total"], 0);
+
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/reconciliations/{reconciliation_id}/events"),
+        Some(&reader.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    auth::create_policy_rule(
+        &db,
+        reader.tenant_id,
+        CreatePolicyRule {
+            principal_id: reader.principal_id,
+            resource_id: None,
+            action: "audit:read".into(),
+            effect: "allow".into(),
+        },
+    )
+    .await
+    .expect("grant Audit read");
+
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/reconciliations/{reconciliation_id}/events"),
+        Some(&reader.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/reconciliations/{reconciliation_id}"),
+        Some(&reader.token),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    db.close()
+        .await
+        .expect("close Reconciliation read API permission integration database");
+}

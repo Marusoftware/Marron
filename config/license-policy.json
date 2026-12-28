@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "allowed": [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Python-2.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "Zlib",
+    "BlueOak-1.0.0"
+  ],
+  "aliases": {
+    "Apache 2.0": "Apache-2.0",
+    "Expat": "MIT",
+    "MIT/X11": "MIT",
+    "X11": "MIT"
+  },
+  "review": [
+    "CDLA-Permissive-2.0",
+    "CDLA-Sharing-1.0",
+    "CDDL-1.0",
+    "CDDL-1.1",
+    "EPL-1.0",
+    "EPL-2.0",
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MPL-1.1",
+    "MPL-2.0",
+    "OSL-3.0",
+    "EUPL-1.2"
+  ],
+  "forbidden_families": [
+    "AGPL",
+    "GPL",
+    "SSPL"
+  ],
+  "default_unknown_status": "review"
+}
