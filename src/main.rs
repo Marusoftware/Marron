@@ -9,6 +9,7 @@ mod entities;
 mod httpapi;
 #[cfg(test)]
 mod httpapi_integration_tests;
+mod interface_address;
 mod ipam;
 mod ipam_httpapi;
 #[cfg(test)]

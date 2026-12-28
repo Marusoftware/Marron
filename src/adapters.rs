@@ -758,16 +758,49 @@ impl LinuxNativeAdapter {
                     state.into(),
                 ])
             }
-            "set_address" => {
-                let address = validated_ip_cidr(request.target.get("address"))?;
-                Ok(vec![
+            "add_address" | "remove_address" => {
+                let address = validated_mutable_ip_cidr(request.target.get("address"))?;
+                let verb = if action == "add_address" {
+                    "add"
+                } else {
+                    "del"
+                };
+                let mut command = vec![
                     "ip".into(),
                     "address".into(),
-                    "replace".into(),
+                    verb.into(),
                     address,
                     "dev".into(),
                     interface.into(),
-                ])
+                ];
+                if action == "add_address" {
+                    if let Some(scope) = request.target.get("scope").and_then(Value::as_str) {
+                        if !matches!(scope, "global" | "link" | "host" | "site" | "nowhere") {
+                            return Err(AdapterError::new(
+                                "invalid_input",
+                                "address scope is invalid",
+                                false,
+                            ));
+                        }
+                        command.extend(["scope".into(), scope.into()]);
+                    }
+                    if let Some(label) = request.target.get("label").and_then(Value::as_str) {
+                        if label.is_empty()
+                            || label.len() > 15
+                            || !label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+                        {
+                            return Err(AdapterError::new(
+                                "invalid_input",
+                                "address label is invalid",
+                                false,
+                            ));
+                        }
+                        command.extend(["label".into(), label.into()]);
+                    }
+                }
+                Ok(command)
             }
             "add_bridge_vlan" | "remove_bridge_vlan" => {
                 let vlan_id = request
@@ -1161,93 +1194,6 @@ impl DeviceAdapter for LinuxNativeAdapter {
                     ];
                     self.execute_ip(&args).await
                 }
-                "set_address" => {
-                    let desired = validated_ip_cidr(request.target.get("address"))?;
-                    let prior_addresses = backup
-                        .pointer("/state/addresses")
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| {
-                            AdapterError::new(
-                                "invalid_backup",
-                                "backup does not contain address state",
-                                false,
-                            )
-                        })?;
-                    let prior_for_interface = prior_addresses
-                        .iter()
-                        .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface));
-                    let prior_values = prior_for_interface
-                        .and_then(|item| item.get("addr_info"))
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let existed_before = prior_values.iter().any(|item| {
-                        item.get("local")
-                            .and_then(Value::as_str)
-                            .zip(item.get("prefixlen").and_then(Value::as_u64))
-                            .is_some_and(|(local, prefix)| format!("{local}/{prefix}") == desired)
-                    });
-                    if !existed_before {
-                        let current = self
-                            .ip_json(&["-j", "address", "show", "dev", interface])
-                            .await?;
-                        let exists_now = current
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|item| item.get("addr_info").and_then(Value::as_array))
-                            .flatten()
-                            .any(|item| {
-                                item.get("local")
-                                    .and_then(Value::as_str)
-                                    .zip(item.get("prefixlen").and_then(Value::as_u64))
-                                    .is_some_and(|(local, prefix)| {
-                                        format!("{local}/{prefix}") == desired
-                                    })
-                            });
-                        if exists_now {
-                            let args = vec![
-                                "ip".to_owned(),
-                                "address".into(),
-                                "del".into(),
-                                desired.clone(),
-                                "dev".into(),
-                                interface.into(),
-                            ];
-                            let result = self.execute_ip(&args).await?;
-                            if result.data.get("success").and_then(Value::as_bool) != Some(true) {
-                                return Ok(result);
-                            }
-                        }
-                    }
-                    for address in prior_values {
-                        let Some(local) = address.get("local").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Some(prefix) = address.get("prefixlen").and_then(Value::as_u64) else {
-                            continue;
-                        };
-                        let cidr = format!("{local}/{prefix}");
-                        if cidr == desired || !cidr.contains('/') {
-                            continue;
-                        }
-                        let args = vec![
-                            "ip".to_owned(),
-                            "address".into(),
-                            "replace".into(),
-                            cidr,
-                            "dev".into(),
-                            interface.into(),
-                        ];
-                        let result = self.execute_ip(&args).await?;
-                        if result.data.get("success").and_then(Value::as_bool) != Some(true) {
-                            return Ok(result);
-                        }
-                    }
-                    Ok(AdapterResult::new(
-                        json!({"success":true,"restored":"addresses","interface":interface}),
-                    ))
-                }
                 "add_bridge_vlan" | "remove_bridge_vlan" => {
                     let vlan_id = request
                         .target
@@ -1542,7 +1488,7 @@ impl LinuxNativeAdapter {
         let field = match action {
             "set_mtu" => "mtu",
             "set_link_state" => "state",
-            "set_address" => "address",
+            "add_address" | "remove_address" => "address",
             "add_bridge_vlan" | "remove_bridge_vlan" => "vlan_id",
             "set_bridge_vlan_filtering" => "enabled",
             _ => {
@@ -1564,10 +1510,20 @@ impl LinuxNativeAdapter {
         intent.insert("action".into(), Value::String(action.to_owned()));
         intent.insert("interface".into(), Value::String(interface.to_owned()));
         intent.insert(field.into(), value);
+        if action == "add_address" {
+            for optional in ["scope", "label"] {
+                if let Some(value) = target.get(optional) {
+                    intent.insert(optional.into(), value.clone());
+                }
+            }
+        }
         Ok(Value::Object(intent))
     }
 
-    fn rollback_agent_intent(target: &Value, backup: &Value) -> Result<Value, AdapterError> {
+    pub(crate) fn rollback_agent_intent(
+        target: &Value,
+        backup: &Value,
+    ) -> Result<Value, AdapterError> {
         let action = target
             .get("action")
             .and_then(Value::as_str)
@@ -1596,6 +1552,67 @@ impl LinuxNativeAdapter {
                     false,
                 )
             })?;
+        if matches!(action, "add_address" | "remove_address") {
+            let desired = validated_mutable_ip_cidr(target.get("address"))?;
+            let prior_addresses = backup
+                .pointer("/state/addresses")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    AdapterError::new(
+                        "invalid_backup",
+                        "backup does not contain address state required for Rollback",
+                        false,
+                    )
+                })?;
+            let mut matching = prior_addresses
+                .iter()
+                .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+                .flat_map(|item| {
+                    item.get("addr_info")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .filter(|item| address_record_matches(item, &desired));
+            let prior = matching.next();
+            if matching.next().is_some() {
+                return Err(AdapterError::new(
+                    "ambiguous_backup",
+                    "backup contains more than one copy of the target address",
+                    false,
+                ));
+            }
+            let mut intent = serde_json::Map::new();
+            intent.insert("interface".into(), json!(interface));
+            intent.insert("address".into(), json!(desired));
+            if action == "add_address" {
+                if prior.is_some() {
+                    return Err(AdapterError::new(
+                        "invalid_backup",
+                        "address existed before the approved Add, so Rollback cannot safely remove it",
+                        false,
+                    ));
+                }
+                intent.insert("action".into(), json!("remove_address"));
+            } else {
+                let prior = prior.ok_or_else(|| {
+                    AdapterError::new(
+                        "invalid_backup",
+                        "removed address was absent from the approved backup",
+                        false,
+                    )
+                })?;
+                validate_static_address_record(prior)?;
+                intent.insert("action".into(), json!("add_address"));
+                if let Some(scope) = prior.get("scope") {
+                    intent.insert("scope".into(), scope.clone());
+                }
+                if let Some(label) = prior.get("label") {
+                    intent.insert("label".into(), label.clone());
+                }
+            }
+            return Ok(Value::Object(intent));
+        }
         let (field, value) = match action {
             "set_mtu" => (
                 "mtu",
@@ -1686,6 +1703,201 @@ fn validated_ip_cidr(value: Option<&Value>) -> Result<String, AdapterError> {
     Ok(format!("{parsed}/{prefix}"))
 }
 
+fn validated_mutable_ip_cidr(value: Option<&Value>) -> Result<String, AdapterError> {
+    let canonical = validated_ip_cidr(value)?;
+    let (host, prefix) = canonical.split_once('/').expect("validated CIDR");
+    let address: IpAddr = host.parse().expect("validated IP address");
+    let prefix: u8 = prefix.parse().expect("validated prefix length");
+    let invalid = match address {
+        IpAddr::V4(address) => {
+            let raw = u32::from(address);
+            let unusable_subnet_endpoint = if prefix <= 30 {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                let network = raw & mask;
+                let broadcast = network | !mask;
+                raw == network || raw == broadcast
+            } else {
+                false
+            };
+            address.is_unspecified()
+                || address.is_loopback()
+                || address.is_multicast()
+                || address.is_broadcast()
+                || address.octets()[0] == 0
+                || address.octets()[0] >= 240
+                || unusable_subnet_endpoint
+        }
+        IpAddr::V6(address) => {
+            let segments = address.segments();
+            address.is_unspecified()
+                || address.is_loopback()
+                || address.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfec0
+                || (segments[..5].iter().all(|segment| *segment == 0)
+                    && matches!(segments[5], 0 | 0xffff))
+        }
+    };
+    if invalid {
+        return Err(AdapterError::new(
+            "unsupported_address_scope",
+            "unspecified, loopback, subnet network, broadcast, and multicast addresses cannot be mutated",
+            false,
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn address_record_matches(record: &Value, expected_cidr: &str) -> bool {
+    let Some(local) = record.get("local").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(prefix) = record.get("prefixlen").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Ok(actual_ip) = local.parse::<IpAddr>() else {
+        return false;
+    };
+    let Some((expected_host, expected_prefix)) = expected_cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(expected_ip) = expected_host.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(expected_prefix) = expected_prefix.parse::<u8>() else {
+        return false;
+    };
+    actual_ip == expected_ip
+        && prefix == u64::from(expected_prefix)
+        && actual_ip.is_ipv4() == expected_ip.is_ipv4()
+}
+
+pub(crate) fn validate_static_address_record(record: &Value) -> Result<(), AdapterError> {
+    if record.get("peer").is_some() {
+        return Err(AdapterError::new(
+            "peer_address_protected",
+            "point-to-point peer addresses cannot be removed because their peer configuration is outside this mutation contract",
+            false,
+        ));
+    }
+    if record.get("dynamic").and_then(Value::as_bool) == Some(true) {
+        return Err(AdapterError::new(
+            "dynamic_address_protected",
+            "DHCP or dynamically managed addresses cannot be changed by this operation",
+            false,
+        ));
+    }
+    if record
+        .get("protocol")
+        .and_then(Value::as_str)
+        .is_some_and(|protocol| !matches!(protocol, "static" | "kernel"))
+    {
+        return Err(AdapterError::new(
+            "dynamic_address_protected",
+            "addresses learned through DHCP, Router Advertisement, or another dynamic protocol cannot be changed",
+            false,
+        ));
+    }
+    if record
+        .get("flags")
+        .and_then(Value::as_array)
+        .is_some_and(|flags| {
+            flags.iter().filter_map(Value::as_str).any(|flag| {
+                matches!(
+                    flag.to_ascii_lowercase().as_str(),
+                    "temporary"
+                        | "tentative"
+                        | "dadfailed"
+                        | "deprecated"
+                        | "optimistic"
+                        | "mngtmpaddr"
+                        | "dynamic"
+                        | "noprefixroute"
+                        | "home"
+                )
+            })
+        })
+    {
+        return Err(AdapterError::new(
+            "transient_address_protected",
+            "temporary, tentative, deprecated, or DAD-failed addresses cannot be changed",
+            false,
+        ));
+    }
+    let local = record
+        .get("local")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .ok_or_else(|| {
+            AdapterError::new(
+                "invalid_address_record",
+                "observed address record has no valid local address",
+                false,
+            )
+        })?;
+    let expected_scope = match local {
+        IpAddr::V4(address) if address.is_link_local() => "link",
+        IpAddr::V6(address) if (address.segments()[0] & 0xffc0) == 0xfe80 => "link",
+        _ => "global",
+    };
+    if record.get("scope").and_then(Value::as_str) != Some(expected_scope) {
+        return Err(AdapterError::new(
+            "unsupported_address_scope",
+            "observed address has a nonstandard scope that this mutation cannot preserve",
+            false,
+        ));
+    }
+    if let Some(broadcast) = record.get("broadcast").and_then(Value::as_str) {
+        let local = record
+            .get("local")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok());
+        let prefix = record
+            .get("prefixlen")
+            .and_then(Value::as_u64)
+            .filter(|prefix| *prefix <= 32);
+        let expected = local.zip(prefix).and_then(|(local, prefix)| {
+            (prefix <= 30).then(|| {
+                let raw = u32::from(local);
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                std::net::Ipv4Addr::from((raw & mask) | !mask)
+            })
+        });
+        if expected
+            .is_none_or(|expected| broadcast.parse::<std::net::Ipv4Addr>().ok() != Some(expected))
+        {
+            return Err(AdapterError::new(
+                "custom_broadcast_protected",
+                "a custom IPv4 broadcast value cannot be preserved by the approved inverse command",
+                false,
+            ));
+        }
+    }
+    for lifetime in ["valid_life_time", "preferred_life_time"] {
+        if record.get(lifetime).is_some_and(|value| {
+            value.as_str().is_some_and(|text| text != "forever")
+                || value
+                    .as_u64()
+                    .is_some_and(|seconds| seconds != u64::from(u32::MAX))
+                || (value.as_str().is_none() && value.as_u64().is_none())
+        }) {
+            return Err(AdapterError::new(
+                "finite_lifetime_address_protected",
+                "addresses with finite lifetimes cannot be changed by this operation",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_linux_desired_state(
     target: &Value,
     observed: &Value,
@@ -1761,39 +1973,46 @@ fn verify_linux_desired_state(
                 },
             )
         }
-        "set_address" => {
-            let expected = validated_ip_cidr(target.get("address"))?;
-            let actual = observed
+        "add_address" | "remove_address" => {
+            let expected = validated_mutable_ip_cidr(target.get("address"))?;
+            let mut present = false;
+            let mut protected = false;
+            for record in observed
                 .get("addresses")
                 .and_then(Value::as_array)
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .find(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
-                })
-                .and_then(|item| item.get("addr_info"))
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| {
-                            let local = item.get("local")?.as_str()?;
-                            let prefix = item.get("prefixlen")?.as_u64()?;
-                            Some(format!("{local}/{prefix}"))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let matches = actual.iter().any(|address| address == &expected);
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface))
+            {
+                for address in record
+                    .get("addr_info")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if address_record_matches(address, &expected) {
+                        present = true;
+                        protected |= validate_static_address_record(address).is_err();
+                    }
+                }
+            }
+            let expected_present = action == "add_address";
+            let matches = present == expected_present && !protected;
             field = "addresses".into();
             (
-                json!(expected),
-                Some(json!(actual)),
+                json!({"cidr":expected,"present":expected_present}),
+                Some(json!({"present":present,"protected":protected})),
                 matches,
                 if interface_state.is_none() {
                     Some("the requested interface does not exist")
+                } else if protected {
+                    Some(
+                        "the observed address is dynamic or has transient state and is not eligible for mutation",
+                    )
                 } else if !matches {
-                    Some("the requested IP Address is absent from the interface")
+                    Some(
+                        "observed address presence differs from the requested add or remove operation",
+                    )
                 } else {
                     None
                 },
@@ -1974,7 +2193,13 @@ fn normalize_linux_state_for_mtu_target(raw: Value, interface_name: Option<&str>
 fn supports_device_agent_rollback_action(action: Option<&str>) -> bool {
     matches!(
         action,
-        Some("set_mtu" | "set_link_state" | "set_bridge_vlan_filtering")
+        Some(
+            "set_mtu"
+                | "set_link_state"
+                | "set_bridge_vlan_filtering"
+                | "add_address"
+                | "remove_address"
+        )
     )
 }
 
@@ -3026,8 +3251,9 @@ fn redact_output(output: &str, secrets: &[String]) -> String {
 mod tests {
     use super::{
         AdapterRequest, AnsibleRunner, ApplyAuthorization, CapabilitySet, DeviceAdapter,
-        LinuxNativeAdapter, normalize_linux_state, normalize_linux_state_for_mtu_target,
-        supports_device_agent_rollback_action, valid_interface_name, verify_linux_desired_state,
+        LinuxNativeAdapter, address_record_matches, normalize_linux_state,
+        normalize_linux_state_for_mtu_target, supports_device_agent_rollback_action,
+        valid_interface_name, validate_static_address_record, verify_linux_desired_state,
     };
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
@@ -3121,6 +3347,10 @@ mod tests {
         assert!(supports_device_agent_rollback_action(Some(
             "set_bridge_vlan_filtering"
         )));
+        assert!(supports_device_agent_rollback_action(Some("add_address")));
+        assert!(supports_device_agent_rollback_action(Some(
+            "remove_address"
+        )));
         for action in [
             "set_address",
             "add_bridge_vlan",
@@ -3140,6 +3370,8 @@ mod tests {
             "state":{"interfaces":[
                 {"ifname":"eth0","mtu":1500,"flags":["UP"]},
                 {"ifname":"br0","linkinfo":{"info_kind":"bridge","info_data":{"vlan_filtering":0}}}
+            ],"addresses":[
+                {"ifname":"eth0","addr_info":[{"local":"192.0.2.8","prefixlen":24,"scope":"global","label":"eth0:1","protocol":"static","valid_life_time":"forever","preferred_life_time":"forever"}]}
             ]}
         });
         let mtu = LinuxNativeAdapter::rollback_agent_intent(
@@ -3169,12 +3401,125 @@ mod tests {
             vlan_filtering,
             json!({"action":"set_bridge_vlan_filtering","interface":"br0","enabled":false})
         );
-        let unsupported = LinuxNativeAdapter::rollback_agent_intent(
-            &json!({"action":"set_address","interface":"eth0","address":"192.0.2.8/24"}),
+        let add_rollback = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"add_address","interface":"eth0","address":"198.51.100.8/24","scope":"global"}),
             &backup,
         )
-        .expect_err("Address restoration is outside the current fenced Rollback scope");
-        assert_eq!(unsupported.code, "unsupported_device_rollback");
+        .expect("Add Rollback removes only an address absent from its backup");
+        assert_eq!(
+            add_rollback,
+            json!({"action":"remove_address","interface":"eth0","address":"198.51.100.8/24"})
+        );
+        let remove_rollback = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"remove_address","interface":"eth0","address":"192.0.2.8/24"}),
+            &backup,
+        )
+        .expect("Remove Rollback restores the exact approved backup address");
+        assert_eq!(
+            remove_rollback,
+            json!({"action":"add_address","interface":"eth0","address":"192.0.2.8/24","scope":"global","label":"eth0:1"})
+        );
+        let unsupported = LinuxNativeAdapter::rollback_agent_intent(
+            &json!({"action":"remove_address","interface":"eth0","address":"203.0.113.8/24"}),
+            &backup,
+        )
+        .expect_err("Rollback refuses to invent a missing pre-Apply address");
+        assert_eq!(unsupported.code, "invalid_backup");
+    }
+
+    #[tokio::test]
+    async fn linux_interface_address_operations_use_exact_add_and_delete_argv() {
+        let adapter = LinuxNativeAdapter::new("ip", "bridge");
+        let request = |target| AdapterRequest {
+            tenant_id: Uuid::new_v4(),
+            resource_id: Uuid::new_v4(),
+            requested_capabilities: CapabilitySet::default(),
+            protocols: vec![],
+            target,
+            credential: None,
+        };
+        let add = adapter
+            .validated_operation(&request(json!({
+                "action":"add_address","interface":"eth0","address":"192.0.2.10/24","scope":"global","label":"eth0:1"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            add,
+            [
+                "ip",
+                "address",
+                "add",
+                "192.0.2.10/24",
+                "dev",
+                "eth0",
+                "scope",
+                "global",
+                "label",
+                "eth0:1"
+            ]
+        );
+        let remove = adapter
+            .validated_operation(&request(json!({
+                "action":"remove_address","interface":"eth0","address":"2001:db8::10/64"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            remove,
+            ["ip", "address", "del", "2001:db8::10/64", "dev", "eth0"]
+        );
+        let legacy_replace = adapter
+            .validated_operation(&request(json!({
+                "action":"set_address","interface":"eth0","address":"192.0.2.10/24"
+            })))
+            .await
+            .expect_err("the legacy replace action must not bypass IPAM Reconciliation");
+        assert_eq!(legacy_replace.code, "unsupported_configuration");
+        for invalid in [
+            "192.0.2.0/24",
+            "192.0.2.255/24",
+            "127.0.0.1/8",
+            "224.0.0.1/24",
+            "::1/128",
+            "ff02::1/64",
+        ] {
+            let error = adapter
+                .validated_operation(&request(json!({
+                    "action":"add_address","interface":"eth0","address":invalid,"scope":"global"
+                })))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "unsupported_address_scope", "{invalid}");
+        }
+    }
+
+    #[test]
+    fn address_identity_and_dynamic_flags_are_checked_semantically() {
+        let expected = "2001:db8::10/64";
+        let record = json!({"local":"2001:0db8:0:0:0:0:0:10","prefixlen":64});
+        assert!(address_record_matches(&record, expected));
+        assert!(!address_record_matches(&record, "2001:db8::10/128"));
+        assert!(!address_record_matches(&record, "192.0.2.10/64"));
+
+        let stable = json!({"local":"192.0.2.10","prefixlen":24,"scope":"global","protocol":"static","valid_life_time":"forever","preferred_life_time":"forever"});
+        assert!(validate_static_address_record(&stable).is_ok());
+        let dhcp = json!({"local":"192.0.2.10","prefixlen":24,"protocol":"dhcp"});
+        assert_eq!(
+            validate_static_address_record(&dhcp).unwrap_err().code,
+            "dynamic_address_protected"
+        );
+        let temporary = json!({"local":"2001:db8::10","prefixlen":64,"flags":["temporary"]});
+        assert_eq!(
+            validate_static_address_record(&temporary).unwrap_err().code,
+            "transient_address_protected"
+        );
+        let finite =
+            json!({"local":"192.0.2.10","prefixlen":24,"scope":"global","valid_life_time":300});
+        assert_eq!(
+            validate_static_address_record(&finite).unwrap_err().code,
+            "finite_lifetime_address_protected"
+        );
     }
 
     #[test]
@@ -4057,7 +4402,7 @@ esac
     }
 
     #[test]
-    fn desired_state_verification_checks_addresses_bridge_vlan_and_filtering() {
+    fn desired_state_verification_checks_bridge_vlan_and_filtering() {
         let resource_id = Uuid::new_v4();
         let observed = normalize_linux_state(json!({
             "interfaces":[
@@ -4067,22 +4412,6 @@ esac
             "addresses":[{"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}],
             "bridge_vlans":[{"ifname":"br0","vlans":[{"vlan":100},{"vlan":200}]}]
         }));
-
-        let address = verify_linux_desired_state(
-            &json!({"action":"set_address","interface":"eth0","address":"192.0.2.10/24"}),
-            &observed,
-            resource_id,
-        )
-        .unwrap();
-        assert_eq!(address["success"], true);
-        let missing_address = verify_linux_desired_state(
-            &json!({"action":"set_address","interface":"eth0","address":"192.0.2.11/24"}),
-            &observed,
-            resource_id,
-        )
-        .unwrap();
-        assert_eq!(missing_address["success"], false);
-        assert_eq!(missing_address["expected"], "192.0.2.11/24");
 
         let vlan_present = verify_linux_desired_state(
             &json!({"action":"add_bridge_vlan","interface":"br0","vlan_id":100}),
@@ -4123,6 +4452,73 @@ esac
         assert_eq!(
             absent_interface["error"],
             "the requested interface does not exist"
+        );
+    }
+
+    #[test]
+    fn address_add_and_remove_verification_checks_exact_interface_and_prefix() {
+        let resource_id = Uuid::new_v4();
+        let observed = normalize_linux_state(json!({
+            "interfaces":[{"ifname":"eth0","ifindex":2,"mtu":1500,"flags":["UP"]}],
+            "addresses":[{"ifname":"eth0","addr_info":[{
+                "family":"inet6","local":"2001:db8::10","prefixlen":64,
+                "scope":"global","protocol":"static",
+                "valid_life_time":"forever","preferred_life_time":"forever"
+            }]}]
+        }));
+        let add_present = verify_linux_desired_state(
+            &json!({"action":"add_address","interface":"eth0","address":"2001:db8::10/64"}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(add_present["success"], true);
+        let remove_present = verify_linux_desired_state(
+            &json!({"action":"remove_address","interface":"eth0","address":"2001:db8::10/64"}),
+            &observed,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(remove_present["success"], false);
+
+        let absent = normalize_linux_state(json!({
+            "interfaces":[{"ifname":"eth0","ifindex":2,"mtu":1500,"flags":["UP"]}],
+            "addresses":[]
+        }));
+        let add_absent = verify_linux_desired_state(
+            &json!({"action":"add_address","interface":"eth0","address":"2001:db8::10/64"}),
+            &absent,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(add_absent["success"], false);
+        let remove_absent = verify_linux_desired_state(
+            &json!({"action":"remove_address","interface":"eth0","address":"2001:db8::10/64"}),
+            &absent,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(remove_absent["success"], true);
+
+        let dynamic = normalize_linux_state(json!({
+            "interfaces":[{"ifname":"eth0","ifindex":2,"mtu":1500,"flags":["UP"]}],
+            "addresses":[{"ifname":"eth0","addr_info":[{
+                "family":"inet6","local":"2001:db8::10","prefixlen":64,
+                "flags":["temporary"],"valid_life_time":300,"preferred_life_time":200
+            }]}]
+        }));
+        let protected_remove = verify_linux_desired_state(
+            &json!({"action":"remove_address","interface":"eth0","address":"2001:db8::10/64"}),
+            &dynamic,
+            resource_id,
+        )
+        .unwrap();
+        assert_eq!(protected_remove["success"], false);
+        assert!(
+            protected_remove["error"]
+                .as_str()
+                .unwrap()
+                .contains("dynamic")
         );
     }
 }

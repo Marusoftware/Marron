@@ -14,6 +14,7 @@ pub mod device_discovery;
 mod discovery;
 mod entities;
 mod httpapi;
+mod interface_address;
 mod ipam;
 mod ipam_httpapi;
 mod jam;

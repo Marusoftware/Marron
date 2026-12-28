@@ -30,6 +30,7 @@ use crate::{
 };
 
 const TASK_KIND: &str = "resource.interface.mtu.set";
+const ADDRESS_TASK_KIND: &str = "resource.interface.address.mutate";
 const VERIFICATION_LEASE_SECONDS: i64 = 60;
 const MAX_RETRY_SECONDS: i64 = 15 * 60;
 
@@ -203,6 +204,9 @@ struct VerificationContext {
     authorization_id: Uuid,
     interface_id: Uuid,
     interface_name: String,
+    source_path: String,
+    source_desired_value: JsonValue,
+    source_observed_value: JsonValue,
     operation_plan_id: Uuid,
     plan_digest: String,
     plan_reconciliation_revision: i64,
@@ -251,6 +255,9 @@ struct VerificationFinalizeBinding {
     authorization_revision: DateTime<Utc>,
     interface_id: Uuid,
     interface_name: String,
+    source_path: String,
+    source_desired_value: JsonValue,
+    source_observed_value: JsonValue,
     source_drift_id: Uuid,
     operation_plan_id: Uuid,
     plan_digest: String,
@@ -341,12 +348,22 @@ pub async fn create_work_plan_task(
             .ok_or(ReconciliationExecutionError::Conflict(
                 "Reconciliation Operation Plan has no current Preview Digest",
             ))?;
+    let task_kind = if source.source_path == "/network/mtu" {
+        TASK_KIND
+    } else if crate::interface_address::cidr_from_desired_state_path(&source.source_path).is_some()
+    {
+        ADDRESS_TASK_KIND
+    } else {
+        return Err(ReconciliationExecutionError::Conflict(
+            "Reconciliation source path has no registered interface mutation Task kind",
+        ));
+    };
     let request_fingerprint = fingerprint(&json!({
         "work_plan_id": input.work_plan_id,
         "reconciliation_id": reconciliation_id,
         "plan_id": operation_plan_id,
         "plan_digest": current_plan_digest,
-        "task_kind": TASK_KIND,
+        "task_kind": task_kind,
     }))?;
 
     if let Some(existing) = fetch_one::<ExistingTaskRow>(
@@ -442,7 +459,7 @@ pub async fn create_work_plan_task(
     execute(
         &tx,
         "INSERT INTO work_plan_tasks (id,tenant_id,work_plan_id,task_type,task_kind,title,description,ordinal,priority,required,progress_weight,task_payload,client_request_id,client_request_fingerprint) VALUES ($1,$2,$3,'automated',$4,$5,$6,$7,'high',true,1,$8,$9,$10)",
-        vec![task_id.into(), context.tenant_id.into(), input.work_plan_id.into(), TASK_KIND.into(), format!("Apply approved MTU change to {}", binding.interface_name).into(), Some("Execute the approved Reconciliation MTU Plan through the existing Operations Job handler".to_owned()).into(), ordinal.into(), task_payload.clone().into(), input.client_request_id.into(), request_fingerprint.clone().into()],
+        vec![task_id.into(), context.tenant_id.into(), input.work_plan_id.into(), task_kind.into(), format!("Apply approved interface mutation to {}", binding.interface_name).into(), Some("Execute the approved Reconciliation interface mutation Plan through the existing Operations Job handler".to_owned()).into(), ordinal.into(), task_payload.clone().into(), input.client_request_id.into(), request_fingerprint.clone().into()],
     ).await?;
     execute(
         &tx,
@@ -456,7 +473,7 @@ pub async fn create_work_plan_task(
     ).await?;
     workplans::append_event(
         &tx, context.tenant_id, input.work_plan_id, context.principal_id,
-        "reconciliation_mtu_task_created", "task", Some(task_id),
+        "reconciliation_interface_mutation_task_created", "task", Some(task_id),
         json!({"reconciliation_id":reconciliation_id,"operation_plan_id":operation_plan_id,"plan_digest":details.plan.plan_digest,"preview_id":details.plan.preview_id,"preview_revision":details.plan.preview_revision,"resource_id":source.resource_id}),
     ).await?;
     reconciliation::transition_in(
@@ -468,7 +485,7 @@ pub async fn create_work_plan_task(
             expected_revision: source.revision,
             next_state: ReconciliationState::ReadyToExecute,
             actor_principal_id: context.principal_id,
-            metadata: json!({"stage":"approved_mtu_plan_bound_to_workplan_task","task_id":task_id,"work_plan_id":input.work_plan_id,"operation_plan_id":operation_plan_id}),
+            metadata: json!({"stage":"approved_interface_plan_bound_to_workplan_task","task_id":task_id,"work_plan_id":input.work_plan_id,"operation_plan_id":operation_plan_id}),
             links: ReconciliationLinks {
                 plan: Some((operation_plan_id, Some(current_plan_digest))),
                 work_plan_id: Some(input.work_plan_id),
@@ -534,7 +551,7 @@ pub(crate) async fn mark_job_enqueued_in(
                 expected_revision: binding.plan_reconciliation_revision + 1,
                 next_state: ReconciliationState::Executing,
                 actor_principal_id,
-                metadata: json!({"stage":"approved_mtu_task_job_enqueued","task_id":task_id,"job_id":job_id}),
+                metadata: json!({"stage":"approved_interface_mutation_task_job_enqueued","task_id":task_id,"job_id":job_id}),
                 links: ReconciliationLinks { job_id: Some(job_id), ..Default::default() },
             },
         ).await?;
@@ -544,9 +561,11 @@ pub(crate) async fn mark_job_enqueued_in(
             "SELECT task_kind FROM work_plan_tasks WHERE tenant_id=$1 AND work_plan_id=$2 AND id=$3",
             vec![tenant_id.into(), work_plan_id.into(), task_id.into()],
         ).await?;
-        if task_kind.is_some_and(|row| row.task_kind == TASK_KIND) {
+        if task_kind
+            .is_some_and(|row| matches!(row.task_kind.as_str(), TASK_KIND | ADDRESS_TASK_KIND))
+        {
             return Err(ReconciliationExecutionError::Conflict(
-                "MTU Tasks can only be enqueued when linked to an approved Reconciliation Plan",
+                "interface mutation Tasks can only be enqueued when linked to an approved Reconciliation Plan",
             ));
         }
     }
@@ -901,7 +920,8 @@ impl ReconciliationVerificationWorker {
                     reconciliation.plan_id AS reconciliation_plan_id,reconciliation.plan_digest AS reconciliation_plan_digest, \
                     reconciliation.work_plan_id,reconciliation.work_plan_task_id AS task_id,reconciliation.job_id, \
                     binding.resource_id,binding.desired_state_id,binding.desired_state_version,binding.desired_state_digest, \
-                    binding.authorization_id,binding.interface_id,binding.interface_name,binding.operation_plan_id, \
+                    binding.authorization_id,binding.interface_id,binding.interface_name,reconciliation.source_path, \
+                    reconciliation.desired_value AS source_desired_value,reconciliation.observed_value AS source_observed_value,binding.operation_plan_id, \
                     binding.plan_digest,binding.preview_id,binding.preview_revision,binding.plan_reconciliation_revision, \
                     binding.authorization_fingerprint,binding.authorization_revision \
              FROM reconciliation_work_plan_task_bindings binding \
@@ -1033,32 +1053,24 @@ impl ReconciliationVerificationWorker {
             self.finish_verification(lease, false, json!({"reason":"desired_state_changed_during_execution","observation_id":observation.id,"snapshot_id":snapshot.id})).await?;
             return Ok(());
         }
-        let desired_mtu = desired.state.pointer("/network/mtu");
-        let observed_mtu = observation.normalized_data.pointer("/network/mtu");
-        let matching_interfaces = observation
-            .normalized_data
-            .get("interfaces")
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| {
-                        item.get("name").and_then(JsonValue::as_str)
-                            == Some(binding.interface_name.as_str())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let interface_mtu = (matching_interfaces.len() == 1)
-            .then(|| matching_interfaces[0].get("mtu"))
-            .flatten();
-        let mtu_is_valid = desired_mtu
-            .and_then(JsonValue::as_u64)
-            .is_some_and(|mtu| (576..=65_535).contains(&mtu));
-        if !mtu_is_valid || desired_mtu != observed_mtu || desired_mtu != interface_mtu {
-            self.finish_verification(lease, false, json!({"reason":"fresh_observation_does_not_match_desired_state","desired_mtu":desired_mtu,"observed_mtu":observed_mtu,"interface_mtu":interface_mtu,"observation_id":observation.id,"snapshot_id":snapshot.id})).await?;
+        let converged = interface_desired_state_matches(
+            &self.db,
+            lease.tenant_id,
+            binding.resource_id,
+            binding.interface_id,
+            &binding.interface_name,
+            &binding.source_path,
+            &binding.source_desired_value,
+            &binding.source_observed_value,
+            &desired.state,
+            &observation.normalized_data,
+        )
+        .await?;
+        if !converged {
+            self.finish_verification(lease, false, json!({"reason":"fresh_observation_does_not_match_desired_interface_state","source_path":binding.source_path,"observation_id":observation.id,"snapshot_id":snapshot.id})).await?;
             return Ok(());
         }
+        let desired_value = desired.state.pointer(&binding.source_path).cloned();
         self.finish_verification(
             lease,
             true,
@@ -1071,7 +1083,8 @@ impl ReconciliationVerificationWorker {
                 "desired_state_digest":binding.desired_state_digest,
                 "interface_id":binding.interface_id,
                 "interface_name":binding.interface_name,
-                "mtu":desired_mtu
+                "source_path":binding.source_path,
+                "desired_value":desired_value
             }),
         )
         .await?;
@@ -1153,6 +1166,107 @@ impl ReconciliationVerificationWorker {
     }
 }
 
+async fn interface_desired_state_matches(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    resource_id: Uuid,
+    interface_id: Uuid,
+    interface_name: &str,
+    source_path: &str,
+    source_desired_value: &JsonValue,
+    source_observed_value: &JsonValue,
+    desired_state: &JsonValue,
+    observation: &JsonValue,
+) -> Result<bool, ReconciliationExecutionError> {
+    if source_path == "/network/mtu" {
+        let desired = desired_state.pointer(source_path);
+        let observed = observation.pointer(source_path);
+        let matching = observation
+            .get("interfaces")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("name").and_then(JsonValue::as_str) == Some(interface_name))
+            .collect::<Vec<_>>();
+        let interface_mtu = (matching.len() == 1)
+            .then(|| matching[0].get("mtu"))
+            .flatten();
+        return Ok(desired
+            .and_then(JsonValue::as_u64)
+            .is_some_and(|mtu| (576..=65_535).contains(&mtu))
+            && desired == observed
+            && desired == interface_mtu);
+    }
+
+    let Some(cidr) = crate::interface_address::cidr_from_desired_state_path(source_path) else {
+        return Ok(false);
+    };
+    let Some(desired) = desired_state.pointer(source_path) else {
+        return Ok(false);
+    };
+    let Some(source_desired) =
+        crate::interface_address::AddressDesiredState::from_value(source_desired_value)
+    else {
+        return Ok(false);
+    };
+    let Some(source_observed) =
+        crate::interface_address::AddressObservedState::from_value(source_observed_value)
+    else {
+        return Ok(false);
+    };
+    let expected_pair = matches!(
+        (source_desired, source_observed),
+        (
+            crate::interface_address::AddressDesiredState::Static,
+            crate::interface_address::AddressObservedState::Absent
+        ) | (
+            crate::interface_address::AddressDesiredState::Absent,
+            crate::interface_address::AddressObservedState::Static
+        )
+    );
+    if !expected_pair
+        || crate::interface_address::AddressDesiredState::from_value(desired)
+            != Some(source_desired)
+    {
+        return Ok(false);
+    }
+    let (observed_state, _) = crate::interface_address::resolve_interface_address_state(
+        observation,
+        interface_name,
+        &cidr,
+    )
+    .map_err(|_| {
+        ReconciliationExecutionError::Conflict(
+            "fresh Observation address state is inconsistent with its raw Interface data",
+        )
+    })?;
+    if observed_state != source_desired_observed_state(source_desired) {
+        return Ok(false);
+    }
+    let assignment = crate::interface_address::resolve_managed_ipam_assignment(
+        db,
+        tenant_id,
+        resource_id,
+        interface_id,
+        &cidr,
+    )
+    .await;
+    Ok(assignment.is_ok_and(|assignment| assignment.cidr == cidr))
+}
+
+fn source_desired_observed_state(
+    desired: crate::interface_address::AddressDesiredState,
+) -> crate::interface_address::AddressObservedState {
+    match desired {
+        crate::interface_address::AddressDesiredState::Static => {
+            crate::interface_address::AddressObservedState::Static
+        }
+        crate::interface_address::AddressDesiredState::Absent => {
+            crate::interface_address::AddressObservedState::Absent
+        }
+    }
+}
+
 /// Recheck every mutable source of convergence evidence while holding the
 /// final transaction locks. The external Discovery call happens before this
 /// function, so Desired State, Authorization, Drift, Plan, and the selected
@@ -1166,7 +1280,9 @@ async fn final_convergence_check(
         tx,
         "SELECT binding.resource_id,binding.desired_state_id,binding.desired_state_version,binding.desired_state_digest, \
                 binding.authorization_id,binding.authorization_fingerprint,binding.authorization_revision, \
-                binding.interface_id,binding.interface_name,reconciliation.drift_candidate_id AS source_drift_id, \
+                binding.interface_id,binding.interface_name,reconciliation.source_path, \
+                reconciliation.desired_value AS source_desired_value,reconciliation.observed_value AS source_observed_value, \
+                reconciliation.drift_candidate_id AS source_drift_id, \
                 binding.operation_plan_id,binding.plan_digest,binding.preview_id,binding.preview_revision, \
                 binding.plan_reconciliation_revision,reconciliation.status AS reconciliation_status, \
                 reconciliation.revision AS reconciliation_revision,reconciliation.resource_id AS reconciliation_resource_id, \
@@ -1286,9 +1402,9 @@ async fn final_convergence_check(
         .lock_exclusive()
         .one(tx)
         .await?;
-    if !drift.is_some_and(|item| item.path == "/network/mtu" && item.status == "resolved") {
+    if !drift.is_some_and(|item| item.path == binding.source_path && item.status == "resolved") {
         return Ok(Some(
-            "fresh Discovery has not resolved the source MTU Drift",
+            "fresh Discovery has not resolved the source interface mutation Drift",
         ));
     }
 
@@ -1347,34 +1463,22 @@ async fn final_convergence_check(
         return Ok(Some("post-Apply Observation and Snapshot content differ"));
     }
 
-    let desired_mtu = desired.state.pointer("/network/mtu");
-    let observed_mtu = latest.normalized_data.pointer("/network/mtu");
-    let matching_interfaces = latest
-        .normalized_data
-        .get("interfaces")
-        .and_then(JsonValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|item| {
-                    item.get("name").and_then(JsonValue::as_str)
-                        == Some(binding.interface_name.as_str())
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if matching_interfaces.len() != 1 {
+    let converged = interface_desired_state_matches(
+        tx,
+        lease.tenant_id,
+        binding.resource_id,
+        binding.interface_id,
+        &binding.interface_name,
+        &binding.source_path,
+        &binding.source_desired_value,
+        &binding.source_observed_value,
+        &desired.state,
+        &latest.normalized_data,
+    )
+    .await?;
+    if !converged {
         return Ok(Some(
-            "post-Apply Observation does not identify exactly one target interface",
-        ));
-    }
-    let interface_mtu = matching_interfaces[0].get("mtu");
-    let mtu_is_valid = desired_mtu
-        .and_then(JsonValue::as_u64)
-        .is_some_and(|mtu| (576..=65_535).contains(&mtu));
-    if !mtu_is_valid || desired_mtu != observed_mtu || desired_mtu != interface_mtu {
-        return Ok(Some(
-            "post-Apply MTU no longer matches the captured Desired State",
+            "post-Apply interface state no longer matches the captured Desired State and managed IPAM Assignment",
         ));
     }
 
