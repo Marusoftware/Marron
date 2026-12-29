@@ -1,5 +1,7 @@
 #[path = "device_agent.rs"]
 mod device_agent;
+#[path = "static_route.rs"]
+mod static_route;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -215,9 +217,189 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     )?;
     assert_address_present(&spec_a.interface, ipv4, true).await?;
 
+    // Exercise fenced runtime route mutations on disposable dummy interfaces.
+    // The connected addresses make both gateways valid without an onlink bypass.
+    let ipv4_route = static_route_intent(
+        &spec_a.interface,
+        "add_static_route",
+        "198.51.100.0/24",
+        "192.0.2.1",
+        120,
+        254,
+    );
+    let add_ipv4_route = command_for_intent(
+        &spec_a,
+        20,
+        ipv4_route.clone(),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let add_ipv4_route_id = add_ipv4_route.envelope.operation_id;
+    let ipv4_route_plan_digest = add_ipv4_route.envelope.plan_digest.clone();
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, add_ipv4_route).await?,
+        add_ipv4_route_id,
+        "IPv4 Static Route Add",
+    )?;
+    assert_route_present(4, 254, "198.51.100.0/24", true).await?;
+    let mut duplicate_ipv4_route = command_for_intent(
+        &spec_a,
+        21,
+        ipv4_route.clone(),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    duplicate_ipv4_route.envelope.plan_digest = ipv4_route_plan_digest.clone();
+    if device_agent::submit_device_command(&spec_a.client, duplicate_ipv4_route)
+        .await?
+        .status
+        != "failed"
+    {
+        return Err("duplicate IPv4 Static Route Add should be rejected before dispatch".into());
+    }
+    let rollback_ipv4_add = command_for_intent(
+        &spec_a,
+        22,
+        {
+            let mut intent = ipv4_route.clone();
+            intent["action"] = json!("remove_static_route");
+            intent
+        },
+        Uuid::new_v4(),
+        "rollback",
+        Some(add_ipv4_route_id),
+    );
+    let mut rollback_ipv4_add = rollback_ipv4_add;
+    rollback_ipv4_add.envelope.plan_digest = ipv4_route_plan_digest;
+    let rollback_ipv4_add_id = rollback_ipv4_add.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, rollback_ipv4_add).await?,
+        rollback_ipv4_add_id,
+        "IPv4 Static Route Add compensation",
+    )?;
+    assert_route_present(4, 254, "198.51.100.0/24", false).await?;
+
+    let add_ipv6_address = Command::new("/usr/sbin/ip")
+        .args([
+            "-6",
+            "address",
+            "add",
+            "2001:db8:ffff::2/64",
+            "dev",
+            &spec_a.interface,
+        ])
+        .output()
+        .map_err(|error| format!("prepare IPv6 connected gateway address: {error}"))?;
+    if !add_ipv6_address.status.success() {
+        return Err(format!(
+            "prepare IPv6 connected gateway address failed: {}",
+            String::from_utf8_lossy(&add_ipv6_address.stderr)
+        ));
+    }
+    let ipv6_route = static_route_intent(
+        &spec_a.interface,
+        "add_static_route",
+        "2001:db8:10::/64",
+        "2001:db8:ffff::1",
+        121,
+        254,
+    );
+    let add_ipv6_route = command_for_intent(
+        &spec_a,
+        23,
+        ipv6_route.clone(),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let add_ipv6_route_id = add_ipv6_route.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, add_ipv6_route).await?,
+        add_ipv6_route_id,
+        "IPv6 Static Route Add",
+    )?;
+    assert_route_present(6, 254, "2001:db8:10::/64", true).await?;
+    let remove_ipv6_route = command_for_intent(
+        &spec_a,
+        24,
+        {
+            let mut intent = ipv6_route.clone();
+            intent["action"] = json!("remove_static_route");
+            intent
+        },
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let remove_ipv6_route_id = remove_ipv6_route.envelope.operation_id;
+    let remove_ipv6_route_plan_digest = remove_ipv6_route.envelope.plan_digest.clone();
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, remove_ipv6_route).await?,
+        remove_ipv6_route_id,
+        "IPv6 Static Route Remove",
+    )?;
+    assert_route_present(6, 254, "2001:db8:10::/64", false).await?;
+    let rollback_ipv6_remove = command_for_intent(
+        &spec_a,
+        25,
+        ipv6_route.clone(),
+        Uuid::new_v4(),
+        "rollback",
+        Some(remove_ipv6_route_id),
+    );
+    let mut rollback_ipv6_remove = rollback_ipv6_remove;
+    rollback_ipv6_remove.envelope.plan_digest = remove_ipv6_route_plan_digest;
+    let rollback_ipv6_remove_id = rollback_ipv6_remove.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, rollback_ipv6_remove).await?,
+        rollback_ipv6_remove_id,
+        "IPv6 Static Route Remove compensation",
+    )?;
+    assert_route_present(6, 254, "2001:db8:10::/64", true).await?;
+    let final_ipv6_remove = command_for_intent(
+        &spec_a,
+        26,
+        {
+            let mut intent = ipv6_route;
+            intent["action"] = json!("remove_static_route");
+            intent
+        },
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let final_ipv6_remove_id = final_ipv6_remove.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, final_ipv6_remove).await?,
+        final_ipv6_remove_id,
+        "IPv6 Static Route cleanup",
+    )?;
+    let remove_ipv6_address = Command::new("/usr/sbin/ip")
+        .args([
+            "-6",
+            "address",
+            "del",
+            "2001:db8:ffff::2/64",
+            "dev",
+            &spec_a.interface,
+        ])
+        .output()
+        .map_err(|error| format!("remove IPv6 connected gateway address: {error}"))?;
+    if !remove_ipv6_address.status.success() {
+        return Err(format!(
+            "remove IPv6 connected gateway address failed: {}",
+            String::from_utf8_lossy(&remove_ipv6_address.stderr)
+        ));
+    }
+    println!(
+        "PASS: IPv4 / IPv6 Static Route Add, duplicate rejection, Remove, Verify readback, and fenced compensating Rollback"
+    );
+
     let duplicate_ipv4 = address_command(
         &spec_a,
-        11,
+        30,
         "add_address",
         ipv4,
         Some("global"),
@@ -234,7 +416,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     }
     assert_address_present(&spec_a.interface, ipv4, true).await?;
 
-    let remove_ipv4 = address_command(&spec_a, 12, "remove_address", ipv4, None, "apply", None);
+    let remove_ipv4 = address_command(&spec_a, 31, "remove_address", ipv4, None, "apply", None);
     let remove_ipv4_id = remove_ipv4.envelope.operation_id;
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, remove_ipv4).await?,
@@ -244,8 +426,8 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     assert_address_present(&spec_a.interface, ipv4, false).await?;
 
     for (generation, cidr, scope) in [
-        (13, "2001:db8::10/64", "global"),
-        (15, "fe80::10/64", "link"),
+        (32, "2001:db8::10/64", "global"),
+        (34, "fe80::10/64", "link"),
     ] {
         let add = address_command(
             &spec_a,
@@ -301,7 +483,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     }
     let protected = address_command(
         &spec_a,
-        17,
+        36,
         "remove_address",
         "198.51.100.10/24",
         None,
@@ -334,7 +516,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     let rollback_address = "203.0.113.20/24";
     let rollback_add = address_command(
         &spec_a,
-        18,
+        37,
         "add_address",
         rollback_address,
         Some("global"),
@@ -349,7 +531,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     )?;
     let rollback_remove = address_command(
         &spec_a,
-        19,
+        38,
         "remove_address",
         rollback_address,
         None,
@@ -367,7 +549,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         "PASS: IPv4 / IPv6 Add, Remove, duplicate rejection, finite-lifetime protection, and fenced Rollback in disposable netns"
     );
 
-    let first = command(&spec_a, 20, 1400);
+    let first = command(&spec_a, 40, 1400);
     let first_id = first.envelope.operation_id;
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, first.clone()).await?,
@@ -386,13 +568,13 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         first_id,
         "duplicate command",
     )?;
-    let same_generation = command_with_ids(&spec_a, 20, 1410, Uuid::new_v4());
+    let same_generation = command_with_ids(&spec_a, 40, 1410, Uuid::new_v4());
     expect_error(
         device_agent::submit_device_command(&spec_a.client, same_generation).await,
         "generation_conflict",
         "second operation at the same generation",
     )?;
-    let stale = command_with_ids(&spec_a, 19, 1420, Uuid::new_v4());
+    let stale = command_with_ids(&spec_a, 39, 1420, Uuid::new_v4());
     expect_error(
         device_agent::submit_device_command(&spec_a.client, stale).await,
         "stale_fence",
@@ -405,7 +587,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
 
     let mut wrong_identity_client = spec_a.client.clone();
     wrong_identity_client.device_identity = Uuid::new_v4();
-    let wrong_identity_command = command(&spec_a, 21, 1411);
+    let wrong_identity_command = command(&spec_a, 41, 1411);
     let wrong_identity_operation_id = wrong_identity_command.envelope.operation_id;
     let mut wrong_identity_command = wrong_identity_command;
     wrong_identity_command.envelope.device_identity = wrong_identity_client.device_identity;
@@ -434,7 +616,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
 
     let mut wrong_epoch_client = spec_a.client.clone();
     wrong_epoch_client.device_epoch = Uuid::new_v4();
-    let wrong_epoch_command = command(&spec_a, 21, 1412);
+    let wrong_epoch_command = command(&spec_a, 41, 1412);
     let wrong_epoch_operation_id = wrong_epoch_command.envelope.operation_id;
     let mut wrong_epoch_command = wrong_epoch_command;
     wrong_epoch_command.envelope.device_epoch = wrong_epoch_client.device_epoch;
@@ -466,7 +648,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     );
 
     set_ip_gate(&control_dir, "link set dev marron0 mtu 1300", "before")?;
-    let lower = command(&spec_a, 21, 1300);
+    let lower = command(&spec_a, 41, 1300);
     let lower_id = lower.envelope.operation_id;
     let lower_client = spec_a.client.clone();
     let lower_task =
@@ -474,7 +656,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
             async move { device_agent::submit_device_command(&lower_client, lower).await },
         );
     wait_file(&root.join("ip-command-entered"), &mut agent_a).await?;
-    let higher = command(&spec_a, 22, 1350);
+    let higher = command(&spec_a, 42, 1350);
     let higher_client = spec_a.client.clone();
     let higher_task =
         tokio::spawn(
@@ -506,7 +688,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     clear_ip_gate(&control_dir)?;
     println!("PASS: concurrent Resource commands serialize in generation order");
 
-    let accepted = command(&spec_a, 23, 1460);
+    let accepted = command(&spec_a, 43, 1460);
     let accepted_id = accepted.envelope.operation_id;
     agent_a.restart(Some("after-accept")).await?;
     let accepted_client = spec_a.client.clone();
@@ -526,7 +708,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     assert_mtu("marron0", 1460).await?;
     println!("PASS: an accepted command resumes after Agent restart with the same operation ID");
 
-    let lost_reply = command(&spec_a, 24, 1470);
+    let lost_reply = command(&spec_a, 44, 1470);
     let lost_reply_id = lost_reply.envelope.operation_id;
     agent_a.restart(Some("before-command-response")).await?;
     let lost_reply_client = spec_a.client.clone();
@@ -550,7 +732,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     );
 
     set_ip_gate(&control_dir, "link set dev marron0 mtu 1480", "after")?;
-    let interrupted = command(&spec_a, 25, 1480);
+    let interrupted = command(&spec_a, 45, 1480);
     let interrupted_id = interrupted.envelope.operation_id;
     let interrupted_client = spec_a.client.clone();
     let interrupted_task = tokio::spawn(async move {
@@ -578,14 +760,14 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         ));
     }
     assert_mtu("marron0", 1480).await?;
-    let blocked = command(&spec_a, 26, 1490);
+    let blocked = command(&spec_a, 46, 1490);
     expect_error(
         device_agent::submit_device_command(&spec_a.client, blocked).await,
         "resource_blocked",
         "higher generation while an earlier command is unknown",
     )?;
     resolve_succeeded(&spec_a, interrupted_id).await?;
-    let after_resolution = command(&spec_a, 26, 1490);
+    let after_resolution = command(&spec_a, 46, 1490);
     let after_resolution_id = after_resolution.envelope.operation_id;
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, after_resolution).await?,
@@ -856,6 +1038,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         None,
     );
     let pvid_change_id = pvid_change.envelope.operation_id;
+    let pvid_change_plan_digest = pvid_change.envelope.plan_digest.clone();
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, pvid_change).await?,
         pvid_change_id,
@@ -864,7 +1047,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     assert_vlan_membership("marron0", 20, Some((false, true))).await?;
     assert_vlan_membership("marron0", 1, Some((false, false))).await?;
 
-    let restore_tagged = command_for_intent(
+    let mut restore_tagged = command_for_intent(
         &spec_a,
         103,
         json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":true,"pvid":false,"previous_pvid_vlan_id":1}),
@@ -872,6 +1055,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         "rollback",
         Some(pvid_change_id),
     );
+    restore_tagged.envelope.plan_digest = pvid_change_plan_digest;
     let restore_tagged_id = restore_tagged.envelope.operation_id;
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, restore_tagged).await?,
@@ -890,12 +1074,13 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         None,
     );
     let add_temporary_pvid_id = add_temporary_pvid.envelope.operation_id;
+    let add_temporary_pvid_plan_digest = add_temporary_pvid.envelope.plan_digest.clone();
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, add_temporary_pvid).await?,
         add_temporary_pvid_id,
         "add temporary PVID for removal Rollback",
     )?;
-    let remove_temporary_pvid = command_for_intent(
+    let mut remove_temporary_pvid = command_for_intent(
         &spec_a,
         105,
         json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":300,"present":false,"tagged":true,"pvid":false,"previous_pvid_vlan_id":1}),
@@ -903,6 +1088,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         "rollback",
         Some(add_temporary_pvid_id),
     );
+    remove_temporary_pvid.envelope.plan_digest = add_temporary_pvid_plan_digest;
     let remove_temporary_pvid_id = remove_temporary_pvid.envelope.operation_id;
     assert_succeeded(
         device_agent::submit_device_command(&spec_a.client, remove_temporary_pvid).await?,
@@ -1088,6 +1274,63 @@ fn address_command(
         },
         intent,
     }
+}
+
+fn static_route_intent(
+    interface: &str,
+    action: &str,
+    destination: &str,
+    gateway: &str,
+    metric: u64,
+    table: u32,
+) -> Value {
+    json!({
+        "action":action,
+        "interface":interface,
+        "destination":destination,
+        "gateway":gateway,
+        "metric":metric,
+        "table":table
+    })
+}
+
+async fn assert_route_present(
+    family: u8,
+    table: u32,
+    destination: &str,
+    expected: bool,
+) -> Result<(), String> {
+    let family_flag = if family == 4 { "-4" } else { "-6" };
+    let output = Command::new("/usr/sbin/ip")
+        .args([
+            family_flag,
+            "-j",
+            "route",
+            "show",
+            "table",
+            &table.to_string(),
+        ])
+        .output()
+        .map_err(|error| format!("inspect IPv{family} routes: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "inspect IPv{family} routes failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let routes: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("parse IPv{family} routes: {error}"))?;
+    let present = routes.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|route| route.get("dst").and_then(Value::as_str) == Some(destination))
+    });
+    if present != expected {
+        return Err(format!(
+            "IPv{family} route {destination} expected present={expected}, got {present}"
+        ));
+    }
+    Ok(())
 }
 
 async fn assert_address_present(interface: &str, cidr: &str, expected: bool) -> Result<(), String> {
@@ -1463,6 +1706,11 @@ if gate:
         wait_release()
 
 result = subprocess.run(["/usr/sbin/ip", *args], stdin=subprocess.DEVNULL, capture_output=True)
+if len(args) >= 4 and args[0] == "-j" and "route" in args:
+    with open(os.path.join(base, "ip-command.log"), "a", encoding="utf-8") as log:
+        log.write("JSON=" + result.stdout.decode("utf-8", errors="replace") + "\n")
+        log.flush()
+        os.fsync(log.fileno())
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
 if result.returncode != 0:

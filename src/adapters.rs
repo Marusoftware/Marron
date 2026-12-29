@@ -24,6 +24,11 @@ use tokio::{process::Command, time::timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::static_route::{
+    StaticRoutePlan, StaticRouteSnapshot, classify_route_snapshot, inverse_route_intent,
+    static_route_argv,
+};
+
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_COMMAND_OUTPUT: usize = 2 * 1024 * 1024;
 
@@ -953,6 +958,40 @@ impl LinuxNativeAdapter {
                     if enabled { "1".into() } else { "0".into() },
                 ])
             }
+            "add_static_route" | "remove_static_route" => {
+                let plan = StaticRoutePlan::parse(&request.target)
+                    .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+                let command = plan
+                    .command()
+                    .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+                let family = if command.family == 4 { "-4" } else { "-6" };
+                let table = command.table.to_string();
+                let routes = self
+                    .ip_json(&["-j", family, "route", "show", "table", &table])
+                    .await?;
+                let state = classify_route_snapshot(&routes, &command, true);
+                match (command.action, state) {
+                    ("add_static_route", StaticRouteSnapshot::Absent)
+                    | ("remove_static_route", StaticRouteSnapshot::Present) => {
+                        Ok(static_route_argv(&command))
+                    }
+                    ("add_static_route", StaticRouteSnapshot::Present) => Err(AdapterError::new(
+                        "static_route_already_present",
+                        "the exact static route already exists in this table and metric",
+                        false,
+                    )),
+                    ("remove_static_route", StaticRouteSnapshot::Absent) => Err(AdapterError::new(
+                        "static_route_not_found",
+                        "Remove requires exactly one matching static route in the selected table and metric",
+                        false,
+                    )),
+                    _ => Err(AdapterError::new(
+                        "static_route_conflict",
+                        "another or ambiguous route uses the same destination, table, and metric",
+                        false,
+                    )),
+                }
+            }
             _ => Err(AdapterError::new(
                 "unsupported_configuration",
                 "Linux Native does not support the requested configuration action",
@@ -1090,6 +1129,10 @@ impl DeviceAdapter for LinuxNativeAdapter {
     async fn plan(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
         self.validate_target(request)?;
         let arguments = self.validated_operation(request).await?;
+        let runtime_only = matches!(
+            request.target.get("action").and_then(Value::as_str),
+            Some("add_static_route" | "remove_static_route")
+        );
         Ok(AdapterResult {
             data: json!({
                 "success": true,
@@ -1097,8 +1140,19 @@ impl DeviceAdapter for LinuxNativeAdapter {
                 "resource_id": request.resource_id,
                 "command_preview": arguments,
                 "requires_explicit_approval": true,
+                "configuration_persistence": if runtime_only {
+                    json!({
+                        "supported": false,
+                        "scope": "runtime_only",
+                        "backend": "iproute2",
+                        "persistent_configuration_changed": false,
+                        "warning": "This Plan changes the live kernel routing table only. It does not update Netplan, NetworkManager, systemd-networkd, or another persistent configuration source."
+                    })
+                } else {
+                    Value::Null
+                }
             }),
-            metadata: json!({"read_only": true}),
+            metadata: json!({"read_only": true, "configuration_persistence": if runtime_only { "runtime_only" } else { "not_applicable" }}),
         })
     }
 
@@ -1177,13 +1231,30 @@ impl DeviceAdapter for LinuxNativeAdapter {
 
     async fn verify(&self, request: &AdapterRequest) -> Result<AdapterResult, AdapterError> {
         self.validate_target(request)?;
-        let state = self
+        let mut state = self
             .collect_state(&CapabilitySet::new([
                 "discovery.interfaces",
                 "discovery.addresses",
+                "discovery.routes",
                 "discovery.vlans",
             ]))
             .await?;
+        if matches!(
+            request.target.get("action").and_then(Value::as_str),
+            Some("add_static_route" | "remove_static_route")
+        ) {
+            let plan = StaticRoutePlan::parse(&request.target)
+                .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+            let command = plan
+                .command()
+                .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+            let family = if command.family == 4 { "-4" } else { "-6" };
+            let table = command.table.to_string();
+            let routes = self
+                .ip_json(&["-j", family, "route", "show", "table", &table])
+                .await?;
+            state["routes"] = routes;
+        }
         let observed = normalize_linux_state(state);
         let data = verify_linux_desired_state(&request.target, &observed, request.resource_id)?;
         let matched = data
@@ -1204,7 +1275,27 @@ impl DeviceAdapter for LinuxNativeAdapter {
             "discovery.routes",
             "discovery.vlans",
         ]);
-        let snapshot = self.collect_state(&capabilities).await?;
+        let mut snapshot = self.collect_state(&capabilities).await?;
+        if matches!(
+            request.target.get("action").and_then(Value::as_str),
+            Some("add_static_route" | "remove_static_route")
+        ) {
+            let plan = StaticRoutePlan::parse(&request.target)
+                .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+            let command = plan
+                .command()
+                .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+            let family = if command.family == 4 { "-4" } else { "-6" };
+            let table = command.table.to_string();
+            snapshot["routes"] = self
+                .ip_json(&["-j", family, "route", "show", "table", &table])
+                .await?;
+            snapshot["static_route_snapshot"] = json!({
+                "family":command.family,
+                "table":command.table,
+                "scope":"single_table"
+            });
+        }
         Ok(AdapterResult {
             data: json!({"adapter": self.id(), "resource_id": request.resource_id, "state": snapshot}),
             metadata: json!({"backup_kind": "runtime-iproute2-snapshot", "created_at": chrono::Utc::now()}),
@@ -1615,6 +1706,11 @@ impl LinuxNativeAdapter {
             .ok_or_else(|| {
                 AdapterError::new("invalid_device_intent", "interface is required", false)
             })?;
+        if matches!(action, "add_static_route" | "remove_static_route") {
+            let plan = StaticRoutePlan::parse(target)
+                .map_err(|message| AdapterError::new("invalid_device_intent", message, false))?;
+            return Ok(plan.agent_intent());
+        }
         let field = match action {
             "set_mtu" => "mtu",
             "set_link_state" => "state",
@@ -1688,6 +1784,66 @@ impl LinuxNativeAdapter {
             .ok_or_else(|| {
                 AdapterError::new("invalid_device_intent", "interface is required", false)
             })?;
+        if matches!(action, "add_static_route" | "remove_static_route") {
+            let plan = StaticRoutePlan::parse(target)
+                .map_err(|message| AdapterError::new("invalid_device_intent", message, false))?;
+            let command = plan
+                .command()
+                .map_err(|message| AdapterError::new("invalid_device_intent", message, false))?;
+            let routes = backup.pointer("/state/routes").ok_or_else(|| {
+                AdapterError::new(
+                    "invalid_backup",
+                    "static route Rollback requires the saved route snapshot",
+                    false,
+                )
+            })?;
+            let snapshot = backup.pointer("/state/static_route_snapshot");
+            if snapshot
+                .and_then(|value| value.get("family"))
+                .and_then(Value::as_u64)
+                != Some(u64::from(command.family))
+                || snapshot
+                    .and_then(|value| value.get("table"))
+                    .and_then(Value::as_u64)
+                    != Some(u64::from(command.table))
+            {
+                return Err(AdapterError::new(
+                    "invalid_backup",
+                    "static route Rollback requires a Backup snapshot for the exact address family and routing table",
+                    false,
+                ));
+            }
+            match (
+                command.action,
+                classify_route_snapshot(routes, &command, true),
+            ) {
+                ("add_static_route", StaticRouteSnapshot::Absent)
+                | ("remove_static_route", StaticRouteSnapshot::Present) => {
+                    return Ok(inverse_route_intent(&command));
+                }
+                ("add_static_route", StaticRouteSnapshot::Present) => {
+                    return Err(AdapterError::new(
+                        "invalid_backup",
+                        "the static route existed before Add, so Rollback cannot safely remove it",
+                        false,
+                    ));
+                }
+                ("remove_static_route", StaticRouteSnapshot::Absent) => {
+                    return Err(AdapterError::new(
+                        "invalid_backup",
+                        "the removed static route was absent from the approved backup",
+                        false,
+                    ));
+                }
+                _ => {
+                    return Err(AdapterError::new(
+                        "ambiguous_backup",
+                        "the saved route snapshot contains a conflicting or ambiguous route",
+                        false,
+                    ));
+                }
+            }
+        }
         let interfaces = backup
             .pointer("/state/interfaces")
             .and_then(Value::as_array)
@@ -2322,6 +2478,46 @@ fn verify_linux_desired_state(
                 },
             )
         }
+        "add_static_route" | "remove_static_route" => {
+            let plan = StaticRoutePlan::parse(target)
+                .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+            let command = plan
+                .command()
+                .map_err(|message| AdapterError::new("invalid_static_route", message, false))?;
+            let state = classify_route_snapshot(
+                observed.get("routes").unwrap_or(&Value::Null),
+                &command,
+                true,
+            );
+            let expected_present = action == "add_static_route";
+            let matches = match state {
+                StaticRouteSnapshot::Present => expected_present,
+                StaticRouteSnapshot::Absent => !expected_present,
+                StaticRouteSnapshot::Conflict => false,
+            };
+            field = "routes".into();
+            (
+                json!({
+                    "destination":command.destination,
+                    "gateway":command.gateway,
+                    "interface":command.interface,
+                    "metric":command.metric,
+                    "table":command.table,
+                    "present":expected_present
+                }),
+                Some(json!({"state":format!("{state:?}")})),
+                matches,
+                if interface_state.is_none() {
+                    Some("the requested output interface does not exist")
+                } else if state == StaticRouteSnapshot::Conflict {
+                    Some("the observed route is conflicting or ambiguous")
+                } else if !matches {
+                    Some("the observed static route presence differs from the requested operation")
+                } else {
+                    None
+                },
+            )
+        }
         "add_bridge_vlan" | "remove_bridge_vlan" => {
             let vlan = target
                 .get("vlan_id")
@@ -2684,6 +2880,8 @@ fn supports_device_agent_rollback_action(action: Option<&str>) -> bool {
                 | "set_bridge_vlan_membership"
                 | "add_address"
                 | "remove_address"
+                | "add_static_route"
+                | "remove_static_route"
         )
     )
 }
@@ -5147,6 +5345,86 @@ esac
                 .as_str()
                 .unwrap()
                 .contains("dynamic")
+        );
+    }
+
+    #[test]
+    fn static_route_verify_and_backup_rollback_are_exact_and_fail_closed() {
+        let resource_id = Uuid::new_v4();
+        let add = json!({
+            "action":"add_static_route","interface":"eth0",
+            "destination":"2001:db8:10::/64","gateway":"2001:db8:ffff::1",
+            "metric":20,"table":254,"vrf_id":null,
+            "destination_prefix_id":Uuid::new_v4(),"gateway_prefix_id":Uuid::new_v4(),
+            "gateway_scope_interface":null
+        });
+        let route = json!({
+            "dst":"2001:db8:10::/64","gateway":"2001:db8:ffff::1",
+            "dev":"eth0","protocol":"static","metric":20,"table":254,"type":"unicast"
+        });
+        let observed = normalize_linux_state(json!({
+            "interfaces":[{"ifname":"eth0","ifindex":2,"flags":["UP"]}],
+            "routes":[route.clone()]
+        }));
+        assert_eq!(
+            verify_linux_desired_state(&add, &observed, resource_id).unwrap()["success"],
+            true
+        );
+        let mut remove = add.clone();
+        remove["action"] = json!("remove_static_route");
+        assert_eq!(
+            verify_linux_desired_state(&remove, &observed, resource_id).unwrap()["success"],
+            false
+        );
+        let absent = normalize_linux_state(json!({
+            "interfaces":[{"ifname":"eth0","ifindex":2,"flags":["UP"]}],"routes":[]
+        }));
+        assert_eq!(
+            verify_linux_desired_state(&remove, &absent, resource_id).unwrap()["success"],
+            true
+        );
+        assert_eq!(
+            verify_linux_desired_state(&add, &absent, resource_id).unwrap()["success"],
+            false
+        );
+
+        let route_snapshot = json!({"family":6,"table":254,"scope":"single_table"});
+        let add_backup = json!({"state":{"routes":[],"static_route_snapshot":route_snapshot}});
+        assert_eq!(
+            LinuxNativeAdapter::rollback_agent_intent(&add, &add_backup).unwrap()["action"],
+            "remove_static_route"
+        );
+        let remove_backup =
+            json!({"state":{"routes":[route.clone()],"static_route_snapshot":route_snapshot}});
+        assert_eq!(
+            LinuxNativeAdapter::rollback_agent_intent(&remove, &remove_backup).unwrap()["action"],
+            "add_static_route"
+        );
+        assert_eq!(
+            LinuxNativeAdapter::rollback_agent_intent(&add, &remove_backup)
+                .unwrap_err()
+                .code,
+            "invalid_backup"
+        );
+        let ambiguous = json!({"state":{"routes":[route.clone(),route],"static_route_snapshot":route_snapshot}});
+        assert_eq!(
+            LinuxNativeAdapter::rollback_agent_intent(&remove, &ambiguous)
+                .unwrap_err()
+                .code,
+            "ambiguous_backup"
+        );
+        assert_eq!(
+            LinuxNativeAdapter::rollback_agent_intent(&add, &json!({"state":{}}))
+                .unwrap_err()
+                .code,
+            "invalid_backup"
+        );
+        let wrong_table_backup = json!({"state":{"routes":[],"static_route_snapshot":{"family":6,"table":100,"scope":"single_table"}}});
+        assert_eq!(
+            LinuxNativeAdapter::rollback_agent_intent(&add, &wrong_table_backup)
+                .unwrap_err()
+                .code,
+            "invalid_backup"
         );
     }
 }

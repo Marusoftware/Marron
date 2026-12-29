@@ -30,6 +30,7 @@ use crate::{
         resource_reconciliation,
     },
     operations::adapter::*,
+    static_route::StaticRoutePlan,
 };
 
 const MAX_PLAN_RESOURCES: usize = 100;
@@ -516,6 +517,8 @@ pub async fn preview_plan(
     .await?;
     validate_bridge_vlan_inventory_binding(db, &details, &authorization_snapshot.targets, false)
         .await?;
+    validate_static_route_inventory_binding(db, &details, &authorization_snapshot.targets, false)
+        .await?;
     if !matches!(
         details.plan.status.as_str(),
         "draft"
@@ -661,6 +664,23 @@ pub async fn preview_plan(
     });
     let adapter_preview = serde_json::to_value(&adapter_plan)
         .map_err(|_| OperationsError::Invalid("could not serialize adapter preview"))?;
+    let configuration_persistence = if matches!(
+        details
+            .plan
+            .desired_state
+            .get("action")
+            .and_then(JsonValue::as_str),
+        Some("add_static_route" | "remove_static_route")
+    ) {
+        Some(json!({
+            "supported": false,
+            "scope": "runtime_only",
+            "backend": "iproute2",
+            "persistent_configuration_changed": false
+        }))
+    } else {
+        None
+    };
     let capabilities = json!({ "adapter_id": capability_report.adapter_id, "available": capability_report.capabilities });
     let validation = serde_json::to_value(&adapter_plan.validation)
         .map_err(|_| OperationsError::Invalid("could not serialize validation results"))?;
@@ -827,20 +847,33 @@ pub async fn preview_plan(
         ],
     )
     .await?;
+    let mut audit_metadata = json!({
+        "plan_id": plan_id,
+        "plan_digest": digest,
+        "preview_id": preview_id,
+        "preview_revision": preview_revision,
+        "expires_at": expiry.expires_at,
+        "risk_level": adapter_plan.risk_level,
+    });
+    let mut outbox_payload = json!({
+        "plan_id": plan_id,
+        "plan_digest": digest,
+        "preview_id": preview_id,
+        "preview_revision": preview_revision,
+        "expires_at": expiry.expires_at,
+        "approval_required": approval_required,
+    });
+    if let Some(configuration_persistence) = configuration_persistence {
+        audit_metadata["configuration_persistence"] = configuration_persistence.clone();
+        outbox_payload["configuration_persistence"] = configuration_persistence;
+    }
     auth::append_audit(
         &tx,
         tenant_id,
         Some(principal_id),
         details.resource_ids.first().copied(),
         "operations.plan_previewed",
-        json!({
-            "plan_id": plan_id,
-            "plan_digest": digest,
-            "preview_id": preview_id,
-            "preview_revision": preview_revision,
-            "expires_at": expiry.expires_at,
-            "risk_level": adapter_plan.risk_level,
-        }),
+        audit_metadata,
     )
     .await?;
     crate::jobs::append_outbox_event(
@@ -850,14 +883,7 @@ pub async fn preview_plan(
         "operations.plan_previewed",
         "operation_plan",
         plan_id,
-        json!({
-            "plan_id": plan_id,
-            "plan_digest": digest,
-            "preview_id": preview_id,
-            "preview_revision": preview_revision,
-            "expires_at": expiry.expires_at,
-            "approval_required": approval_required,
-        }),
+        outbox_payload,
     )
     .await
     .map_err(|_| OperationsError::Conflict("could not persist Preview Outbox event"))?;
@@ -1359,6 +1385,47 @@ struct InventoryBridgeVlanRecord {
 #[derive(FromQueryResult)]
 struct InventoryBridgeMemberRelation {
     id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryStaticRouteInterface {
+    id: Uuid,
+    resource_id: Uuid,
+    name: String,
+    vrf_id: Option<Uuid>,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryStaticRouteVrf {
+    table_id: Option<i64>,
+    vrf_domain_id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryStaticRoutePrefix {
+    prefix: String,
+    l2_domain_id: Option<Uuid>,
+    vrf_id: Option<Uuid>,
+    management_state: String,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryStaticRouteGatewayPrefix {
+    prefix: String,
+    l2_domain_id: Option<Uuid>,
+    vrf_id: Option<Uuid>,
+    management_state: String,
+    contains_gateway: bool,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryStaticRouteMembership {
+    member: bool,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryStaticRouteAssignment {
+    assigned: bool,
 }
 
 #[derive(FromQueryResult)]
@@ -2016,6 +2083,276 @@ async fn validate_bridge_vlan_inventory_binding(
         return Err(OperationsError::Conflict(
             "Bridge VLAN Inventory returned an invalid VLAN identity",
         ));
+    }
+    Ok(())
+}
+
+/// Bind static route changes to a same-Tenant, same-Resource Interface, its
+/// selected VRF / routing table, and managed IPAM Prefix records. The
+/// destination Prefix identifies the routed Network. A non-link-local
+/// gateway must be inside a managed connected Prefix attached to the output
+/// Interface's L2Domain. IPv6 link-local gateways are scoped to that exact
+/// output Interface.
+async fn validate_static_route_inventory_binding(
+    db: &impl ConnectionTrait,
+    details: &PlanDetails,
+    authorization_targets: &BTreeMap<Uuid, JsonValue>,
+    lock_rows: bool,
+) -> Result<(), OperationsError> {
+    let action = details
+        .plan
+        .desired_state
+        .get("action")
+        .and_then(JsonValue::as_str);
+    if !matches!(action, Some("add_static_route" | "remove_static_route")) {
+        return Ok(());
+    }
+    let plan = StaticRoutePlan::parse(&details.plan.desired_state).map_err(|_| {
+        OperationsError::Conflict("Static Route Plan does not match the typed schema")
+    })?;
+    let command = plan.command().map_err(|_| {
+        OperationsError::Conflict("Static Route Plan contains invalid route fields")
+    })?;
+    if details.resource_ids.len() != 1
+        || details.plan.adapter_id != "linux-native"
+        || details.plan.operation != "configure-interface"
+    {
+        return Err(OperationsError::Conflict(
+            "Static Route mutation requires one Linux Native Resource and one configure-interface Plan",
+        ));
+    }
+    let resource_id = details.resource_ids[0];
+    let authorized_interface = authorization_targets
+        .get(&resource_id)
+        .and_then(JsonValue::as_object)
+        .and_then(|target| target.get("interface"))
+        .and_then(JsonValue::as_str)
+        .ok_or(OperationsError::Conflict(
+            "Static Route mutation requires a Resource-scoped Interface Discovery Authorization",
+        ))?;
+    if authorized_interface != plan.interface {
+        return Err(OperationsError::Conflict(
+            "Static Route output Interface differs from its Discovery Authorization target",
+        ));
+    }
+
+    let interface_sql = if lock_rows {
+        "SELECT id,resource_id,name,vrf_id FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3 FOR SHARE"
+    } else {
+        "SELECT id,resource_id,name,vrf_id FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3"
+    };
+    let interface: InventoryStaticRouteInterface = fetch_one(
+        db,
+        interface_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            plan.interface.clone().into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Static Route output Interface is missing from this Resource's Inventory",
+    ))?;
+    if interface.id.is_nil()
+        || interface.resource_id != resource_id
+        || interface.name != plan.interface
+        || interface.vrf_id != plan.vrf_id
+    {
+        return Err(OperationsError::Conflict(
+            "Static Route Interface, Resource, and VRF binding does not match Inventory",
+        ));
+    }
+
+    let (expected_table, expected_ipam_vrf_id) = if let Some(vrf_id) = interface.vrf_id {
+        let vrf_sql = if lock_rows {
+            "SELECT table_id,vrf_domain_id FROM vrfs WHERE tenant_id=$1 AND resource_id=$2 AND id=$3 FOR SHARE"
+        } else {
+            "SELECT table_id,vrf_domain_id FROM vrfs WHERE tenant_id=$1 AND resource_id=$2 AND id=$3"
+        };
+        let vrf: InventoryStaticRouteVrf = fetch_one(
+            db,
+            vrf_sql,
+            vec![
+                details.plan.tenant_id.into(),
+                resource_id.into(),
+                vrf_id.into(),
+            ],
+        )
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "Static Route Interface VRF is missing from this Resource's Inventory",
+        ))?;
+        let table_id = vrf.table_id.filter(|table| {
+            *table > 0 && *table <= i64::from(u32::MAX) && !matches!(*table, 253..=255)
+        });
+        let table_id = table_id.ok_or(OperationsError::Conflict(
+            "Static Route VRF must have an explicit, non-reserved Linux routing table ID",
+        ))? as u32;
+        (table_id, Some(vrf.vrf_domain_id))
+    } else {
+        (254, None)
+    };
+    if command.table != expected_table {
+        return Err(OperationsError::Conflict(
+            "Static Route table must match the output Interface's VRF table, or main table 254 for the default VRF",
+        ));
+    }
+
+    let prefix_sql = if lock_rows {
+        "SELECT prefix::text AS prefix,l2_domain_id,vrf_id,management_state FROM ip_prefixes \
+         WHERE tenant_id=$1 AND id=$2 FOR SHARE"
+    } else {
+        "SELECT prefix::text AS prefix,l2_domain_id,vrf_id,management_state FROM ip_prefixes \
+         WHERE tenant_id=$1 AND id=$2"
+    };
+    let destination: InventoryStaticRoutePrefix = fetch_one(
+        db,
+        prefix_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            plan.destination_prefix_id.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Static Route destination Network Prefix is missing from this Tenant's IPAM",
+    ))?;
+    if destination.prefix != command.destination
+        || destination.l2_domain_id.is_none()
+        || destination.vrf_id != expected_ipam_vrf_id
+        || destination.management_state != "managed"
+    {
+        return Err(OperationsError::Conflict(
+            "Static Route destination must exactly match a managed IPAM Prefix in the output Interface's VRF",
+        ));
+    }
+
+    let gateway_is_link_local_v6 = command.family == 6
+        && command
+            .gateway
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.segments()[0] & 0xffc0 == 0xfe80);
+    if gateway_is_link_local_v6 {
+        if plan.gateway_prefix_id.is_some()
+            || plan.gateway_scope_interface.as_deref() != Some(plan.interface.as_str())
+        {
+            return Err(OperationsError::Conflict(
+                "IPv6 link-local Static Route gateways require the output Interface as scope and no global gateway Prefix",
+            ));
+        }
+    } else {
+        if plan.gateway_scope_interface.is_some() {
+            return Err(OperationsError::Conflict(
+                "gateway_scope_interface is only valid for an IPv6 link-local gateway",
+            ));
+        }
+        let gateway_prefix_id = plan.gateway_prefix_id.ok_or(OperationsError::Conflict(
+            "Static Route gateway must be backed by a managed connected IPAM Prefix",
+        ))?;
+        let gateway_sql = if lock_rows {
+            "SELECT prefix::text AS prefix,l2_domain_id,vrf_id,management_state, \
+                    ($3::inet <<= prefix) AS contains_gateway \
+             FROM ip_prefixes WHERE tenant_id=$1 AND id=$2 FOR SHARE"
+        } else {
+            "SELECT prefix::text AS prefix,l2_domain_id,vrf_id,management_state, \
+                    ($3::inet <<= prefix) AS contains_gateway \
+             FROM ip_prefixes WHERE tenant_id=$1 AND id=$2"
+        };
+        let gateway_prefix: InventoryStaticRouteGatewayPrefix = fetch_one(
+            db,
+            gateway_sql,
+            vec![
+                details.plan.tenant_id.into(),
+                gateway_prefix_id.into(),
+                command.gateway.clone().into(),
+            ],
+        )
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "Static Route gateway Network Prefix is missing from this Tenant's IPAM",
+        ))?;
+        let l2_domain_id = gateway_prefix
+            .l2_domain_id
+            .ok_or(OperationsError::Conflict(
+                "Static Route gateway Prefix must identify a connected L2Domain",
+            ))?;
+        if gateway_prefix.prefix.is_empty()
+            || !gateway_prefix.contains_gateway
+            || gateway_prefix.vrf_id != expected_ipam_vrf_id
+            || gateway_prefix.management_state != "managed"
+        {
+            return Err(OperationsError::Conflict(
+                "Static Route gateway must belong to a managed connected Prefix in the output Interface's VRF",
+            ));
+        }
+        let membership_sql = if lock_rows {
+            "SELECT true AS member FROM interface_l2_domain_memberships \
+             WHERE tenant_id=$1 AND interface_id=$2 AND l2_domain_id=$3 FOR SHARE"
+        } else {
+            "SELECT true AS member FROM interface_l2_domain_memberships \
+             WHERE tenant_id=$1 AND interface_id=$2 AND l2_domain_id=$3"
+        };
+        let membership: InventoryStaticRouteMembership = fetch_one(
+            db,
+            membership_sql,
+            vec![
+                details.plan.tenant_id.into(),
+                interface.id.into(),
+                l2_domain_id.into(),
+            ],
+        )
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "Static Route gateway L2Domain must be attached to the output Interface",
+        ))?;
+        if !membership.member {
+            return Err(OperationsError::Conflict(
+                "Static Route gateway L2Domain must be attached to the output Interface",
+            ));
+        }
+        let assignment_sql = if lock_rows {
+            "SELECT true AS assigned FROM ip_assignments assignment \
+             JOIN ip_addresses address ON address.tenant_id=assignment.tenant_id \
+                                      AND address.id=assignment.ip_address_id \
+             WHERE assignment.tenant_id=$1 AND assignment.interface_id=$2 \
+               AND assignment.l2_domain_id=$3 AND assignment.prefix_id=$4 \
+               AND assignment.vrf_id IS NOT DISTINCT FROM $5::uuid \
+               AND assignment.management_state='managed' \
+               AND address.management_state='managed' AND address.address_type='unicast' \
+             FOR SHARE OF assignment,address"
+        } else {
+            "SELECT true AS assigned FROM ip_assignments assignment \
+             JOIN ip_addresses address ON address.tenant_id=assignment.tenant_id \
+                                      AND address.id=assignment.ip_address_id \
+             WHERE assignment.tenant_id=$1 AND assignment.interface_id=$2 \
+               AND assignment.l2_domain_id=$3 AND assignment.prefix_id=$4 \
+               AND assignment.vrf_id IS NOT DISTINCT FROM $5::uuid \
+               AND assignment.management_state='managed' \
+               AND address.management_state='managed' AND address.address_type='unicast'"
+        };
+        let assignment: InventoryStaticRouteAssignment = fetch_one(
+            db,
+            assignment_sql,
+            vec![
+                details.plan.tenant_id.into(),
+                interface.id.into(),
+                l2_domain_id.into(),
+                gateway_prefix_id.into(),
+                expected_ipam_vrf_id.into(),
+            ],
+        )
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "Static Route gateway requires a managed unicast IP assignment from its Prefix on the output Interface",
+        ))?;
+        if !assignment.assigned {
+            return Err(OperationsError::Conflict(
+                "Static Route gateway Prefix is not assigned to the output Interface",
+            ));
+        }
     }
     Ok(())
 }
@@ -4018,6 +4355,13 @@ async fn start_job_run(
             true,
         )
         .await?;
+        validate_static_route_inventory_binding(
+            &tx,
+            &details,
+            &authorization_snapshot.targets,
+            true,
+        )
+        .await?;
     }
     let reconciliation_job_binding_valid =
         if phase == "apply" && details.plan.reconciliation_id.is_some() {
@@ -4777,6 +5121,13 @@ async fn mark_external_start(
             true,
         )
         .await?;
+        validate_static_route_inventory_binding(
+            &tx,
+            &current_details,
+            &authorization_snapshot.targets,
+            true,
+        )
+        .await?;
     }
     let updated = execute(
         &tx,
@@ -4995,6 +5346,12 @@ fn device_agent_intent_for_phase(
     intent.insert("interface".into(), json!(interface));
 
     if phase == "apply" {
+        if matches!(action, "add_static_route" | "remove_static_route") {
+            let plan = StaticRoutePlan::parse(target).map_err(|_| {
+                OperationsError::Conflict("Static Route Apply Plan does not match the typed schema")
+            })?;
+            return Ok(plan.agent_intent());
+        }
         if action == "set_bridge_vlan_membership" {
             for field in ["bridge_interface", "vlan_id", "present", "tagged", "pvid"] {
                 let value = target.get(field).cloned().ok_or(OperationsError::Conflict(
@@ -5028,6 +5385,24 @@ fn device_agent_intent_for_phase(
             }
         }
         return Ok(JsonValue::Object(intent));
+    }
+
+    if matches!(action, "add_static_route" | "remove_static_route") {
+        let backups = request
+            .backup_payloads
+            .as_ref()
+            .and_then(JsonValue::as_object)
+            .ok_or(OperationsError::Conflict(
+                "Static Route Rollback requires the stored Backup payload set",
+            ))?;
+        let backup = backups
+            .get(&resource_id.to_string())
+            .ok_or(OperationsError::Conflict(
+                "Static Route Rollback Backup is missing for the Resource",
+            ))?;
+        return crate::adapters::LinuxNativeAdapter::rollback_agent_intent(target, backup).map_err(
+            |_| OperationsError::Conflict("Static Route Rollback Backup is unsafe or incomplete"),
+        );
     }
 
     if matches!(action, "add_address" | "remove_address") {

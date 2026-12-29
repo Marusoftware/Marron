@@ -45,6 +45,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::static_route::{
+    StaticRouteSnapshot, classify_route_snapshot, static_route_argv, validate_agent_intent,
+};
+
 const SCHEMA_VERSION: i64 = 1;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESULT_SUMMARY_BYTES: usize = 512;
@@ -2048,6 +2052,15 @@ impl DeviceAgent {
             "remove_address" => &["action", "interface", "address"],
             "add_bridge_vlan" | "remove_bridge_vlan" => &["action", "interface", "vlan_id"],
             "set_bridge_vlan_filtering" => &["action", "interface", "enabled"],
+            "add_static_route" | "remove_static_route" => &[
+                "action",
+                "interface",
+                "destination",
+                "gateway",
+                "metric",
+                "table",
+                "gateway_scope_interface",
+            ],
             "set_bridge_vlan_membership" => &[
                 "action",
                 "interface",
@@ -2073,6 +2086,14 @@ impl DeviceAgent {
             "remove_address" => &["action", "interface", "address"],
             "add_bridge_vlan" | "remove_bridge_vlan" => &["action", "interface", "vlan_id"],
             "set_bridge_vlan_filtering" => &["action", "interface", "enabled"],
+            "add_static_route" | "remove_static_route" => &[
+                "action",
+                "interface",
+                "destination",
+                "gateway",
+                "metric",
+                "table",
+            ],
             "set_bridge_vlan_membership" => &[
                 "action",
                 "interface",
@@ -2121,6 +2142,11 @@ impl DeviceAgent {
                         "state must be up or down",
                     ));
                 }
+            }
+            "add_static_route" | "remove_static_route" => {
+                validate_agent_intent(intent).map_err(|message| {
+                    AgentError::new(StatusCode::BAD_REQUEST, "invalid_static_route", message)
+                })?;
             }
             "add_address" | "remove_address" => {
                 let cidr = validate_ip_cidr(object.get("address"))?;
@@ -2322,6 +2348,9 @@ impl DeviceAgent {
             self.validate_address_mutation_precondition(intent, interface)
                 .await?;
         }
+        if matches!(action, "add_static_route" | "remove_static_route") {
+            self.validate_static_route_precondition(intent).await?;
+        }
         let args = match action {
             "set_mtu" => vec![
                 "ip".into(),
@@ -2361,6 +2390,12 @@ impl DeviceAgent {
                     command.extend(["label".into(), label.into()]);
                 }
                 command
+            }
+            "add_static_route" | "remove_static_route" => {
+                let route = validate_agent_intent(intent).map_err(|message| {
+                    AgentError::new(StatusCode::BAD_REQUEST, "invalid_static_route", message)
+                })?;
+                static_route_argv(&route)
             }
             "add_bridge_vlan" | "remove_bridge_vlan" => {
                 let vlan_action = if action == "add_bridge_vlan" {
@@ -2515,6 +2550,57 @@ impl DeviceAgent {
             commands.push(previous_pvid_command);
         }
         Ok(commands)
+    }
+
+    async fn validate_static_route_precondition(&self, intent: &Value) -> AgentResult<()> {
+        let route = validate_agent_intent(intent).map_err(|message| {
+            AgentError::new(StatusCode::BAD_REQUEST, "invalid_static_route", message)
+        })?;
+        let links = self
+            .read_json(
+                &self.config.ip_binary,
+                &["-j", "-d", "link", "show", "dev", &route.interface],
+            )
+            .await?;
+        let selected = links.as_array().filter(|items| {
+            items.len() == 1
+                && items[0].get("ifname").and_then(Value::as_str) == Some(route.interface.as_str())
+        });
+        if selected.is_none() {
+            return Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "static_route_interface_unavailable",
+                "the selected output Interface must exist exactly once on the enrolled Resource",
+            ));
+        }
+        let family = if route.family == 4 { "-4" } else { "-6" };
+        let table = route.table.to_string();
+        let routes = self
+            .read_json(
+                &self.config.ip_binary,
+                &["-j", family, "route", "show", "table", &table],
+            )
+            .await?;
+        let state = classify_route_snapshot(&routes, &route, true);
+        match (route.action, state) {
+            ("add_static_route", StaticRouteSnapshot::Absent)
+            | ("remove_static_route", StaticRouteSnapshot::Present) => Ok(()),
+            ("add_static_route", StaticRouteSnapshot::Present) => Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "static_route_already_present",
+                "the exact static route already exists in this table and metric",
+            )),
+            ("remove_static_route", StaticRouteSnapshot::Absent) => Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "static_route_not_found",
+                "Remove requires exactly one matching static route in the selected table and metric",
+            )),
+            _ => Err(AgentError::new(
+                StatusCode::CONFLICT,
+                "static_route_conflict",
+                "another or ambiguous route uses the same destination, table, and metric",
+            )),
+        }
     }
 
     async fn validate_address_mutation_precondition(

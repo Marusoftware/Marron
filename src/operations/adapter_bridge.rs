@@ -505,6 +505,9 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
             Some("set_bridge_vlan_filtering" | "set_bridge_vlan_membership" | "remove_address") => {
                 true
             }
+            // Route changes can replace a path used by the Core or operators.
+            // Require critical risk approval for every Static Route change.
+            Some("add_static_route" | "remove_static_route") => true,
             _ => false,
         };
         let mut steps = Vec::with_capacity(request.resource_ids.len());
@@ -904,6 +907,23 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
                             index + 1,
                             json!({"resource_id": resource_id, "data": result.data, "metadata": result.metadata}),
                         ));
+                    } else if matches!(
+                        request
+                            .plan
+                            .desired_state
+                            .get("action")
+                            .and_then(Value::as_str),
+                        Some("add_static_route" | "remove_static_route")
+                    ) {
+                        // Distinguish a successful read which observed a
+                        // mismatching route from a failed read. Static Route
+                        // compensation is allowed only for this explicit marker.
+                        steps.push(AdapterStepResult {
+                            ordinal: (index + 1) as u32,
+                            status: "failed".into(),
+                            result: json!({"verification":"mismatch"}),
+                            error: None,
+                        });
                     } else {
                         steps.push(Self::failed_step(
                             index + 1,
