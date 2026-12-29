@@ -6,6 +6,7 @@ This directory contains internal architecture, contract, and implementation-stat
 - [Plugin System Design](./plugin-system.md) — Plugin / Extension boundaries, Tenant activation, OCI distribution, runtime direction, implementation status, and open questions.
 - [IPAM Provider and External Synchronization](./design/ipam-provider.md) — Tenant-scoped Provider selection, external synchronization, conflict handling, and migration questions.
 - [Core HA and Jam P2P](./design/core-ha-and-jam-p2p.md) — future HA and Jam architecture.
+- [Linux Network Configuration Backends](./design/linux-network-configuration-backends.md) — per-Interface management detection, runtime / persistent semantics, backend capabilities, and safe Apply / Verify / Rollback.
 - [Phase 3.3 Desired State Reconciliation Plan](./design/phase3-3-desired-state-reconciliation-plan.md) — proposed next phase, implementation scope, dependencies, acceptance criteria, and D.2-D release-gate work split.
 - [Phase 3.2-D.1 Production Job Handler](./design/phase3-2-d1-production-job-handler.md) — the first registered Core Job handler, its safety boundary, and deferred operation types.
 - [Phase 3.2-D.2 Job / Operations Mutation Integration](./design/phase3-2-d2-job-operations-mutation.md) — Resource ownership options, atomic handoff requirements, approval / Policy contract, crash recovery, and the implementation sequence for mutating Job Handlers.
