@@ -789,6 +789,133 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
 
     println!("PASS: two independent Resources retain separate outcomes during a partial failure");
 
+    run_netns_ip(&[
+        "link",
+        "add",
+        "marronbr0",
+        "type",
+        "bridge",
+        "vlan_filtering",
+        "0",
+    ])
+    .await?;
+    run_netns_ip(&["link", "set", "marronbr0", "up"]).await?;
+    run_netns_ip(&["link", "set", "marron0", "master", "marronbr0"]).await?;
+    let bridge_scope_bypass = command_for_intent(
+        &spec_b,
+        100,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron1","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":true,"pvid":false}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    expect_error(
+        device_agent::submit_device_command(&spec_b.client, bridge_scope_bypass).await,
+        "bridge_interface_out_of_scope",
+        "Bridge VLAN mutation outside the Agent enrollment's Bridge scope",
+    )?;
+
+    let filtering = command_for_intent(
+        &spec_a,
+        100,
+        json!({"action":"set_bridge_vlan_filtering","interface":"marronbr0","enabled":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let filtering_id = filtering.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, filtering).await?,
+        filtering_id,
+        "enable Bridge VLAN filtering",
+    )?;
+    assert_vlan_membership("marron0", 1, Some((false, true))).await?;
+
+    let tagged = command_for_intent(
+        &spec_a,
+        101,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":true,"pvid":false}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let tagged_id = tagged.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, tagged).await?,
+        tagged_id,
+        "add tagged Bridge VLAN membership",
+    )?;
+    assert_vlan_membership("marron0", 20, Some((true, false))).await?;
+
+    let pvid_change = command_for_intent(
+        &spec_a,
+        102,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":false,"pvid":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let pvid_change_id = pvid_change.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, pvid_change).await?,
+        pvid_change_id,
+        "change Bridge VLAN membership to untagged PVID",
+    )?;
+    assert_vlan_membership("marron0", 20, Some((false, true))).await?;
+    assert_vlan_membership("marron0", 1, Some((false, false))).await?;
+
+    let restore_tagged = command_for_intent(
+        &spec_a,
+        103,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":true,"pvid":false,"previous_pvid_vlan_id":1}),
+        Uuid::new_v4(),
+        "rollback",
+        Some(pvid_change_id),
+    );
+    let restore_tagged_id = restore_tagged.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, restore_tagged).await?,
+        restore_tagged_id,
+        "compensating Bridge VLAN tagged-state Rollback",
+    )?;
+    assert_vlan_membership("marron0", 20, Some((true, false))).await?;
+    assert_vlan_membership("marron0", 1, Some((false, true))).await?;
+
+    let add_temporary_pvid = command_for_intent(
+        &spec_a,
+        104,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":300,"present":true,"tagged":false,"pvid":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let add_temporary_pvid_id = add_temporary_pvid.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, add_temporary_pvid).await?,
+        add_temporary_pvid_id,
+        "add temporary PVID for removal Rollback",
+    )?;
+    let remove_temporary_pvid = command_for_intent(
+        &spec_a,
+        105,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron0","bridge_interface":"marronbr0","vlan_id":300,"present":false,"tagged":true,"pvid":false,"previous_pvid_vlan_id":1}),
+        Uuid::new_v4(),
+        "rollback",
+        Some(add_temporary_pvid_id),
+    );
+    let remove_temporary_pvid_id = remove_temporary_pvid.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_a.client, remove_temporary_pvid).await?,
+        remove_temporary_pvid_id,
+        "compensating Bridge VLAN membership removal Rollback",
+    )?;
+    assert_vlan_membership("marron0", 300, None).await?;
+    assert_vlan_membership("marron0", 20, Some((true, false))).await?;
+    assert_vlan_membership("marron0", 1, Some((false, true))).await?;
+    println!(
+        "PASS: Bridge VLAN filtering, tagged / untagged PVID changes, and fenced compensating Rollback"
+    );
+
     agent_a.stop()?;
     agent_b.stop()?;
     println!("All Disposable Network Namespace Device Agent checks passed.");
@@ -834,7 +961,11 @@ fn create_agent_spec(
         database_path,
         socket_path,
         shared_key_file: key_path,
-        allowed_interfaces: vec![interface.to_owned()],
+        allowed_interfaces: if interface == "marron0" {
+            vec![interface.to_owned(), "marronbr0".to_owned()]
+        } else {
+            vec![interface.to_owned()]
+        },
         ip_binary: wrapper.to_path_buf(),
         bridge_binary: PathBuf::from("/usr/sbin/bridge"),
     };
@@ -874,6 +1005,17 @@ fn command_with_ids(
         "interface": spec.interface,
         "mtu": mtu,
     });
+    command_for_intent(spec, generation, intent, operation_id, "apply", None)
+}
+
+fn command_for_intent(
+    spec: &AgentSpec,
+    generation: i64,
+    intent: Value,
+    operation_id: Uuid,
+    phase: &str,
+    compensates_operation_id: Option<Uuid>,
+) -> DeviceCommandRequest {
     let intent_digest = digest_hex(&serde_json::to_vec(&intent).expect("serialize intent"));
     let issued_at = Utc::now();
     DeviceCommandRequest {
@@ -885,7 +1027,7 @@ fn command_with_ids(
             device_epoch: spec.client.device_epoch,
             operation_run_id: Uuid::new_v4(),
             operation_id,
-            phase: "apply".into(),
+            phase: phase.into(),
             step_id: Uuid::new_v4(),
             ownership_generation: generation,
             plan_digest: digest_hex(
@@ -895,7 +1037,7 @@ fn command_with_ids(
             actor_principal_id: Uuid::new_v4(),
             issued_at,
             expires_at: issued_at + chrono::Duration::minutes(5),
-            compensates_operation_id: None,
+            compensates_operation_id,
             retries_operation_id: None,
             request_signature: String::new(),
         },
@@ -1094,6 +1236,74 @@ async fn assert_mtu(interface: &str, expected: u64) -> Result<(), String> {
         .ok_or_else(|| format!("{interface} MTU is missing from iproute2 JSON"))?;
     if actual != expected {
         return Err(format!("{interface} MTU expected {expected}, got {actual}"));
+    }
+    Ok(())
+}
+
+async fn run_netns_ip(arguments: &[&str]) -> Result<(), String> {
+    let output = Command::new("/usr/sbin/ip")
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("run disposable-namespace ip command: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "disposable-namespace ip command failed: {}: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn assert_vlan_membership(
+    interface: &str,
+    vlan_id: u64,
+    expected: Option<(bool, bool)>,
+) -> Result<(), String> {
+    let output = Command::new("/usr/sbin/bridge")
+        .args(["-j", "vlan", "show", "dev", interface])
+        .output()
+        .map_err(|error| format!("inspect {interface} VLANs: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not inspect VLANs on disposable interface {interface}"
+        ));
+    }
+    let rows: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("parse {interface} VLAN state: {error}"))?;
+    let found = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("ifname").and_then(Value::as_str) == Some(interface))
+        .flat_map(|row| {
+            row.get("vlans")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .find(|entry| {
+            entry
+                .get("vlan")
+                .or_else(|| entry.get("vlan_id"))
+                .and_then(Value::as_u64)
+                == Some(vlan_id)
+        });
+    let actual = found.map(|entry| {
+        let flags = entry.get("flags").and_then(Value::as_array);
+        let tagged = !flags.is_some_and(|flags| {
+            flags
+                .iter()
+                .any(|flag| flag.as_str() == Some("Egress Untagged"))
+        });
+        let pvid =
+            flags.is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("PVID")));
+        (tagged, pvid)
+    });
+    if actual != expected {
+        return Err(format!(
+            "{interface} VLAN {vlan_id} expected {expected:?}, got {actual:?}"
+        ));
     }
     Ok(())
 }

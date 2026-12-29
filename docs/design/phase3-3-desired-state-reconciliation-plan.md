@@ -1,21 +1,22 @@
 # Phase 3.3 — Desired State Reconciliation Foundation
 
-**Status:** Phase 3.3-A through Phase 3.3-E are merged. Phase 3.3-F (fresh Observation and convergence) was delivered as part of Phase 3.3-E and its post-Apply recovery follow-up. Phase 3.3-G implementation and focused verification are complete on a dedicated branch. Phase 3.3-H remains.
+**Status:** Phase 3.3-A through F are merged. Phase 3.3-G implementation and focused verification are complete on its dedicated branch, while Phase 3.3-H acceptance verification remains. Phase 3.3-I Bridge VLAN mutation is under review in PR #29. Phase 3.3-J Link State mutation is implemented in PR #25 as a separate typed WorkPlan Job Handler. Phase 3.3-K IPv4 / IPv6 interface address mutation was merged through PR #28.
 **Prepared:** 2026-12-21
-**Current implementation branch:** `codex/phase3-3-g-reconciliation-ui` (dedicated worktree based on verified `origin/main`)
-**Current verified base:** `a938b5e7c273c6176b281e699dc7e16406d82380` (2026-12-24)
-**Merged increments:** PR #16 (A), #17 and #18 (B and recovery coverage), #19 (C), #21 (D), and #22 (E, including F).
-**Updated:** 2026-12-24
+**Latest verified `origin/main`:** `4289f1be46205a180ab4b9777a274476ac20851d` (PR #28 merge, 2026-12-29).
+**Merged increments:** PR #16 (A), #17 and #18 (B and recovery coverage), #19 (C), #21 (D), #22 (E and F), and #28 (K).
+**Open implementation branches:** PR #25 (`codex/phase3-3-j-link-state-mutation`) for Phase 3.3-J and PR #29 (`codex/phase3-3-i-bridge-vlan-mutation-resume`) for Phase 3.3-I.
+**Updated:** 2026-12-29
 **Scope:** Internal engineering plan for a bounded, human-approved reconciliation workflow. This is not a release commitment and does not change any production mutation gate.
 
 ## 1. Repository status and evidence boundary
 
-The initial repository review was performed on 2026-12-21. PRs #16 through #18 merged the Phase 3.3-A/B foundations and recovery coverage. PR #19 merged Phase 3.3-C, PR #21 merged Phase 3.3-D, and PR #22 merged Phase 3.3-E plus the post-Apply read-back / convergence work. Phase 3.3-G starts from `origin/main` commit `a938b5e7c273c6176b281e699dc7e16406d82380`, fetched immediately before implementation.
+The initial repository review was performed on 2026-12-21. PRs #16 through #18 merged the Phase 3.3-A/B foundations and recovery coverage. PR #19 merged Phase 3.3-C, PR #21 merged Phase 3.3-D, and PR #22 merged Phase 3.3-E plus the post-Apply read-back / convergence work. Phase 3.3-G starts from `a938b5e7c273c6176b281e699dc7e16406d82380`. The latest `main` is `4289f1be46205a180ab4b9777a274476ac20851d`, which includes Phase 3.3-K from PR #28. Phase 3.3-I and J remain open follow-up increments in PRs #29 and #25 respectively.
 
 | Item | Observed state |
 |---|---|
-| `main` | `a938b5e7c273c6176b281e699dc7e16406d82380`, fetched on 2026-12-24. It includes Phase 3.3-A through E and the F read-back / convergence implementation. |
-| Implementation branch | `codex/phase3-3-g-reconciliation-ui`, based on the verified `origin/main` commit `a938b5e7c273c6176b281e699dc7e16406d82380`. |
+| `main` | `4289f1be46205a180ab4b9777a274476ac20851d`, fetched on 2026-12-29. It includes Phase 3.3-A through F and Phase 3.3-K interface address mutation. |
+| Current follow-ups | PR #25 contains Phase 3.3-J Link State mutation. PR #29 contains Phase 3.3-I Bridge VLAN mutation. |
+| Phase 3.3-G implementation branch | `codex/phase3-3-g-reconciliation-ui`, based on `a938b5e7c273c6176b281e699dc7e16406d82380`. |
 | PR #14 | Merged into `main` by merge commit `37b4ff6`. Phase 3.3-A / B preserve its Handler and Device Agent contracts and do not enable mutation. |
 | PR #16 | Merged into `main` by merge commit `bbdcdd41dba6d3be739b06a1387cd1394c31d6b4` before B work began. |
 | PR #17 | Phase 3.3-B merged into `main` by merge commit `3c16aeb6bb6dfba35321461793c4c24518c7f646`. |
@@ -27,6 +28,9 @@ The initial repository review was performed on 2026-12-21. PRs #16 through #18 m
 | Phase 3.3-F | Fresh post-Apply Observation / Snapshot, durable read-back lease, and evidence-based convergence are integrated into Phase 3.3-E. There is no separate F implementation branch or additional mutation path. |
 | Phase 3.3-G | Tenant-scoped read APIs, the Reconciliation UI, evidence and lifecycle projections, and Audit / Outbox / Consumer Receipt inspection are implemented on `codex/phase3-3-g-reconciliation-ui`. Rust, frontend, Clippy, and focused disposable-PostgreSQL verification pass. Publication is pending. |
 | Phase 3.3-H | End-to-end, multi-Core, Agent namespace, and recovery acceptance verification remains planned. |
+| Phase 3.3-I | Linux Bridge VLAN filtering and membership mutation is under review in PR #29. |
+| Phase 3.3-J | Typed Linux interface Link State mutation is implemented in PR #25. PostgreSQL / real-Agent end-to-end Handler coverage remains incomplete. |
+| Phase 3.3-K | IPv4 / IPv6 interface address mutation was merged through PR #28. |
 | `docs/README.md` | Already contains a link to this plan. The link is retained. |
 
 The original Phase 3.3-B implementation branch was based on the verified PR #16 merge. Its runtime implementation is now in `main` through PR #17. Later increments that depend on PR #14 must preserve the merged Handler and Device Agent contracts and revalidate their compatibility with subsequent migrations.
@@ -457,7 +461,15 @@ The following contract is implemented in PR #22 and remains a regression boundar
 
 The E Task binding and F verification worker provide the Reconciliation-specific fencing and persisted post-Apply Observation above the earlier PR #14 Handler / Agent contract. This document records the merged implementation and does not propose changing PR #14 history.
 
-## 9. Production Mutation Release Gate remains separate
+## 9. Typed Link State WorkPlan mutation follow-up
+
+The separate [Phase 3.3-J Link State Mutation design](./phase3-3-j-link-state-mutation.md) records the typed `resource.interface.link_state.set` WorkPlan Job Handler implemented against the existing Operations / Linux Native Adapter / Device Agent path. It requires an exact Discovery Authorization interface target, one Resource, an approved Plan Digest and Preview, human Approval, a captured Observed State that differs from Desired State, and the existing Job Resource ownership and fencing.
+
+DOWN Plans are critical-risk and carry the existing management-connection warning. The Agent's local protected Unix socket remains available when interface link state changes, but remote operator connectivity may still be lost.
+
+Phase 3.3-J does not add Link State to the Reconciliation Drift mapping or the post-Apply read-back / convergence worker. Reconciliation still supports the MTU path described in this document. Bridge, VLAN, and IP Address mutation are also outside this increment. Both existing production mutation flags remain default-off.
+
+## 10. Production Mutation Release Gate remains separate
 
 The production Mutation Release Gate remains **Blocked** regardless of Phase 3.3 implementation progress or PR #14 merge status.
 
@@ -470,7 +482,7 @@ Phase 3.3 must not enable either setting in production, change their defaults, o
 
 The D.2-D Release Gate work remains an independent workstream. Outstanding Agent ledger recovery procedures, remaining interruption boundaries, Operations / Maintenance recovery cases, sustained infrastructure stress, backup / restore evidence, external-writer threat model, and explicit scope decisions remain governed by the D.2 release verification records. Phase 3.3 must consume the safety guarantees already implemented and must not relax them to make integration easier.
 
-## 10. Phase 3.3 completion criteria
+## 11. Phase 3.3 completion criteria
 
 Phase 3.3 is complete when all of the following have passing implementation and test evidence:
 
@@ -489,7 +501,7 @@ Phase 3.3 is complete when all of the following have passing implementation and 
 13. Migration Up / Down / re-Up, service / API tests, multi-Core request races, process-stop tests, and isolated real-Agent namespace tests pass without using production infrastructure.
 14. The production Mutation Release Gate remains Blocked and both production mutation settings remain default-off.
 
-## 11. Deferred roadmap
+## 12. Deferred roadmap
 
 After the initial single-Resource MTU workflow is stable, consider the following work in separate design and release decisions:
 
@@ -503,10 +515,12 @@ After the initial single-Resource MTU workflow is stable, consider the following
 
 None of these items is part of the initial Phase 3.3 implementation scope.
 
-## 12. References
+## 13. References
 
 - [Phase 3.3-C Typed MTU Operations Plan Mapping](./phase3-3-c-typed-mtu-plan.md)
 - [Phase 3.3-D Preview, Digest, Approval, and Invalidation](./phase3-3-d-preview-approval.md)
+- [Phase 3.3-E WorkPlan / Job / MTU Handler Integration](./phase3-3-e-workplan-job-mtu-integration.md)
+- [Phase 3.3-J Typed Link State Mutation](./phase3-3-j-link-state-mutation.md)
 - [Phase 3.1 Job / Worker / Event Foundation](./phase3-execution-foundation.md)
 - [Phase 3.2 WorkPlan / Maintenance / Protection Design](./phase3-workplan-maintenance.md)
 - [Phase 3.2-D.2-D First Mutating Job Handler](./phase3-2-d2-d-first-mutating-job-handler.md)

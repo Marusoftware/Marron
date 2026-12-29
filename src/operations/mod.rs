@@ -514,6 +514,8 @@ pub async fn preview_plan(
         &authorization_ids,
     )
     .await?;
+    validate_bridge_vlan_inventory_binding(db, &details, &authorization_snapshot.targets, false)
+        .await?;
     if !matches!(
         details.plan.status.as_str(),
         "draft"
@@ -1341,6 +1343,25 @@ struct InventoryMtuInterface {
 }
 
 #[derive(FromQueryResult)]
+struct InventoryBridgeVlanInterface {
+    id: Uuid,
+    resource_id: Uuid,
+    name: String,
+    interface_type: String,
+    vlan_filtering: bool,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryBridgeVlanRecord {
+    id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct InventoryBridgeMemberRelation {
+    id: Uuid,
+}
+
+#[derive(FromQueryResult)]
 struct PrincipalAuthority {
     kind: String,
     is_system_admin: bool,
@@ -1785,6 +1806,228 @@ pub(crate) async fn validate_reconciliation_mtu_evidence(
         }
     }
     Ok(())
+}
+
+/// Bind Bridge VLAN mutations to the same-Tenant, same-Resource network
+/// inventory before Preview and again at the external Apply boundary. The
+/// Adapter / Device Agent still re-check live Linux state; this check proves
+/// that the typed intent names the modeled Bridge, member Port, and scoped
+/// VLAN rather than an arbitrary interface tuple.
+async fn validate_bridge_vlan_inventory_binding(
+    db: &impl ConnectionTrait,
+    details: &PlanDetails,
+    authorization_targets: &BTreeMap<Uuid, JsonValue>,
+    lock_rows: bool,
+) -> Result<(), OperationsError> {
+    let target = &details.plan.desired_state;
+    let action = target.get("action").and_then(JsonValue::as_str);
+    if !matches!(
+        action,
+        Some("set_bridge_vlan_filtering" | "set_bridge_vlan_membership")
+    ) {
+        return Ok(());
+    }
+    if details.resource_ids.len() != 1 {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN mutation requires exactly one Resource",
+        ));
+    }
+    let resource_id = details.resource_ids[0];
+    let interface_name = target
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        .filter(|value| valid_interface_name(value))
+        .ok_or(OperationsError::Conflict(
+            "Bridge VLAN mutation requires a valid interface",
+        ))?;
+    let authorized_target = authorization_targets
+        .get(&resource_id)
+        .and_then(JsonValue::as_object)
+        .ok_or(OperationsError::Conflict(
+            "Bridge VLAN mutation has no Resource-scoped Discovery Authorization target",
+        ))?;
+    if authorized_target
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        != Some(interface_name)
+    {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN interface must match the Resource-scoped Discovery Authorization interface",
+        ));
+    }
+
+    let interface_sql = if lock_rows {
+        "SELECT id,resource_id,name,interface_type,vlan_filtering FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3 FOR SHARE"
+    } else {
+        "SELECT id,resource_id,name,interface_type,vlan_filtering FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3"
+    };
+    let selected_interface: InventoryBridgeVlanInterface = fetch_one(
+        db,
+        interface_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            interface_name.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Bridge VLAN mutation interface is missing from this Resource's Inventory",
+    ))?;
+    if selected_interface.resource_id != resource_id || selected_interface.name != interface_name {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN mutation interface does not match the selected Resource",
+        ));
+    }
+    if action == Some("set_bridge_vlan_filtering") {
+        if selected_interface.interface_type != "bridge" {
+            return Err(OperationsError::Conflict(
+                "Bridge VLAN filtering mutation requires an Inventory Bridge interface",
+            ));
+        }
+        return Ok(());
+    }
+
+    let port_name = interface_name;
+    let bridge_name = target
+        .get("bridge_interface")
+        .and_then(JsonValue::as_str)
+        .filter(|value| valid_interface_name(value) && *value != port_name)
+        .ok_or(OperationsError::Conflict(
+            "Bridge VLAN membership mutation requires a different valid Bridge interface",
+        ))?;
+    let vlan_id = target
+        .get("vlan_id")
+        .and_then(JsonValue::as_u64)
+        .filter(|value| (1..=4094).contains(value))
+        .ok_or(OperationsError::Conflict(
+            "Bridge VLAN membership mutation requires a valid VLAN ID",
+        ))?;
+    let present =
+        target
+            .get("present")
+            .and_then(JsonValue::as_bool)
+            .ok_or(OperationsError::Conflict(
+                "Bridge VLAN membership mutation requires a boolean present value",
+            ))?;
+    let tagged =
+        target
+            .get("tagged")
+            .and_then(JsonValue::as_bool)
+            .ok_or(OperationsError::Conflict(
+                "Bridge VLAN membership mutation requires a boolean tagged value",
+            ))?;
+    let pvid = target
+        .get("pvid")
+        .and_then(JsonValue::as_bool)
+        .ok_or(OperationsError::Conflict(
+            "Bridge VLAN membership mutation requires a boolean pvid value",
+        ))?;
+    if (pvid && tagged) || (!tagged && !present) {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN PVID must be untagged and absent membership flags must use the canonical form",
+        ));
+    }
+
+    let bridge: InventoryBridgeVlanInterface = fetch_one(
+        db,
+        interface_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            bridge_name.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Bridge VLAN mutation Bridge is missing from this Resource's Inventory",
+    ))?;
+    if bridge.resource_id != resource_id
+        || bridge.name != bridge_name
+        || bridge.interface_type != "bridge"
+        || !bridge.vlan_filtering
+    {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN membership mutation requires an Inventory Bridge with VLAN filtering enabled",
+        ));
+    }
+
+    if selected_interface.id == bridge.id
+        || matches!(
+            selected_interface.interface_type.as_str(),
+            "bridge" | "tunnel"
+        )
+    {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN mutation Port does not match the selected Resource and Bridge",
+        ));
+    }
+
+    let relation_sql = if lock_rows {
+        "SELECT id FROM interface_relations WHERE tenant_id=$1 \
+         AND source_interface_id=$2 AND target_interface_id=$3 AND kind='bridge_member' FOR SHARE"
+    } else {
+        "SELECT id FROM interface_relations WHERE tenant_id=$1 \
+         AND source_interface_id=$2 AND target_interface_id=$3 AND kind='bridge_member'"
+    };
+    let relation: InventoryBridgeMemberRelation = fetch_one(
+        db,
+        relation_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            bridge.id.into(),
+            selected_interface.id.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Bridge VLAN mutation Bridge-member relation is missing",
+    ))?;
+    if relation.id.is_nil() {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN Inventory returned an invalid member relation identity",
+        ));
+    }
+
+    let vlan_sql = if lock_rows {
+        "SELECT id FROM vlans WHERE tenant_id=$1 AND resource_id=$2 \
+         AND scope_interface_id=$3 AND vlan_id=$4 FOR SHARE"
+    } else {
+        "SELECT id FROM vlans WHERE tenant_id=$1 AND resource_id=$2 \
+         AND scope_interface_id=$3 AND vlan_id=$4"
+    };
+    let vlan: InventoryBridgeVlanRecord = fetch_one(
+        db,
+        vlan_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            bridge.id.into(),
+            (vlan_id as i32).into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "Bridge VLAN mutation VLAN is missing or is not scoped to the selected Bridge",
+    ))?;
+    if vlan.id.is_nil() {
+        return Err(OperationsError::Conflict(
+            "Bridge VLAN Inventory returned an invalid VLAN identity",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_interface_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 15
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
 }
 
 async fn authorize_human_principal(
@@ -3767,6 +4010,15 @@ async fn start_job_run(
             "a Discovery authorization target changed after Preview; generate a new Preview",
         ));
     }
+    if phase == "apply" {
+        validate_bridge_vlan_inventory_binding(
+            &tx,
+            &details,
+            &authorization_snapshot.targets,
+            true,
+        )
+        .await?;
+    }
     let reconciliation_job_binding_valid =
         if phase == "apply" && details.plan.reconciliation_id.is_some() {
             validate_reconciliation_job_task_binding(
@@ -4517,6 +4769,15 @@ async fn mark_external_start(
             "a Discovery authorization changed before the external operation boundary; generate a new Preview",
         ));
     }
+    if active.phase == "apply" {
+        validate_bridge_vlan_inventory_binding(
+            &tx,
+            &current_details,
+            &authorization_snapshot.targets,
+            true,
+        )
+        .await?;
+    }
     let updated = execute(
         &tx,
         "UPDATE operation_runs SET external_started_at=COALESCE(external_started_at,clock_timestamp()),lease_until=clock_timestamp()+interval '15 minutes' \
@@ -4734,6 +4995,15 @@ fn device_agent_intent_for_phase(
     intent.insert("interface".into(), json!(interface));
 
     if phase == "apply" {
+        if action == "set_bridge_vlan_membership" {
+            for field in ["bridge_interface", "vlan_id", "present", "tagged", "pvid"] {
+                let value = target.get(field).cloned().ok_or(OperationsError::Conflict(
+                    "Bridge VLAN membership Plan is missing a required typed field",
+                ))?;
+                intent.insert(field.into(), value);
+            }
+            return Ok(JsonValue::Object(intent));
+        }
         let field = match action {
             "set_mtu" => "mtu",
             "set_link_state" => "state",
@@ -4837,6 +5107,161 @@ fn device_agent_intent_for_phase(
                     "Linux Device Agent Rollback snapshot has no previous Bridge VLAN filtering state",
                 ))?;
             ("enabled", json!(enabled))
+        }
+        "set_bridge_vlan_membership" => {
+            let bridge_interface = target
+                .get("bridge_interface")
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.is_empty() && *value != interface)
+                .ok_or(OperationsError::Conflict(
+                    "Bridge VLAN Rollback Plan has no valid bridge_interface",
+                ))?;
+            let vlan_id = target
+                .get("vlan_id")
+                .and_then(JsonValue::as_u64)
+                .filter(|value| (1..=4094).contains(value))
+                .ok_or(OperationsError::Conflict(
+                    "Bridge VLAN Rollback Plan has no valid VLAN ID",
+                ))?;
+            let interfaces = backup
+                .pointer("/state/interfaces")
+                .and_then(JsonValue::as_array)
+                .ok_or(OperationsError::Conflict(
+                    "Bridge VLAN Rollback backup has no interface snapshot",
+                ))?;
+            let bridge_exists = interfaces.iter().any(|item| {
+                item.get("ifname").and_then(JsonValue::as_str) == Some(bridge_interface)
+                    && item
+                        .pointer("/linkinfo/info_kind")
+                        .and_then(JsonValue::as_str)
+                        == Some("bridge")
+            });
+            let port_is_member = interfaces.iter().any(|item| {
+                item.get("ifname").and_then(JsonValue::as_str) == Some(interface)
+                    && item.get("master").and_then(JsonValue::as_str) == Some(bridge_interface)
+            });
+            if !bridge_exists || !port_is_member {
+                return Err(OperationsError::Conflict(
+                    "Bridge VLAN Rollback backup does not prove the selected Bridge port binding",
+                ));
+            }
+            let bridge_vlans = backup
+                .pointer("/state/bridge_vlans")
+                .and_then(JsonValue::as_array)
+                .ok_or(OperationsError::Conflict(
+                    "Bridge VLAN Rollback backup has no VLAN membership snapshot",
+                ))?;
+            let mut rows = bridge_vlans
+                .iter()
+                .filter(|row| row.get("ifname").and_then(JsonValue::as_str) == Some(interface));
+            let previous_row = rows.next();
+            if rows.next().is_some() {
+                return Err(OperationsError::Conflict(
+                    "Bridge VLAN Rollback backup contains duplicate port rows",
+                ));
+            }
+            let mut entries = previous_row
+                .map(|row| {
+                    row.get("vlans")
+                        .and_then(JsonValue::as_array)
+                        .ok_or(OperationsError::Conflict(
+                            "Bridge VLAN Rollback port row has no VLAN list",
+                        ))
+                })
+                .transpose()?
+                .into_iter()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .get("vlan")
+                        .or_else(|| entry.get("vlan_id"))
+                        .and_then(JsonValue::as_u64)
+                        == Some(vlan_id)
+                });
+            let previous_entry = entries.next();
+            if entries.next().is_some() {
+                return Err(OperationsError::Conflict(
+                    "Bridge VLAN Rollback backup contains duplicate VLAN entries",
+                ));
+            }
+            let (present, tagged, pvid) = if let Some(entry) = previous_entry {
+                let flags = match entry.get("flags") {
+                    None | Some(JsonValue::Null) => &[][..],
+                    Some(JsonValue::Array(flags)) => flags.as_slice(),
+                    Some(_) => {
+                        return Err(OperationsError::Conflict(
+                            "Bridge VLAN Rollback backup has malformed VLAN flags",
+                        ));
+                    }
+                };
+                let untagged = flags
+                    .iter()
+                    .any(|flag| flag.as_str() == Some("Egress Untagged"));
+                let pvid = flags.iter().any(|flag| flag.as_str() == Some("PVID"));
+                if pvid && !untagged {
+                    return Err(OperationsError::Conflict(
+                        "Bridge VLAN Rollback backup contains an invalid tagged PVID",
+                    ));
+                }
+                (true, !untagged, pvid)
+            } else {
+                (false, true, false)
+            };
+            let mut previous_pvid_vlan_ids = Vec::new();
+            if let Some(row) = previous_row {
+                let vlan_entries = row.get("vlans").and_then(JsonValue::as_array).ok_or(
+                    OperationsError::Conflict("Bridge VLAN Rollback port row has no VLAN list"),
+                )?;
+                for entry in vlan_entries {
+                    let flags = match entry.get("flags") {
+                        None | Some(JsonValue::Null) => &[][..],
+                        Some(JsonValue::Array(flags)) => flags.as_slice(),
+                        Some(_) => {
+                            return Err(OperationsError::Conflict(
+                                "Bridge VLAN Rollback backup has malformed VLAN flags",
+                            ));
+                        }
+                    };
+                    let is_pvid = flags.iter().any(|flag| flag.as_str() == Some("PVID"));
+                    if is_pvid {
+                        let previous_vlan_id = entry
+                            .get("vlan")
+                            .or_else(|| entry.get("vlan_id"))
+                            .and_then(JsonValue::as_u64)
+                            .filter(|value| (1..=4094).contains(value))
+                            .ok_or(OperationsError::Conflict(
+                                "Bridge VLAN Rollback backup has an invalid previous PVID",
+                            ))?;
+                        if !flags
+                            .iter()
+                            .any(|flag| flag.as_str() == Some("Egress Untagged"))
+                        {
+                            return Err(OperationsError::Conflict(
+                                "Bridge VLAN Rollback backup contains a tagged PVID",
+                            ));
+                        }
+                        previous_pvid_vlan_ids.push(previous_vlan_id);
+                    }
+                }
+            }
+            if previous_pvid_vlan_ids.len() > 1 {
+                return Err(OperationsError::Conflict(
+                    "Bridge VLAN Rollback backup contains multiple PVID entries for one Port",
+                ));
+            }
+            intent.insert("bridge_interface".into(), json!(bridge_interface));
+            intent.insert("vlan_id".into(), json!(vlan_id));
+            intent.insert("present".into(), json!(present));
+            intent.insert("tagged".into(), json!(tagged));
+            intent.insert("pvid".into(), json!(pvid));
+            if let Some(previous_pvid_vlan_id) = previous_pvid_vlan_ids
+                .first()
+                .copied()
+                .filter(|previous_pvid_vlan_id| *previous_pvid_vlan_id != vlan_id)
+            {
+                intent.insert("previous_pvid_vlan_id".into(), json!(previous_pvid_vlan_id));
+            }
+            return Ok(JsonValue::Object(intent));
         }
         _ => {
             return Err(OperationsError::Conflict(

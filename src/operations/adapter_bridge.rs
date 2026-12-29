@@ -494,11 +494,19 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
         let adapter = self.adapter(&request.adapter_id)?;
         let mut backup_supported = true;
         let mut rollback_supported = true;
-        let management_connection_risk =
-            request.desired_state.get("action").and_then(Value::as_str) == Some("set_link_state")
-                && request.desired_state.get("state").and_then(Value::as_str) == Some("down")
-                || request.desired_state.get("action").and_then(Value::as_str)
-                    == Some("remove_address");
+        let action = request.desired_state.get("action").and_then(Value::as_str);
+        let management_connection_risk = match action {
+            Some("set_link_state") => {
+                request.desired_state.get("state").and_then(Value::as_str) == Some("down")
+            }
+            // VLAN changes and address removal can cut off the Core's
+            // management path even when the selected port is not the
+            // control interface.
+            Some("set_bridge_vlan_filtering" | "set_bridge_vlan_membership" | "remove_address") => {
+                true
+            }
+            _ => false,
+        };
         let mut steps = Vec::with_capacity(request.resource_ids.len());
         let mut impact = Vec::with_capacity(request.resource_ids.len());
         let mut validation = Vec::with_capacity(request.resource_ids.len());
