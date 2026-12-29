@@ -9953,6 +9953,374 @@ async fn phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology() {
 
 #[tokio::test]
 #[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn phase3_3_l_static_route_inventory_binding_enforces_interface_vrf_and_gateway_scope() {
+    let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
+        .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let mut options = ConnectOptions::new(database_url);
+    options
+        .max_connections(8)
+        .min_connections(1)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(options)
+        .await
+        .expect("connect Static Route Inventory PostgreSQL");
+    Migrator::up(&db, None)
+        .await
+        .expect("apply all Marron migrations");
+
+    let owner = create_identity(&db, None, "static-route-owner").await;
+    grant_operations_actions(&db, &owner).await;
+    let resource_id = Uuid::new_v4();
+    let vrf_id = Uuid::new_v4();
+    let vrf_domain_id = Uuid::new_v4();
+    let default_interface_id = Uuid::new_v4();
+    let vrf_interface_id = Uuid::new_v4();
+    let l2_domain_id = Uuid::new_v4();
+    let destination_l2_domain_id = Uuid::new_v4();
+    let default_destination_id = Uuid::new_v4();
+    let default_gateway_id = Uuid::new_v4();
+    let vrf_destination_id = Uuid::new_v4();
+    let unbound_destination_id = Uuid::new_v4();
+    let vrf_gateway_id = Uuid::new_v4();
+    let default_ip_address_id = Uuid::new_v4();
+    let vrf_ip_address_id = Uuid::new_v4();
+    let default_assignment_id = Uuid::new_v4();
+    let vrf_assignment_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','static-route-inventory-test')",
+        vec![resource_id.into(), owner.tenant_id.into()],
+    )).await.expect("create Static Route Resource");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO vrf_domains (id,tenant_id,name) VALUES ($1,$2,'static-route-domain')",
+        vec![vrf_domain_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create shared VRF Domain");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO vrfs (id,tenant_id,resource_id,name,table_id,vrf_domain_id) VALUES ($1,$2,$3,'static-route-vrf',100,$4)",
+        vec![vrf_id.into(), owner.tenant_id.into(), resource_id.into(), vrf_domain_id.into()],
+    ))
+    .await
+    .expect("create Resource-scoped VRF and routing table 100");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type,vrf_id) VALUES \
+         ($1,$2,$3,'eth0','physical',NULL),($4,$2,$3,'eth1','physical',$5)",
+        vec![
+            default_interface_id.into(),
+            owner.tenant_id.into(),
+            resource_id.into(),
+            vrf_interface_id.into(),
+            vrf_id.into(),
+        ],
+    ))
+    .await
+    .expect("create default-VRF and custom-VRF Interfaces");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO l2_domains (id,tenant_id,name) VALUES ($1,$2,'static-route-gateway-l2')",
+        vec![l2_domain_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create gateway L2Domain");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO l2_domains (id,tenant_id,name) VALUES ($1,$2,'static-route-destination-l2')",
+        vec![destination_l2_domain_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create routed destination L2Domain");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interface_l2_domain_memberships (tenant_id,interface_id,l2_domain_id) VALUES \
+         ($1,$2,$4),($1,$3,$4)",
+        vec![
+            owner.tenant_id.into(),
+            default_interface_id.into(),
+            vrf_interface_id.into(),
+            l2_domain_id.into(),
+        ],
+    ))
+    .await
+    .expect("attach both output Interfaces to the gateway L2Domain");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO ip_prefixes (id,tenant_id,prefix,l2_domain_id,vrf_id,management_state) VALUES \
+         ($1,$2,'203.0.113.0/24',$3,NULL,'managed'), \
+         ($4,$2,'192.0.2.0/24',$5,NULL,'managed'), \
+         ($6,$2,'198.51.100.0/24',$3,$7,'managed'), \
+         ($8,$2,'192.0.2.0/24',$5,$7,'managed'), \
+         ($9,$2,'203.0.114.0/24',NULL,NULL,'managed')",
+        vec![
+            default_destination_id.into(),
+            owner.tenant_id.into(),
+            destination_l2_domain_id.into(),
+            default_gateway_id.into(),
+            l2_domain_id.into(),
+            vrf_destination_id.into(),
+            vrf_domain_id.into(),
+            vrf_gateway_id.into(),
+            unbound_destination_id.into(),
+        ],
+    ))
+    .await
+    .expect("create default and VRF destination and gateway Prefixes");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO ip_addresses (id,tenant_id,address,address_type,scope,management_state) VALUES \
+         ($1,$2,'192.0.2.10','unicast','global','managed'), \
+         ($3,$2,'192.0.2.11','unicast','global','managed')",
+        vec![
+            default_ip_address_id.into(),
+            owner.tenant_id.into(),
+            vrf_ip_address_id.into(),
+        ],
+    ))
+    .await
+    .expect("create managed gateway-subnet Interface addresses");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO ip_assignments (id,tenant_id,interface_id,ip_address_id,l2_domain_id,vrf_id,prefix_id,assignment_type,management_state) VALUES \
+         ($1,$2,$3,$4,$5,NULL,$6,'primary','managed'), \
+         ($7,$2,$8,$9,$5,$10,$11,'primary','managed')",
+        vec![
+            default_assignment_id.into(),
+            owner.tenant_id.into(),
+            default_interface_id.into(),
+            default_ip_address_id.into(),
+            l2_domain_id.into(),
+            default_gateway_id.into(),
+            vrf_assignment_id.into(),
+            vrf_interface_id.into(),
+            vrf_ip_address_id.into(),
+            vrf_domain_id.into(),
+            vrf_gateway_id.into(),
+        ],
+    ))
+    .await
+    .expect("assign one managed gateway-prefix address to each output Interface");
+
+    let adapter_bridge = FakeOperationsBridge {
+        db: db.clone(),
+        apply_calls: Arc::new(AtomicUsize::new(0)),
+        verify_calls: Arc::new(AtomicUsize::new(0)),
+        rollback_calls: Arc::new(AtomicUsize::new(0)),
+        apply_gate: None,
+        revoke_policy_before_next_capabilities: None,
+        revoke_resource_policy_before_next_capabilities: None,
+        expire_plan_before_next_capabilities: None,
+        change_plan_digest_before_next_capabilities: None,
+        disable_principal_before_next_capabilities: None,
+        disable_discovery_authorization_before_next_capabilities: None,
+        pause_precondition_once: None,
+        phase_policy_revocation: None,
+        verify_fails: false,
+        rollback_fails: false,
+    };
+
+    async fn authorize_interface(
+        db: &sea_orm::DatabaseConnection,
+        owner: &Identity,
+        resource_id: Uuid,
+        interface: &str,
+    ) -> Uuid {
+        let source_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO discovery_sources (id,tenant_id,name,driver,created_by_principal_id) VALUES ($1,$2,$3,'fake-operations',$4)",
+            vec![source_id.into(), owner.tenant_id.into(), format!("static-route-{interface}-source").into(), owner.principal_id.into()],
+        )).await.expect("create Static Route Discovery source");
+        let authorization_id = Uuid::new_v4();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO discovery_authorizations (id,tenant_id,source_id,resource_id,adapter_id,protocols,capabilities,target,read_allowed,config_change_allowed,enabled,created_by_principal_id) \
+             VALUES ($1,$2,$3,$4,'linux-native','[]'::jsonb,'[]'::jsonb,$5::jsonb,true,true,true,$6)",
+            vec![authorization_id.into(), owner.tenant_id.into(), source_id.into(), resource_id.into(), json!({"interface":interface}).to_string().into(), owner.principal_id.into()],
+        )).await.expect("create Resource and Interface-scoped Discovery Authorization");
+        authorization_id
+    }
+
+    async fn preview_route(
+        db: &sea_orm::DatabaseConnection,
+        bridge: &dyn OperationsAdapterBridge,
+        owner: &Identity,
+        resource_id: Uuid,
+        authorization_id: Uuid,
+        desired_state: Value,
+        title: &str,
+    ) -> Result<operations::PlanDetails, OperationsError> {
+        let created = operations::create_plan(
+            db,
+            owner.tenant_id,
+            owner.principal_id,
+            CreatePlan {
+                title: title.into(),
+                operation: "configure-interface".into(),
+                adapter_id: "linux-native".into(),
+                resource_ids: vec![resource_id],
+                authorization_ids: [(resource_id, authorization_id)].into(),
+                desired_state,
+            },
+        )
+        .await?;
+        operations::preview_plan(
+            db,
+            bridge,
+            owner.tenant_id,
+            owner.principal_id,
+            created.plan.id,
+        )
+        .await
+    }
+
+    let default_authorization = authorize_interface(&db, &owner, resource_id, "eth0").await;
+    let default_route = json!({
+        "action":"add_static_route","interface":"eth0",
+        "destination":"203.0.113.0/24","gateway":"192.0.2.1",
+        "metric":100,"table":254,"vrf_id":null,
+        "destination_prefix_id":default_destination_id,"gateway_prefix_id":default_gateway_id,
+        "gateway_scope_interface":null
+    });
+    let default_plan = preview_route(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        default_authorization,
+        default_route.clone(),
+        "Static Route default table",
+    )
+    .await
+    .expect(
+        "default table route with matching managed Interface and gateway Prefix should preview",
+    );
+    assert_eq!(
+        default_plan.plan.impact[0]
+            .pointer("/adapter_result/configuration_persistence/supported")
+            .and_then(Value::as_bool),
+        Some(false),
+        "Adapter Preview must expose runtime-only persistence limitations",
+    );
+    let audit_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT metadata FROM audit_events WHERE tenant_id=$1 AND resource_id=$2 \
+             AND event_type='operations.plan_previewed' AND metadata->>'plan_id'=$3 \
+             ORDER BY created_at DESC LIMIT 1",
+            vec![
+                owner.tenant_id.into(),
+                resource_id.into(),
+                default_plan.plan.id.to_string().into(),
+            ],
+        ))
+        .await
+        .expect("query Static Route Preview audit event")
+        .expect("Static Route Preview audit event should exist");
+    let audit_metadata: Value = audit_row
+        .try_get("", "metadata")
+        .expect("decode Static Route Preview audit metadata");
+    assert_eq!(
+        audit_metadata
+            .pointer("/configuration_persistence/supported")
+            .and_then(Value::as_bool),
+        Some(false),
+        "append-only audit event must disclose the runtime-only persistence limitation",
+    );
+
+    let vrf_authorization = authorize_interface(&db, &owner, resource_id, "eth1").await;
+    let vrf_route = json!({
+        "action":"add_static_route","interface":"eth1",
+        "destination":"198.51.100.0/24","gateway":"192.0.2.1",
+        "metric":100,"table":100,"vrf_id":vrf_id,
+        "destination_prefix_id":vrf_destination_id,"gateway_prefix_id":vrf_gateway_id,
+        "gateway_scope_interface":null
+    });
+    preview_route(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        vrf_authorization,
+        vrf_route.clone(),
+        "Static Route custom VRF table",
+    )
+    .await
+    .expect("VRF route with matching Interface, table, and Prefix scopes should preview");
+
+    let mut missing_destination_network = default_route.clone();
+    missing_destination_network["destination"] = json!("203.0.114.0/24");
+    missing_destination_network["destination_prefix_id"] = json!(unbound_destination_id);
+    assert!(matches!(
+        preview_route(
+            &db,
+            &adapter_bridge,
+            &owner,
+            resource_id,
+            default_authorization,
+            missing_destination_network,
+            "Reject destination Prefix without an L2Domain",
+        )
+        .await,
+        Err(OperationsError::Conflict(_))
+    ));
+
+    let mut wrong_vrf_table = vrf_route.clone();
+    wrong_vrf_table["table"] = json!(254);
+    assert!(matches!(
+        preview_route(
+            &db,
+            &adapter_bridge,
+            &owner,
+            resource_id,
+            vrf_authorization,
+            wrong_vrf_table,
+            "Reject VRF table mismatch"
+        )
+        .await,
+        Err(OperationsError::Conflict(_))
+    ));
+    let mut wrong_gateway = default_route.clone();
+    wrong_gateway["gateway"] = json!("198.51.100.1");
+    assert!(matches!(
+        preview_route(
+            &db,
+            &adapter_bridge,
+            &owner,
+            resource_id,
+            default_authorization,
+            wrong_gateway,
+            "Reject gateway outside connected Prefix"
+        )
+        .await,
+        Err(OperationsError::Conflict(_))
+    ));
+    let mut wrong_vrf = vrf_route;
+    wrong_vrf["vrf_id"] = Value::Null;
+    assert!(matches!(
+        preview_route(
+            &db,
+            &adapter_bridge,
+            &owner,
+            resource_id,
+            vrf_authorization,
+            wrong_vrf,
+            "Reject Interface VRF mismatch"
+        )
+        .await,
+        Err(OperationsError::Conflict(_))
+    ));
+
+    db.close()
+        .await
+        .expect("close Static Route Inventory integration database");
+}
+
+#[tokio::test]
+#[ignore = "requires MARRON_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn phase2_operations_http_api_integration() {
     let database_url = std::env::var("MARRON_TEST_DATABASE_URL")
         .expect("set MARRON_TEST_DATABASE_URL to a disposable PostgreSQL database");

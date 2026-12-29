@@ -47,6 +47,7 @@ mod reconciliation_worker;
 mod relations;
 mod resources;
 mod serde_helpers;
+mod static_route;
 pub mod vault;
 mod workplan_jobs;
 mod workplans;

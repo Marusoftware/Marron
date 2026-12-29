@@ -1,5 +1,7 @@
 #[path = "device_agent.rs"]
 mod device_agent;
+#[path = "static_route.rs"]
+mod static_route;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
