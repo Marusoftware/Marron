@@ -804,7 +804,7 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     let bridge_scope_bypass = command_for_intent(
         &spec_b,
         100,
-        json!({"action":"set_bridge_vlan_membership","interface":"marron1","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":true,"pvid":false}),
+        json!({"action":"set_bridge_vlan_membership","interface":"marron1","bridge_interface":"marronoutside","vlan_id":20,"present":true,"tagged":true,"pvid":false}),
         Uuid::new_v4(),
         "apply",
         None,
@@ -813,6 +813,19 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
         device_agent::submit_device_command(&spec_b.client, bridge_scope_bypass).await,
         "bridge_interface_out_of_scope",
         "Bridge VLAN mutation outside the Agent enrollment's Bridge scope",
+    )?;
+    let port_bridge_scope_bypass = command_for_intent(
+        &spec_b,
+        106,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronoutside","present":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    expect_error(
+        device_agent::submit_device_command(&spec_b.client, port_bridge_scope_bypass).await,
+        "bridge_interface_out_of_scope",
+        "Bridge Port Join outside the Agent enrollment's Bridge scope",
     )?;
 
     let filtering = command_for_intent(
@@ -912,8 +925,175 @@ async fn run_campaign_in(root: &Path) -> Result<(), String> {
     assert_vlan_membership("marron0", 300, None).await?;
     assert_vlan_membership("marron0", 20, Some((true, false))).await?;
     assert_vlan_membership("marron0", 1, Some((false, true))).await?;
+
+    // Bridge Port Join / Leave is exercised on the second disposable Resource.
+    let port_with_address = "192.0.2.44/24";
+    run_netns_ip(&[
+        "address",
+        "add",
+        port_with_address,
+        "dev",
+        &spec_b.interface,
+    ])
+    .await?;
+    let join_with_address = command_for_intent(
+        &spec_b,
+        107,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronbr0","present":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let rejected_address =
+        device_agent::submit_device_command(&spec_b.client, join_with_address).await?;
+    if rejected_address.status != "failed" {
+        return Err(format!(
+            "Bridge Port Join with a global address should fail, got {}",
+            rejected_address.status
+        ));
+    }
+    assert_bridge_port_master("marron1", None).await?;
+    run_netns_ip(&[
+        "address",
+        "del",
+        port_with_address,
+        "dev",
+        &spec_b.interface,
+    ])
+    .await?;
+
+    run_netns_ip(&[
+        "route",
+        "add",
+        "198.51.100.0/24",
+        "dev",
+        &spec_b.interface,
+        "scope",
+        "link",
+    ])
+    .await?;
+    let join_with_route = command_for_intent(
+        &spec_b,
+        108,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronbr0","present":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let rejected_route =
+        device_agent::submit_device_command(&spec_b.client, join_with_route).await?;
+    if rejected_route.status != "failed" {
+        return Err(format!(
+            "Bridge Port Join with a non-link-local route should fail, got {}",
+            rejected_route.status
+        ));
+    }
+    assert_bridge_port_master("marron1", None).await?;
+    run_netns_ip(&["route", "del", "198.51.100.0/24", "dev", &spec_b.interface]).await?;
+
+    let join_port = command_for_intent(
+        &spec_b,
+        109,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronbr0","present":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let join_port_id = join_port.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, join_port).await?,
+        join_port_id,
+        "Bridge Port Join",
+    )?;
+    assert_bridge_port_master("marron1", Some("marronbr0")).await?;
+
+    let add_port_vlan = command_for_intent(
+        &spec_b,
+        110,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron1","bridge_interface":"marronbr0","vlan_id":20,"present":true,"tagged":true,"pvid":false}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let add_port_vlan_id = add_port_vlan.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, add_port_vlan).await?,
+        add_port_vlan_id,
+        "Bridge Port tagged VLAN fixture",
+    )?;
+    let set_port_pvid = command_for_intent(
+        &spec_b,
+        111,
+        json!({"action":"set_bridge_vlan_membership","interface":"marron1","bridge_interface":"marronbr0","vlan_id":30,"present":true,"tagged":false,"pvid":true}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let set_port_pvid_id = set_port_pvid.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, set_port_pvid).await?,
+        set_port_pvid_id,
+        "Bridge Port previous PVID fixture",
+    )?;
+    let prior_port_vlans = read_port_vlan_restore_state("marron1").await?;
+    if prior_port_vlans
+        .as_array()
+        .is_none_or(|entries| entries.len() < 3)
+    {
+        return Err("Bridge Port rollback fixture did not contain its full VLAN state".into());
+    }
+
+    let leave_port = command_for_intent(
+        &spec_b,
+        112,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronbr0","present":false}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let leave_port_id = leave_port.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, leave_port).await?,
+        leave_port_id,
+        "Bridge Port Leave",
+    )?;
+    assert_bridge_port_master("marron1", None).await?;
+    assert_port_vlan_restore_state("marron1", &json!([])).await?;
+
+    let restore_port = command_for_intent(
+        &spec_b,
+        113,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronbr0","present":true,"restore_vlans":prior_port_vlans}),
+        Uuid::new_v4(),
+        "rollback",
+        Some(leave_port_id),
+    );
+    let restore_port_id = restore_port.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, restore_port).await?,
+        restore_port_id,
+        "Bridge Port Leave compensating Rollback",
+    )?;
+    assert_bridge_port_master("marron1", Some("marronbr0")).await?;
+    assert_port_vlan_restore_state("marron1", &prior_port_vlans).await?;
+
+    let cleanup_port_leave = command_for_intent(
+        &spec_b,
+        114,
+        json!({"action":"set_bridge_port_membership","interface":"marron1","bridge_interface":"marronbr0","present":false}),
+        Uuid::new_v4(),
+        "apply",
+        None,
+    );
+    let cleanup_port_leave_id = cleanup_port_leave.envelope.operation_id;
+    assert_succeeded(
+        device_agent::submit_device_command(&spec_b.client, cleanup_port_leave).await?,
+        cleanup_port_leave_id,
+        "Bridge Port fixture cleanup Leave",
+    )?;
+    assert_bridge_port_master("marron1", None).await?;
     println!(
-        "PASS: Bridge VLAN filtering, tagged / untagged PVID changes, and fenced compensating Rollback"
+        "PASS: Bridge VLAN filtering, tagged / untagged PVID changes, Port Join / Leave, L3 preconditions, VLAN restoration, and fenced Rollback"
     );
 
     agent_a.stop()?;
@@ -961,11 +1141,7 @@ fn create_agent_spec(
         database_path,
         socket_path,
         shared_key_file: key_path,
-        allowed_interfaces: if interface == "marron0" {
-            vec![interface.to_owned(), "marronbr0".to_owned()]
-        } else {
-            vec![interface.to_owned()]
-        },
+        allowed_interfaces: vec![interface.to_owned(), "marronbr0".to_owned()],
         ip_binary: wrapper.to_path_buf(),
         bridge_binary: PathBuf::from("/usr/sbin/bridge"),
     };
@@ -1030,9 +1206,9 @@ fn command_for_intent(
             phase: phase.into(),
             step_id: Uuid::new_v4(),
             ownership_generation: generation,
-            plan_digest: digest_hex(
-                format!("plan-{}-{generation}", spec.client.resource_id).as_bytes(),
-            ),
+            // Compensating Rollback must retain the original Apply Plan
+            // Digest. The ownership generation fences each command separately.
+            plan_digest: digest_hex(format!("plan-{}", spec.client.resource_id).as_bytes()),
             intent_digest,
             actor_principal_id: Uuid::new_v4(),
             issued_at,
@@ -1303,6 +1479,87 @@ async fn assert_vlan_membership(
     if actual != expected {
         return Err(format!(
             "{interface} VLAN {vlan_id} expected {expected:?}, got {actual:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn assert_bridge_port_master(interface: &str, expected: Option<&str>) -> Result<(), String> {
+    let output = Command::new("/usr/sbin/ip")
+        .args(["-j", "-d", "link", "show", "dev", interface])
+        .output()
+        .map_err(|error| format!("inspect Bridge Port {interface}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("could not inspect Bridge Port {interface}"));
+    }
+    let rows: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("parse Bridge Port {interface}: {error}"))?;
+    let mut matching = rows.as_array().into_iter().flatten();
+    let row = matching
+        .next()
+        .ok_or_else(|| format!("Bridge Port {interface} is missing"))?;
+    if matching.next().is_some() {
+        return Err(format!("Bridge Port {interface} is ambiguous"));
+    }
+    let actual = row.get("master").and_then(Value::as_str);
+    if actual != expected {
+        return Err(format!(
+            "Bridge Port {interface} expected master {expected:?}, got {actual:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn read_port_vlan_restore_state(interface: &str) -> Result<Value, String> {
+    let output = Command::new("/usr/sbin/bridge")
+        .args(["-j", "vlan", "show", "dev", interface])
+        .output()
+        .map_err(|error| format!("inspect Bridge Port VLANs {interface}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("could not inspect Bridge Port VLANs {interface}"));
+    }
+    let rows: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("parse Bridge Port VLANs {interface}: {error}"))?;
+    let mut matching = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("ifname").and_then(Value::as_str) == Some(interface));
+    let Some(row) = matching.next() else {
+        return Ok(json!([]));
+    };
+    if matching.next().is_some() {
+        return Err(format!(
+            "Bridge Port VLAN rows for {interface} are ambiguous"
+        ));
+    }
+    let entries = row
+        .get("vlans")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("Bridge Port VLAN row for {interface} is incomplete"))?;
+    let mut restored = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let vlan_id = entry
+            .get("vlan")
+            .or_else(|| entry.get("vlan_id"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("Bridge Port VLAN row for {interface} has no VLAN ID"))?;
+        let flags = entry.get("flags").and_then(Value::as_array);
+        restored.push(json!({
+            "vlan_id":vlan_id,
+            "tagged":!flags.is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("Egress Untagged"))),
+            "pvid":flags.is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("PVID")))
+        }));
+    }
+    restored.sort_by_key(|entry| entry["vlan_id"].as_u64().unwrap_or_default());
+    Ok(Value::Array(restored))
+}
+
+async fn assert_port_vlan_restore_state(interface: &str, expected: &Value) -> Result<(), String> {
+    let actual = read_port_vlan_restore_state(interface).await?;
+    if &actual != expected {
+        return Err(format!(
+            "Bridge Port {interface} VLAN state expected {expected}, got {actual}"
         ));
     }
     Ok(())

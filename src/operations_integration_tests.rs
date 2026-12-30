@@ -1963,9 +1963,15 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
     }
 
     async fn plan(&self, request: AdapterPlanRequest) -> Result<AdapterPlan, AdapterError> {
+        let bridge_port_action = request.desired_state.get("action").and_then(Value::as_str)
+            == Some("set_bridge_port_membership");
         let bridge_vlan_action = matches!(
             request.desired_state.get("action").and_then(Value::as_str),
-            Some("set_bridge_vlan_filtering" | "set_bridge_vlan_membership")
+            Some(
+                "set_bridge_vlan_filtering"
+                    | "set_bridge_vlan_membership"
+                    | "set_bridge_port_membership"
+            )
         );
         let capability = if bridge_vlan_action {
             "config.validate"
@@ -2006,7 +2012,11 @@ impl OperationsAdapterBridge for FakeOperationsBridge {
             rollback_supported: true,
             management_connection_risk: bridge_vlan_action,
             // Exercise separate-principal approval through the full HTTP flow.
-            risk_level: "high".into(),
+            risk_level: if bridge_port_action {
+                "critical".into()
+            } else {
+                "high".into()
+            },
         })
     }
 
@@ -9705,20 +9715,22 @@ async fn phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology() {
     let bridge_id = Uuid::new_v4();
     let port_id = Uuid::new_v4();
     let unrelated_port_id = Uuid::new_v4();
+    let bond_port_id = Uuid::new_v4();
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type,vlan_filtering) VALUES \
-         ($1,$2,$3,'br0','bridge',true),($4,$2,$3,'eth0','physical',false),($5,$2,$3,'eth1','physical',false)",
+         ($1,$2,$3,'br0','bridge',true),($4,$2,$3,'eth0','physical',false),($5,$2,$3,'eth1','physical',false),($6,$2,$3,'bond0','bond',false)",
         vec![
             bridge_id.into(),
             owner.tenant_id.into(),
             resource_id.into(),
             port_id.into(),
             unrelated_port_id.into(),
+            bond_port_id.into(),
         ],
     ))
     .await
-    .expect("create one VLAN-filtering Bridge and two physical Ports");
+    .expect("create one VLAN-filtering Bridge, two physical Ports, and one Bond");
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "INSERT INTO interface_relations (tenant_id,source_interface_id,target_interface_id,kind) VALUES ($1,$2,$3,'bridge_member')",
@@ -9881,6 +9893,14 @@ async fn phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology() {
         "eth1",
     )
     .await;
+    let bond_port_authorization = create_authorization(
+        &db,
+        owner.tenant_id,
+        owner.principal_id,
+        resource_id,
+        "bond0",
+    )
+    .await;
     let unrelated_port = preview(
         &db,
         &adapter_bridge,
@@ -9902,6 +9922,62 @@ async fn phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology() {
     assert!(
         matches!(unrelated_port, Err(OperationsError::Conflict(_))),
         "a Port on the same Resource without the exact bridge_member relation must be rejected"
+    );
+
+    let foreign_resource_id = Uuid::new_v4();
+    let foreign_bridge_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO resources (id,tenant_id,kind,name) VALUES ($1,$2,'server','bridge-port-foreign-resource')",
+        vec![foreign_resource_id.into(), owner.tenant_id.into()],
+    ))
+    .await
+    .expect("create a second Resource for cross-Resource Bridge validation");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type) VALUES ($1,$2,$3,'br-foreign','bridge')",
+        vec![foreign_bridge_id.into(), owner.tenant_id.into(), foreign_resource_id.into()],
+    ))
+    .await
+    .expect("create Bridge Interface on the second Resource");
+    let foreign_resource_bridge = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        unrelated_port_authorization,
+        json!({
+            "action":"set_bridge_port_membership",
+            "interface":"eth1",
+            "bridge_interface":"br-foreign",
+            "present":true
+        }),
+        "Reject cross-Resource Bridge Port Join",
+    )
+    .await;
+    assert!(
+        matches!(foreign_resource_bridge, Err(OperationsError::Conflict(_))),
+        "a Bridge Interface owned by another Resource must not be selected"
+    );
+
+    let bond_as_port = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        bond_port_authorization,
+        json!({
+            "action":"set_bridge_port_membership",
+            "interface":"bond0",
+            "bridge_interface":"br0",
+            "present":true
+        }),
+        "Reject Bond as a Bridge Port",
+    )
+    .await;
+    assert!(
+        matches!(bond_as_port, Err(OperationsError::Conflict(_))),
+        "a Bond Interface cannot be attached as a Bridge Port"
     );
 
     let wrong_filtering_target = preview(
@@ -9945,6 +10021,254 @@ async fn phase3_3_i_bridge_vlan_inventory_binding_requires_exact_topology() {
         matches!(missing_vlan, Err(OperationsError::Conflict(_))),
         "membership must reference a VLAN record scoped to the selected Bridge"
     );
+
+    // Exercise the Bridge Port validator and the atomic post-Verify Inventory
+    // projection against PostgreSQL, including VLAN-row cleanup on Leave.
+    let approver = create_identity(&db, Some(owner.tenant_id), "bridge-port-approver").await;
+    grant_operations_actions(&db, &approver).await;
+    let join_preview = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        unrelated_port_authorization,
+        json!({
+            "action":"set_bridge_port_membership",
+            "interface":"eth1",
+            "bridge_interface":"br0",
+            "present":true
+        }),
+        "Join eth1 to br0",
+    )
+    .await
+    .expect("Preview accepts an unattached Port and same-Resource Bridge");
+    assert!(join_preview.plan.approval_required);
+    assert!(join_preview.plan.rollback_supported);
+    assert!(join_preview.plan.management_connection_risk);
+    assert_eq!(join_preview.plan.risk_level, "critical");
+    let join_digest = join_preview
+        .plan
+        .plan_digest
+        .clone()
+        .expect("Bridge Port Join Preview digest");
+    operations::approve_plan(
+        &db,
+        owner.tenant_id,
+        approver.principal_id,
+        join_preview.plan.id,
+        ApprovePlan {
+            plan_digest: join_digest.clone(),
+            decision: "approved".into(),
+            comment: Some("approve critical Bridge Port Join test".into()),
+        },
+    )
+    .await
+    .expect("separate Principal approves Bridge Port Join");
+    let applied_join = operations::apply_plan(
+        &db,
+        &adapter_bridge,
+        owner.tenant_id,
+        owner.principal_id,
+        join_preview.plan.id,
+        ExecutePlan {
+            plan_digest: join_digest.clone(),
+        },
+    )
+    .await
+    .expect("apply Bridge Port Join fixture");
+    assert_eq!(applied_join.run.status, "succeeded");
+    let verified_join = operations::verify_plan(
+        &db,
+        &adapter_bridge,
+        owner.tenant_id,
+        owner.principal_id,
+        join_preview.plan.id,
+        ExecutePlan {
+            plan_digest: join_digest,
+        },
+    )
+    .await
+    .expect("verify Bridge Port Join fixture");
+    assert_eq!(verified_join.run.status, "succeeded");
+
+    let joined_relation: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM interface_relations \
+             WHERE tenant_id=$1 AND source_interface_id=$2 AND target_interface_id=$3 AND kind='bridge_member'",
+            vec![owner.tenant_id.into(), bridge_id.into(), unrelated_port_id.into()],
+        ))
+        .await
+        .expect("query joined Bridge Port Inventory relation")
+        .expect("joined Bridge Port relation count row")
+        .try_get_by("count")
+        .expect("decode joined Bridge Port relation count");
+    assert_eq!(
+        joined_relation, 1,
+        "successful Verify must project Join into Inventory"
+    );
+
+    let vlan_record_id: Uuid = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM vlans WHERE tenant_id=$1 AND resource_id=$2 AND scope_interface_id=$3 AND vlan_id=20",
+            vec![owner.tenant_id.into(), resource_id.into(), bridge_id.into()],
+        ))
+        .await
+        .expect("query Bridge-scoped VLAN record")
+        .expect("Bridge VLAN 20 row")
+        .try_get_by("id")
+        .expect("decode Bridge VLAN record ID");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO bridge_vlan_memberships \
+         (tenant_id,bridge_interface_id,port_interface_id,vlan_record_id,tagged,pvid) \
+         VALUES ($1,$2,$3,$4,false,true)",
+        vec![
+            owner.tenant_id.into(),
+            bridge_id.into(),
+            unrelated_port_id.into(),
+            vlan_record_id.into(),
+        ],
+    ))
+    .await
+    .expect("create Bridge Port VLAN membership to be cleaned up on Leave");
+
+    let leave_preview = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        unrelated_port_authorization,
+        json!({
+            "action":"set_bridge_port_membership",
+            "interface":"eth1",
+            "bridge_interface":"br0",
+            "present":false
+        }),
+        "Leave br0 from eth1",
+    )
+    .await
+    .expect("Preview accepts Leave for the exact Inventory Bridge master");
+    let leave_digest = leave_preview
+        .plan
+        .plan_digest
+        .clone()
+        .expect("Bridge Port Leave Preview digest");
+    operations::approve_plan(
+        &db,
+        owner.tenant_id,
+        approver.principal_id,
+        leave_preview.plan.id,
+        ApprovePlan {
+            plan_digest: leave_digest.clone(),
+            decision: "approved".into(),
+            comment: Some("approve critical Bridge Port Leave test".into()),
+        },
+    )
+    .await
+    .expect("separate Principal approves Bridge Port Leave");
+    operations::apply_plan(
+        &db,
+        &adapter_bridge,
+        owner.tenant_id,
+        owner.principal_id,
+        leave_preview.plan.id,
+        ExecutePlan {
+            plan_digest: leave_digest.clone(),
+        },
+    )
+    .await
+    .expect("apply Bridge Port Leave fixture");
+    let verified_leave = operations::verify_plan(
+        &db,
+        &adapter_bridge,
+        owner.tenant_id,
+        owner.principal_id,
+        leave_preview.plan.id,
+        ExecutePlan {
+            plan_digest: leave_digest,
+        },
+    )
+    .await
+    .expect("verify Bridge Port Leave fixture");
+    assert_eq!(verified_leave.run.status, "succeeded");
+    let remaining_relations: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT \
+               count(*)::bigint AS count FROM interface_relations \
+             WHERE tenant_id=$1 AND source_interface_id=$2 AND target_interface_id=$3 AND kind='bridge_member'",
+            vec![owner.tenant_id.into(), bridge_id.into(), unrelated_port_id.into()],
+        ))
+        .await
+        .expect("query Bridge Port topology after successful Leave")
+        .expect("remaining Bridge Port relation count row")
+        .try_get_by("count")
+        .expect("decode remaining Bridge Port relation count");
+    let remaining_vlan_memberships: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS count FROM bridge_vlan_memberships \
+             WHERE tenant_id=$1 AND bridge_interface_id=$2 AND port_interface_id=$3",
+            vec![
+                owner.tenant_id.into(),
+                bridge_id.into(),
+                unrelated_port_id.into(),
+            ],
+        ))
+        .await
+        .expect("query remaining Bridge Port VLAN membership count")
+        .expect("remaining Bridge Port VLAN count row")
+        .try_get_by("count")
+        .expect("decode remaining Bridge Port VLAN count");
+    assert_eq!(remaining_relations, 0);
+    assert_eq!(remaining_vlan_memberships, 0);
+
+    // A conflicting master relation is rejected for both Join and Leave.
+    let other_bridge_id = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interfaces (id,tenant_id,resource_id,name,interface_type) VALUES ($1,$2,$3,'br1','bridge')",
+        vec![other_bridge_id.into(), owner.tenant_id.into(), resource_id.into()],
+    ))
+    .await
+    .expect("create second Bridge for master conflict coverage");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO interface_relations (tenant_id,source_interface_id,target_interface_id,kind) VALUES ($1,$2,$3,'bridge_member')",
+        vec![owner.tenant_id.into(), other_bridge_id.into(), unrelated_port_id.into()],
+    ))
+    .await
+    .expect("attach eth1 to the conflicting Bridge in Inventory");
+    let conflicting_join = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        unrelated_port_authorization,
+        json!({"action":"set_bridge_port_membership","interface":"eth1","bridge_interface":"br0","present":true}),
+        "Reject Join to a second Bridge",
+    )
+    .await;
+    assert!(matches!(
+        conflicting_join,
+        Err(OperationsError::Conflict(_))
+    ));
+    let conflicting_leave = preview(
+        &db,
+        &adapter_bridge,
+        &owner,
+        resource_id,
+        unrelated_port_authorization,
+        json!({"action":"set_bridge_port_membership","interface":"eth1","bridge_interface":"br0","present":false}),
+        "Reject Leave from a non-owning Bridge",
+    )
+    .await;
+    assert!(matches!(
+        conflicting_leave,
+        Err(OperationsError::Conflict(_))
+    ));
 
     db.close()
         .await

@@ -4,6 +4,7 @@
 //! handlers enter the shared Operations workflow so Job leases, Resource
 //! ownership, approvals, Device Agent fencing, and Recovery retain one path.
 
+pub(crate) mod bridge_port;
 pub(crate) mod link_state;
 pub(crate) mod mutations;
 
@@ -29,6 +30,7 @@ pub const RESOURCE_BRIDGE_VLAN_FILTERING_SET_KIND: &str = "resource.bridge.vlan.
 pub const RESOURCE_BRIDGE_VLAN_MEMBERSHIP_SET_KIND: &str = "resource.bridge.vlan.membership.set";
 pub const RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND: &str = "resource.interface.address.mutate";
 pub const RESOURCE_INTERFACE_LINK_STATE_SET_KIND: &str = "resource.interface.link_state.set";
+pub const RESOURCE_BRIDGE_PORT_MEMBERSHIP_SET_KIND: &str = "resource.bridge.port.membership.set";
 const MAX_TARGET_BYTES: usize = 16 * 1024;
 const MAX_JOB_RESULT_BYTES: usize = 64 * 1024;
 
@@ -469,7 +471,12 @@ pub fn register_production_handlers(
         registry.register(
             RESOURCE_INTERFACE_LINK_STATE_SET_KIND,
             JobRetrySafety::NonReplayable,
-            link_state::LinuxInterfaceLinkStateSetHandler::new(db, adapter_bridge),
+            link_state::LinuxInterfaceLinkStateSetHandler::new(db.clone(), adapter_bridge.clone()),
+        )?;
+        registry.register(
+            RESOURCE_BRIDGE_PORT_MEMBERSHIP_SET_KIND,
+            JobRetrySafety::NonReplayable,
+            bridge_port::LinuxBridgePortMembershipSetHandler::new(db, adapter_bridge),
         )?;
     }
     Ok(())
@@ -478,9 +485,10 @@ pub fn register_production_handlers(
 #[cfg(test)]
 mod tests {
     use super::{
-        RESOURCE_BRIDGE_VLAN_FILTERING_SET_KIND, RESOURCE_BRIDGE_VLAN_MEMBERSHIP_SET_KIND,
-        RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND, RESOURCE_INTERFACE_LINK_STATE_SET_KIND,
-        RESOURCE_INTERFACE_MTU_SET_KIND, RESOURCE_STATE_COLLECT_KIND,
+        RESOURCE_BRIDGE_PORT_MEMBERSHIP_SET_KIND, RESOURCE_BRIDGE_VLAN_FILTERING_SET_KIND,
+        RESOURCE_BRIDGE_VLAN_MEMBERSHIP_SET_KIND, RESOURCE_INTERFACE_ADDRESS_MUTATE_KIND,
+        RESOURCE_INTERFACE_LINK_STATE_SET_KIND, RESOURCE_INTERFACE_MTU_SET_KIND,
+        RESOURCE_STATE_COLLECT_KIND,
         mutations::{registration_enabled, validate_mtu_task_input},
         validate_state_collect_input,
     };
@@ -516,6 +524,10 @@ mod tests {
         assert_eq!(
             RESOURCE_INTERFACE_LINK_STATE_SET_KIND,
             "resource.interface.link_state.set"
+        );
+        assert_eq!(
+            RESOURCE_BRIDGE_PORT_MEMBERSHIP_SET_KIND,
+            "resource.bridge.port.membership.set"
         );
     }
 
