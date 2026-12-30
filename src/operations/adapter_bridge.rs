@@ -502,9 +502,12 @@ impl OperationsAdapterBridge for AdapterRegistryOperationsBridge {
             // VLAN changes and address removal can cut off the Core's
             // management path even when the selected port is not the
             // control interface.
-            Some("set_bridge_vlan_filtering" | "set_bridge_vlan_membership" | "remove_address") => {
-                true
-            }
+            Some(
+                "set_bridge_vlan_filtering"
+                | "set_bridge_vlan_membership"
+                | "set_bridge_port_membership"
+                | "remove_address",
+            ) => true,
             _ => false,
         };
         let mut steps = Vec::with_capacity(request.resource_ids.len());

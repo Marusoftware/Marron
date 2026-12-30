@@ -45,6 +45,111 @@ impl CapabilitySet {
     }
 }
 
+#[cfg(test)]
+mod bridge_port_restore_tests {
+    use super::{
+        bridge_port_addresses_are_link_local, bridge_port_routes_are_link_local,
+        bridge_port_vlan_restore_state, required_bridge_port_vlan_snapshot,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn captures_all_port_vlan_flags_for_rollback() {
+        let state = bridge_port_vlan_restore_state(
+            &json!([{"ifname":"eth0","vlans":[
+                {"vlan":10,"flags":["PVID","Egress Untagged"]},
+                {"vlan":20,"flags":[]},
+                {"vlan":30,"flags":["Egress Untagged"]}
+            ]}]),
+            "eth0",
+        )
+        .unwrap();
+        assert_eq!(
+            state,
+            json!([
+                {"vlan_id":10,"tagged":false,"pvid":true},
+                {"vlan_id":20,"tagged":true,"pvid":false},
+                {"vlan_id":30,"tagged":false,"pvid":false}
+            ])
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_or_unrestorable_vlan_backup() {
+        assert!(
+            bridge_port_vlan_restore_state(
+                &json!([{"ifname":"eth0","vlans":[
+                    {"vlan":10,"flags":["PVID","Egress Untagged"]},
+                    {"vlan":20,"flags":["PVID","Egress Untagged"]}
+                ]}]),
+                "eth0",
+            )
+            .is_err()
+        );
+        assert!(
+            bridge_port_vlan_restore_state(
+                &json!([{"ifname":"eth0","vlans":[{"vlan":10,"flags":["MASTER"]}]}]),
+                "eth0",
+            )
+            .is_err()
+        );
+        assert!(
+            bridge_port_vlan_restore_state(
+                &json!([
+                    {"ifname":"eth0","vlans":[]},
+                    {"ifname":"eth0","vlans":[]}
+                ]),
+                "eth0",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rollback_requires_a_confirmed_bridge_vlan_snapshot() {
+        assert!(
+            required_bridge_port_vlan_snapshot(&json!({
+                "state": {"bridge_vlans": []}
+            }))
+            .is_err()
+        );
+        assert!(
+            required_bridge_port_vlan_snapshot(&json!({
+                "state": {"bridge_vlans_available": false, "bridge_vlans": []}
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            required_bridge_port_vlan_snapshot(&json!({
+                "state": {"bridge_vlans_available": true, "bridge_vlans": []}
+            }))
+            .unwrap(),
+            &json!([])
+        );
+    }
+
+    #[test]
+    fn bridge_port_preconditions_reject_layer3_addresses_and_routes() {
+        assert!(bridge_port_addresses_are_link_local(&json!([
+            {"ifname":"eth0","addr_info":[{"local":"169.254.1.2","scope":"link"}]},
+            {"ifname":"eth0","addr_info":[{"local":"fe80::1","scope":"link"}]}
+        ])));
+        assert!(!bridge_port_addresses_are_link_local(&json!([
+            {"ifname":"eth0","addr_info":[{"local":"192.0.2.10","scope":"global"}]}
+        ])));
+        assert!(bridge_port_routes_are_link_local(&json!([
+            {"dst":"169.254.0.0/16","scope":"link"},
+            {"dst":"fe80::/64","scope":"link"},
+            {"dst":"fe80::/64"},
+            {"type":"local","dst":"fe80::1","table":"local"},
+            {"type":"multicast","dst":"ff00::/8","table":"local"}
+        ])));
+        assert!(!bridge_port_routes_are_link_local(&json!([
+            {"dst":"default","gateway":"192.0.2.1"}
+        ])));
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AdapterError {
     pub code: String,
@@ -587,11 +692,29 @@ impl LinuxNativeAdapter {
             );
         }
         if requested.contains("discovery.routes") || requested.contains("state.read") {
-            state.insert(
-                "routes".into(),
-                self.ip_json(&["-j", "route", "show", "table", "all"])
-                    .await?,
-            );
+            let mut routes = self
+                .ip_json(&["-j", "route", "show", "table", "all"])
+                .await?
+                .as_array()
+                .cloned()
+                .ok_or_else(|| {
+                    AdapterError::new(
+                        "invalid_adapter_output",
+                        "IPv4 route state must be an array",
+                        false,
+                    )
+                })?;
+            let ipv6_routes = self
+                .ip_json(&["-6", "-j", "route", "show", "table", "all"])
+                .await?;
+            routes.extend(ipv6_routes.as_array().cloned().ok_or_else(|| {
+                AdapterError::new(
+                    "invalid_adapter_output",
+                    "IPv6 route state must be an array",
+                    false,
+                )
+            })?);
+            state.insert("routes".into(), Value::Array(routes));
         }
         if requested.contains("discovery.vlans") || requested.contains("state.read") {
             let bridge = run_command(
@@ -610,9 +733,11 @@ impl LinuxNativeAdapter {
                         )
                     })?;
                     state.insert("bridge_vlans".into(), parsed);
+                    state.insert("bridge_vlans_available".into(), Value::Bool(true));
                 }
                 Err(error) if error.code == "command_not_found" => {
                     state.insert("bridge_vlans".into(), json!([]));
+                    state.insert("bridge_vlans_available".into(), Value::Bool(false));
                 }
                 Err(error) => return Err(error),
             }
@@ -757,6 +882,49 @@ impl LinuxNativeAdapter {
                     interface.into(),
                     state.into(),
                 ])
+            }
+            "set_bridge_port_membership" => {
+                let bridge_interface = request
+                    .target
+                    .get("bridge_interface")
+                    .and_then(Value::as_str)
+                    .filter(|value| valid_interface_name(value) && *value != interface)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_input",
+                            "bridge_interface must identify a different valid Bridge interface",
+                            false,
+                        )
+                    })?;
+                let present = request
+                    .target
+                    .get("present")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        AdapterError::new("invalid_input", "present must be a boolean", false)
+                    })?;
+                self.validate_bridge_port_membership(bridge_interface, interface, present)
+                    .await?;
+                Ok(vec![
+                    "ip".into(),
+                    "link".into(),
+                    "set".into(),
+                    "dev".into(),
+                    interface.into(),
+                    if present {
+                        "master".into()
+                    } else {
+                        "nomaster".into()
+                    },
+                    if present {
+                        bridge_interface.into()
+                    } else {
+                        String::new()
+                    },
+                ]
+                .into_iter()
+                .filter(|value| !value.is_empty())
+                .collect())
             }
             "add_address" | "remove_address" => {
                 let address = validated_mutable_ip_cidr(request.target.get("address"))?;
@@ -1004,6 +1172,134 @@ impl LinuxNativeAdapter {
                 false,
             ));
         }
+        Ok(())
+    }
+
+    async fn validate_bridge_port_membership(
+        &self,
+        bridge_interface: &str,
+        port_interface: &str,
+        present: bool,
+    ) -> Result<(), AdapterError> {
+        let bridge = self
+            .ip_json(&["-j", "-d", "link", "show", "dev", bridge_interface])
+            .await?;
+        if !bridge.as_array().is_some_and(|items| {
+            items.len() == 1
+                && items[0]
+                    .pointer("/linkinfo/info_kind")
+                    .and_then(Value::as_str)
+                    == Some("bridge")
+        }) {
+            return Err(AdapterError::new(
+                "invalid_bridge",
+                "bridge_interface must identify exactly one existing Linux Bridge",
+                false,
+            ));
+        }
+        let port = self
+            .ip_json(&["-j", "-d", "link", "show", "dev", port_interface])
+            .await?;
+        let port_record = port
+            .as_array()
+            .filter(|items| items.len() == 1)
+            .and_then(|items| items.first())
+            .ok_or_else(|| {
+                AdapterError::new(
+                    "invalid_port",
+                    "interface must identify exactly one existing Linux Port",
+                    false,
+                )
+            })?;
+        if matches!(
+            port_record
+                .pointer("/linkinfo/info_kind")
+                .and_then(Value::as_str),
+            Some("bridge" | "tunnel" | "bond")
+        ) {
+            return Err(AdapterError::new(
+                "invalid_port_type",
+                "Bridge Port mutation supports physical and VLAN-compatible non-Bridge, non-tunnel Interfaces only",
+                false,
+            ));
+        }
+        let current_master = port_record.get("master").and_then(Value::as_str);
+        if present && current_master.is_some() {
+            return Err(AdapterError::new(
+                "port_already_mastered",
+                "interface already belongs to a Bridge or Bond and must leave that master first",
+                false,
+            ));
+        }
+        if !present && current_master != Some(bridge_interface) {
+            return Err(AdapterError::new(
+                "port_master_mismatch",
+                "interface must currently belong to the selected Bridge before leaving it",
+                false,
+            ));
+        }
+
+        let addresses = self
+            .ip_json(&["-j", "address", "show", "dev", port_interface])
+            .await?;
+        if !bridge_port_addresses_are_link_local(&addresses) {
+            return Err(AdapterError::new(
+                "port_has_layer3_addresses",
+                "Port has a non-link-local IP address. Move or remove Layer 3 addresses before changing Bridge membership",
+                false,
+            ));
+        }
+        let ipv4_routes = self
+            .ip_json(&[
+                "-4",
+                "-j",
+                "route",
+                "show",
+                "table",
+                "all",
+                "dev",
+                port_interface,
+            ])
+            .await?;
+        let ipv6_routes = self
+            .ip_json(&[
+                "-6",
+                "-j",
+                "route",
+                "show",
+                "table",
+                "all",
+                "dev",
+                port_interface,
+            ])
+            .await?;
+        if !bridge_port_routes_are_link_local(&ipv4_routes)
+            || !bridge_port_routes_are_link_local(&ipv6_routes)
+        {
+            return Err(AdapterError::new(
+                "port_has_layer3_routes",
+                "Port has a non-link-local route. Move the route before changing Bridge membership",
+                false,
+            ));
+        }
+        // Bridge Port Rollback must be able to preserve the complete VLAN
+        // state of a previously attached Port. Confirm that the read-only
+        // bridge utility is available during Preview, before the Plan can be
+        // approved.
+        let vlan_state = run_command(
+            &self.bridge_binary,
+            &["-j", "vlan", "show", "dev", port_interface],
+            COMMAND_TIMEOUT,
+        )
+        .await?;
+        let vlan_state: Value = serde_json::from_slice(&vlan_state.stdout).map_err(|_| {
+            AdapterError::new(
+                "invalid_adapter_output",
+                "bridge returned invalid Port VLAN JSON",
+                false,
+            )
+        })?;
+        bridge_port_vlan_restore_state(&vlan_state, port_interface)?;
         Ok(())
     }
 
@@ -1621,6 +1917,20 @@ impl LinuxNativeAdapter {
             "add_address" | "remove_address" => "address",
             "add_bridge_vlan" | "remove_bridge_vlan" => "vlan_id",
             "set_bridge_vlan_filtering" => "enabled",
+            "set_bridge_port_membership" => {
+                let mut intent = serde_json::Map::new();
+                for field in ["action", "interface", "bridge_interface", "present"] {
+                    let value = target.get(field).cloned().ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_device_intent",
+                            format!("{field} is required for Bridge Port membership"),
+                            false,
+                        )
+                    })?;
+                    intent.insert(field.into(), value);
+                }
+                return Ok(Value::Object(intent));
+            }
             "set_bridge_vlan_membership" => {
                 let mut intent = serde_json::Map::new();
                 for field in [
@@ -1806,6 +2116,96 @@ impl LinuxNativeAdapter {
                         )
                     })?;
                 ("enabled", json!(enabled))
+            }
+            "set_bridge_port_membership" => {
+                let bridge_interface = target
+                    .get("bridge_interface")
+                    .and_then(Value::as_str)
+                    .filter(|value| valid_interface_name(value) && *value != interface)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_device_intent",
+                            "Bridge Port Rollback requires a valid bridge_interface",
+                            false,
+                        )
+                    })?;
+                let requested_present =
+                    target
+                        .get("present")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| {
+                            AdapterError::new(
+                                "invalid_device_intent",
+                                "present must be a boolean",
+                                false,
+                            )
+                        })?;
+                let backup_interfaces = backup
+                    .pointer("/state/interfaces")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        AdapterError::new(
+                            "invalid_backup",
+                            "backup has no interface snapshot",
+                            false,
+                        )
+                    })?;
+                let bridge_rows = backup_interfaces
+                    .iter()
+                    .filter(|item| {
+                        item.get("ifname").and_then(Value::as_str) == Some(bridge_interface)
+                            && item.pointer("/linkinfo/info_kind").and_then(Value::as_str)
+                                == Some("bridge")
+                    })
+                    .count();
+                let mut port_rows = backup_interfaces
+                    .iter()
+                    .filter(|item| item.get("ifname").and_then(Value::as_str) == Some(interface));
+                let prior_port = port_rows.next().ok_or_else(|| {
+                    AdapterError::new(
+                        "invalid_backup",
+                        "Port is missing from the pre-change backup",
+                        false,
+                    )
+                })?;
+                if port_rows.next().is_some() || bridge_rows != 1 {
+                    return Err(AdapterError::new(
+                        "invalid_backup",
+                        "backup must contain exactly one selected Bridge and Port",
+                        false,
+                    ));
+                }
+                let prior_master = prior_port.get("master").and_then(Value::as_str);
+                let prior_present = prior_master == Some(bridge_interface);
+                if prior_master.is_some() && !prior_present {
+                    return Err(AdapterError::new(
+                        "invalid_backup",
+                        "Port belonged to a different master before the approved change",
+                        false,
+                    ));
+                }
+                if prior_present == requested_present {
+                    return Err(AdapterError::new(
+                        "invalid_backup",
+                        "backup Bridge membership does not represent the inverse of the approved change",
+                        false,
+                    ));
+                }
+                let restore_vlans = if prior_present {
+                    bridge_port_vlan_restore_state(
+                        required_bridge_port_vlan_snapshot(backup)?,
+                        interface,
+                    )?
+                } else {
+                    json!([])
+                };
+                let mut intent = serde_json::Map::new();
+                intent.insert("action".into(), Value::String(action.to_owned()));
+                intent.insert("interface".into(), Value::String(interface.to_owned()));
+                intent.insert("bridge_interface".into(), json!(bridge_interface));
+                intent.insert("present".into(), json!(prior_present));
+                intent.insert("restore_vlans".into(), restore_vlans);
+                return Ok(Value::Object(intent));
             }
             "set_bridge_vlan_membership" => {
                 let bridge_interface = target
@@ -2499,6 +2899,89 @@ fn verify_linux_desired_state(
                 },
             )
         }
+        "set_bridge_port_membership" => {
+            let bridge_interface = target
+                .get("bridge_interface")
+                .and_then(Value::as_str)
+                .filter(|name| valid_interface_name(name) && *name != interface)
+                .ok_or_else(|| {
+                    AdapterError::new(
+                        "invalid_input",
+                        "a valid bridge_interface is required",
+                        false,
+                    )
+                })?;
+            let expected_present =
+                target
+                    .get("present")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        AdapterError::new("invalid_input", "present must be a boolean", false)
+                    })?;
+            let bridge_state = observed
+                .get("interfaces")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|item| item.get("name").and_then(Value::as_str) == Some(bridge_interface));
+            let bridge_valid = bridge_state
+                .is_some_and(|item| item.get("kind").and_then(Value::as_str) == Some("bridge"));
+            let bridge_vlans_available = observed
+                .get("bridge_vlans_available")
+                .and_then(Value::as_bool)
+                == Some(true);
+            let port_vlans = if bridge_vlans_available {
+                Some(bridge_port_vlan_restore_state(
+                    observed.get("bridge_vlans").unwrap_or(&Value::Null),
+                    interface,
+                )?)
+            } else {
+                None
+            };
+            let leave_vlan_state_valid = expected_present
+                || port_vlans
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+            let actual_master = interface_state
+                .and_then(|item| item.get("master"))
+                .and_then(Value::as_str);
+            let matches = bridge_vlans_available
+                && leave_vlan_state_valid
+                && bridge_valid
+                && interface_state.is_some()
+                && if expected_present {
+                    actual_master == Some(bridge_interface)
+                } else {
+                    actual_master.is_none()
+                };
+            field = "bridge_port_membership".into();
+            (
+                json!({"bridge_interface":bridge_interface,"present":expected_present}),
+                Some(json!({
+                    "bridge_valid":bridge_valid,
+                    "bridge_vlans_available":bridge_vlans_available,
+                    "port_vlan_count":port_vlans.as_ref().and_then(Value::as_array).map(Vec::len),
+                    "master":actual_master
+                })),
+                matches,
+                if !bridge_valid {
+                    Some("the selected Bridge does not exist in the observed state")
+                } else if interface_state.is_none() {
+                    Some("the selected Port does not exist in the observed state")
+                } else if !bridge_vlans_available {
+                    Some(
+                        "Bridge VLAN state is unavailable, so Port membership cannot be verified safely",
+                    )
+                } else if !leave_vlan_state_valid {
+                    Some("Bridge Port Leave left VLAN memberships on a detached Port")
+                } else if !matches {
+                    Some("the Port master differs from the requested Bridge membership")
+                } else {
+                    None
+                },
+            )
+        }
         _ => {
             return Err(AdapterError::new(
                 "unsupported_verification",
@@ -2564,6 +3047,7 @@ fn normalize_linux_state(raw: Value) -> Value {
         "bridges": bridges,
         "bonds": bonds,
         "bridge_vlans": raw.get("bridge_vlans").cloned().unwrap_or_else(|| json!([])),
+        "bridge_vlans_available": raw.get("bridge_vlans_available").and_then(Value::as_bool),
     })
 }
 
@@ -2643,6 +3127,186 @@ fn bridge_vlan_membership_state(
     }))
 }
 
+fn bridge_port_vlan_restore_state(
+    bridge_vlans: &Value,
+    interface: &str,
+) -> Result<Value, AdapterError> {
+    let rows = bridge_vlans.as_array().ok_or_else(|| {
+        AdapterError::new(
+            "invalid_backup",
+            "Bridge VLAN backup must be an array",
+            false,
+        )
+    })?;
+    let mut matching = rows
+        .iter()
+        .filter(|row| row.get("ifname").and_then(Value::as_str) == Some(interface));
+    let Some(row) = matching.next() else {
+        return Ok(json!([]));
+    };
+    if matching.next().is_some() {
+        return Err(AdapterError::new(
+            "invalid_backup",
+            "Bridge VLAN backup contains duplicate rows for the Port",
+            false,
+        ));
+    }
+    let entries = row.get("vlans").and_then(Value::as_array).ok_or_else(|| {
+        AdapterError::new(
+            "invalid_backup",
+            "Bridge VLAN backup Port row has no VLAN list",
+            false,
+        )
+    })?;
+    if entries.len() > 4094 {
+        return Err(AdapterError::new(
+            "invalid_backup",
+            "Bridge VLAN backup exceeds the supported membership count",
+            false,
+        ));
+    }
+    let mut restored = Vec::with_capacity(entries.len());
+    let mut vlan_ids = BTreeSet::new();
+    let mut pvid_count = 0;
+    for entry in entries {
+        let vlan_id = entry
+            .get("vlan")
+            .or_else(|| entry.get("vlan_id"))
+            .and_then(Value::as_u64)
+            .filter(|value| (1..=4094).contains(value))
+            .ok_or_else(|| {
+                AdapterError::new(
+                    "invalid_backup",
+                    "Bridge VLAN backup has an invalid VLAN ID",
+                    false,
+                )
+            })?;
+        if !vlan_ids.insert(vlan_id) {
+            return Err(AdapterError::new(
+                "invalid_backup",
+                "Bridge VLAN backup contains duplicate VLAN entries",
+                false,
+            ));
+        }
+        let flags = match entry.get("flags") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(flags)) => flags.as_slice(),
+            Some(_) => {
+                return Err(AdapterError::new(
+                    "invalid_backup",
+                    "Bridge VLAN backup flags are malformed",
+                    false,
+                ));
+            }
+        };
+        if flags
+            .iter()
+            .any(|flag| !matches!(flag.as_str(), Some("PVID" | "Egress Untagged")))
+        {
+            return Err(AdapterError::new(
+                "invalid_backup",
+                "Bridge VLAN backup contains flags that this Rollback cannot preserve",
+                false,
+            ));
+        }
+        let pvid = flags.iter().any(|flag| flag.as_str() == Some("PVID"));
+        let tagged = !flags
+            .iter()
+            .any(|flag| flag.as_str() == Some("Egress Untagged"));
+        if pvid && tagged {
+            return Err(AdapterError::new(
+                "invalid_backup",
+                "Bridge VLAN backup contains a tagged PVID",
+                false,
+            ));
+        }
+        pvid_count += usize::from(pvid);
+        restored.push(json!({"vlan_id":vlan_id,"tagged":tagged,"pvid":pvid}));
+    }
+    if pvid_count > 1 {
+        return Err(AdapterError::new(
+            "invalid_backup",
+            "Bridge VLAN backup contains multiple PVID entries for the Port",
+            false,
+        ));
+    }
+    Ok(Value::Array(restored))
+}
+
+fn required_bridge_port_vlan_snapshot(backup: &Value) -> Result<&Value, AdapterError> {
+    if backup
+        .pointer("/state/bridge_vlans_available")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err(AdapterError::new(
+            "invalid_backup",
+            "backup does not prove that Bridge VLAN state was readable, so Port Rollback is unsafe",
+            false,
+        ));
+    }
+    backup
+        .pointer("/state/bridge_vlans")
+        .filter(|value| value.is_array())
+        .ok_or_else(|| {
+            AdapterError::new(
+                "invalid_backup",
+                "backup does not contain a valid Bridge VLAN snapshot",
+                false,
+            )
+        })
+}
+
+fn bridge_port_addresses_are_link_local(addresses: &Value) -> bool {
+    addresses.as_array().is_some_and(|records| {
+        records.iter().all(|record| {
+            record
+                .get("addr_info")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().all(|entry| {
+                        let link_local = entry
+                            .get("local")
+                            .and_then(Value::as_str)
+                            .and_then(|value| value.parse::<IpAddr>().ok())
+                            .is_some_and(|address| match address {
+                                IpAddr::V4(address) => address.is_link_local(),
+                                IpAddr::V6(address) => (address.segments()[0] & 0xffc0) == 0xfe80,
+                            });
+                        link_local && entry.get("scope").and_then(Value::as_str) == Some("link")
+                    })
+                })
+        })
+    })
+}
+
+fn bridge_port_routes_are_link_local(routes: &Value) -> bool {
+    routes.as_array().is_some_and(|entries| {
+        entries.iter().all(|entry| {
+            if matches!(
+                entry.get("type").and_then(Value::as_str),
+                Some("local" | "multicast")
+            ) {
+                return true;
+            }
+            let destination = entry
+                .get("dst")
+                .and_then(Value::as_str)
+                .and_then(|value| value.split('/').next())
+                .and_then(|value| value.parse::<IpAddr>().ok());
+            let link_local = destination.is_some_and(|address| match address {
+                IpAddr::V4(address) => address.is_link_local(),
+                IpAddr::V6(address) => (address.segments()[0] & 0xffc0) == 0xfe80,
+            });
+            link_local
+                && entry
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_none_or(|scope| scope == "link")
+        })
+    })
+}
+
 /// Add the resource-level Desired State projection only when the Discovery
 /// Authorization selects exactly one interface. The canonical Drift field
 /// `/network/mtu` is sourced from that interface's normalized `/mtu` field;
@@ -2680,6 +3344,7 @@ fn supports_device_agent_rollback_action(action: Option<&str>) -> bool {
         Some(
             "set_mtu"
                 | "set_link_state"
+                | "set_bridge_port_membership"
                 | "set_bridge_vlan_filtering"
                 | "set_bridge_vlan_membership"
                 | "add_address"
@@ -4213,6 +4878,7 @@ case "$*" in
   "-j -d link show") printf '%s' '[{"ifname":"br0","ifindex":2,"address":"02:00:00:00:00:01","mtu":1500,"operstate":"UP","flags":["UP"],"linkinfo":{"info_kind":"bridge"}}]' ;;
   "-j address show") printf '%s' '[{"ifname":"br0","addr_info":[{"local":"192.0.2.1","prefixlen":24}]}]' ;;
   "-j route show table all") printf '%s' '[{"dst":"default","gateway":"192.0.2.254"}]' ;;
+  "-6 -j route show table all") printf '%s' '[]' ;;
   *) exit 2 ;;
 esac
 "##,
@@ -4277,6 +4943,7 @@ case "$*" in
   "-j -d link show") printf '%s' '[]' ;;
   "-j address show") printf '%s' '[]' ;;
   "-j route show table all") printf '%s' '[]' ;;
+  "-6 -j route show table all") printf '%s' '[]' ;;
   *) exit 2 ;;
 esac
 "##,
@@ -5080,6 +5747,57 @@ esac
         assert_eq!(
             absent_interface["error"],
             "the requested interface does not exist"
+        );
+    }
+
+    #[test]
+    fn bridge_port_leave_verification_requires_vlan_readback_and_no_port_entries() {
+        let resource_id = Uuid::new_v4();
+        let target = json!({
+            "action":"set_bridge_port_membership",
+            "interface":"eth0",
+            "bridge_interface":"br0",
+            "present":false
+        });
+        let detached = normalize_linux_state(json!({
+            "interfaces":[
+                {"ifname":"eth0","ifindex":2,"linkinfo":{"info_kind":"physical"}},
+                {"ifname":"br0","ifindex":3,"linkinfo":{"info_kind":"bridge"}}
+            ],
+            "bridge_vlans":[],
+            "bridge_vlans_available":true
+        }));
+        let verified = verify_linux_desired_state(&target, &detached, resource_id).unwrap();
+        assert_eq!(verified["success"], true);
+
+        let stale_vlan = normalize_linux_state(json!({
+            "interfaces":[
+                {"ifname":"eth0","ifindex":2,"linkinfo":{"info_kind":"physical"}},
+                {"ifname":"br0","ifindex":3,"linkinfo":{"info_kind":"bridge"}}
+            ],
+            "bridge_vlans":[{"ifname":"eth0","vlans":[{"vlan":20}]}],
+            "bridge_vlans_available":true
+        }));
+        let rejected = verify_linux_desired_state(&target, &stale_vlan, resource_id).unwrap();
+        assert_eq!(rejected["success"], false);
+        assert_eq!(
+            rejected["error"],
+            "Bridge Port Leave left VLAN memberships on a detached Port"
+        );
+
+        let unavailable = normalize_linux_state(json!({
+            "interfaces":[
+                {"ifname":"eth0","ifindex":2,"linkinfo":{"info_kind":"physical"}},
+                {"ifname":"br0","ifindex":3,"linkinfo":{"info_kind":"bridge"}}
+            ],
+            "bridge_vlans":[],
+            "bridge_vlans_available":false
+        }));
+        let rejected = verify_linux_desired_state(&target, &unavailable, resource_id).unwrap();
+        assert_eq!(rejected["success"], false);
+        assert_eq!(
+            rejected["error"],
+            "Bridge VLAN state is unavailable, so Port membership cannot be verified safely"
         );
     }
 

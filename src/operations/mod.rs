@@ -516,6 +516,8 @@ pub async fn preview_plan(
     .await?;
     validate_bridge_vlan_inventory_binding(db, &details, &authorization_snapshot.targets, false)
         .await?;
+    validate_bridge_port_inventory_binding(db, &details, &authorization_snapshot.targets, false)
+        .await?;
     if !matches!(
         details.plan.status.as_str(),
         "draft"
@@ -1362,6 +1364,13 @@ struct InventoryBridgeMemberRelation {
 }
 
 #[derive(FromQueryResult)]
+struct InventoryBridgePortMasterRelation {
+    id: Uuid,
+    source_interface_id: Uuid,
+    kind: String,
+}
+
+#[derive(FromQueryResult)]
 struct PrincipalAuthority {
     kind: String,
     is_system_admin: bool,
@@ -2015,6 +2024,167 @@ async fn validate_bridge_vlan_inventory_binding(
     if vlan.id.is_nil() {
         return Err(OperationsError::Conflict(
             "Bridge VLAN Inventory returned an invalid VLAN identity",
+        ));
+    }
+    Ok(())
+}
+
+/// Bind Bridge Port membership changes to the modeled Bridge and Interface.
+/// A Port can have only one Bridge/Bond master. IPAM assignments are blocked
+/// until address migration has an explicit, independently approved workflow.
+async fn validate_bridge_port_inventory_binding(
+    db: &impl ConnectionTrait,
+    details: &PlanDetails,
+    authorization_targets: &BTreeMap<Uuid, JsonValue>,
+    lock_rows: bool,
+) -> Result<(), OperationsError> {
+    let target = &details.plan.desired_state;
+    if target.get("action").and_then(JsonValue::as_str) != Some("set_bridge_port_membership") {
+        return Ok(());
+    }
+    if details.resource_ids.len() != 1 {
+        return Err(OperationsError::Conflict(
+            "Bridge Port mutation requires exactly one Resource",
+        ));
+    }
+    let resource_id = details.resource_ids[0];
+    let port_name = target
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        .filter(|name| valid_interface_name(name))
+        .ok_or(OperationsError::Conflict(
+            "Bridge Port mutation requires a valid Port interface",
+        ))?;
+    let bridge_name = target
+        .get("bridge_interface")
+        .and_then(JsonValue::as_str)
+        .filter(|name| valid_interface_name(name) && *name != port_name)
+        .ok_or(OperationsError::Conflict(
+            "Bridge Port mutation requires a different valid Bridge interface",
+        ))?;
+    let present =
+        target
+            .get("present")
+            .and_then(JsonValue::as_bool)
+            .ok_or(OperationsError::Conflict(
+                "Bridge Port mutation requires a boolean present value",
+            ))?;
+    let authorization_target = authorization_targets
+        .get(&resource_id)
+        .and_then(JsonValue::as_object)
+        .ok_or(OperationsError::Conflict(
+            "Bridge Port mutation has no Resource-scoped Discovery Authorization target",
+        ))?;
+    if authorization_target
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        != Some(port_name)
+    {
+        return Err(OperationsError::Conflict(
+            "Bridge Port must match the Resource-scoped Discovery Authorization interface",
+        ));
+    }
+
+    let interface_sql = if lock_rows {
+        "SELECT id,resource_id,name,interface_type,vlan_filtering FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3 FOR UPDATE"
+    } else {
+        "SELECT id,resource_id,name,interface_type,vlan_filtering FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3"
+    };
+    let bridge: InventoryBridgeVlanInterface = fetch_one(
+        db,
+        interface_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            bridge_name.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "selected Bridge is missing from this Resource Inventory",
+    ))?;
+    let port: InventoryBridgeVlanInterface = fetch_one(
+        db,
+        interface_sql,
+        vec![
+            details.plan.tenant_id.into(),
+            resource_id.into(),
+            port_name.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "selected Port is missing from this Resource Inventory",
+    ))?;
+    if bridge.resource_id != resource_id
+        || port.resource_id != resource_id
+        || bridge.name != bridge_name
+        || port.name != port_name
+        || bridge.interface_type != "bridge"
+        || matches!(port.interface_type.as_str(), "bridge" | "bond" | "tunnel")
+        || bridge.id == port.id
+    {
+        return Err(OperationsError::Conflict(
+            "Bridge and Port must be distinct compatible Interfaces owned by the same Resource",
+        ));
+    }
+
+    let relation_sql = if lock_rows {
+        "SELECT id,source_interface_id,kind FROM interface_relations \
+         WHERE tenant_id=$1 AND target_interface_id=$2 AND kind IN ('bridge_member','bond_member') FOR UPDATE"
+    } else {
+        "SELECT id,source_interface_id,kind FROM interface_relations \
+         WHERE tenant_id=$1 AND target_interface_id=$2 AND kind IN ('bridge_member','bond_member')"
+    };
+    let masters: Vec<InventoryBridgePortMasterRelation> = fetch_all(
+        db,
+        relation_sql,
+        vec![details.plan.tenant_id.into(), port.id.into()],
+    )
+    .await?;
+    if present {
+        if !masters.is_empty() {
+            return Err(OperationsError::Conflict(
+                "Port already belongs to a Bridge or Bond. Leave the current master before joining another Bridge",
+            ));
+        }
+        let stale_memberships: Exists = fetch_one(
+            db,
+            "SELECT EXISTS(SELECT 1 FROM bridge_vlan_memberships WHERE tenant_id=$1 AND port_interface_id=$2) AS exists",
+            vec![details.plan.tenant_id.into(), port.id.into()],
+        )
+        .await?
+        .ok_or(OperationsError::Conflict(
+            "could not validate existing Bridge VLAN membership state",
+        ))?;
+        if stale_memberships.exists {
+            return Err(OperationsError::Conflict(
+                "Port has existing Bridge VLAN membership inventory that must be reconciled before joining",
+            ));
+        }
+    } else if masters.len() != 1
+        || masters[0].kind != "bridge_member"
+        || masters[0].source_interface_id != bridge.id
+    {
+        return Err(OperationsError::Conflict(
+            "Port must already belong to the selected Bridge in this Resource Inventory before it can leave",
+        ));
+    }
+
+    let assigned_addresses: Exists = fetch_one(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM ip_assignments WHERE tenant_id=$1 AND interface_id=$2) AS exists",
+        vec![details.plan.tenant_id.into(), port.id.into()],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "could not validate IPAM assignments on the Bridge Port",
+    ))?;
+    if assigned_addresses.exists {
+        return Err(OperationsError::Conflict(
+            "Port has IPAM address assignments. Move or release them through an address workflow before changing Bridge membership",
         ));
     }
     Ok(())
@@ -2829,7 +2999,7 @@ async fn rollback_plan_inner(
     input: ExecutePlan,
     job_lease: Option<&crate::jobs::JobLease>,
 ) -> Result<ExecutionResponse, OperationsError> {
-    let active = start_run(
+    let mut active = start_run(
         db,
         tenant_id,
         principal_id,
@@ -2885,6 +3055,9 @@ async fn rollback_plan_inner(
         rollback_request.backup_references = backup.backups;
         rollback_request.backup_payloads = Some(serde_json::to_value(backup_payloads)
             .map_err(|_| OperationsError::Invalid("could not load pre-change backup payloads"))?);
+        // Keep the verified pre-change snapshot available to the atomic
+        // Inventory projection performed when this Rollback Run finishes.
+        active.request.backup_payloads = rollback_request.backup_payloads.clone();
         let capabilities = registry.get_capabilities(active.request.plan.tenant_id, &active.plan.adapter_id, &active.resource_ids, &active.request.plan.authorization_ids, &active.request.plan.authorization_targets, &active.request.plan.desired_state)
             .await.map_err(OperationsError::Adapter)?;
         require_capability(&capabilities, "config.rollback")?;
@@ -4018,6 +4191,13 @@ async fn start_job_run(
             true,
         )
         .await?;
+        validate_bridge_port_inventory_binding(
+            &tx,
+            &details,
+            &authorization_snapshot.targets,
+            true,
+        )
+        .await?;
     }
     let reconciliation_job_binding_valid =
         if phase == "apply" && details.plan.reconciliation_id.is_some() {
@@ -4771,6 +4951,13 @@ async fn mark_external_start(
     }
     if active.phase == "apply" {
         validate_bridge_vlan_inventory_binding(
+            &tx,
+            &current_details,
+            &authorization_snapshot.targets,
+            true,
+        )
+        .await?;
+        validate_bridge_port_inventory_binding(
             &tx,
             &current_details,
             &authorization_snapshot.targets,
@@ -5878,6 +6065,7 @@ async fn finish_run(
         .await;
     }
     let tx = db.begin().await?;
+    sync_bridge_port_inventory_after_verify(&tx, active, status).await?;
     let updated = execute(
         &tx,
         "UPDATE operation_runs SET status=$5,adapter_run_id=$6,summary=$7,result=result||$8,completed_at=clock_timestamp(),lease_owner=NULL,lease_until=NULL \
@@ -5914,6 +6102,7 @@ async fn finish_job_run(
 ) -> Result<(), OperationsError> {
     let tx = db.begin().await?;
     let job_lease_until = lock_current_job_run(&tx, active, lease, true).await?;
+    sync_bridge_port_inventory_after_verify(&tx, active, status).await?;
     let updated = execute(
         &tx,
         "UPDATE operation_runs SET status=$5,adapter_run_id=$6,summary=$7,result=result||$8, \
@@ -6029,6 +6218,141 @@ async fn finish_job_run(
         OperationsError::Conflict("could not persist the Job Operations phase completion event")
     })?;
     tx.commit().await?;
+    Ok(())
+}
+
+async fn sync_bridge_port_inventory_after_verify(
+    tx: &impl ConnectionTrait,
+    active: &ActiveRun,
+    status: &str,
+) -> Result<(), OperationsError> {
+    if active.phase != "verify"
+        || status != "succeeded"
+        || active
+            .plan
+            .desired_state
+            .get("action")
+            .and_then(JsonValue::as_str)
+            != Some("set_bridge_port_membership")
+    {
+        return Ok(());
+    }
+    if active.resource_ids.len() != 1 {
+        return Err(OperationsError::Conflict(
+            "verified Bridge Port membership must target exactly one Resource",
+        ));
+    }
+    let resource_id = active.resource_ids[0];
+    let port_name = active
+        .plan
+        .desired_state
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        .filter(|value| valid_interface_name(value))
+        .ok_or(OperationsError::Conflict(
+            "verified Bridge Port operation has no valid Port interface",
+        ))?;
+    let bridge_name = active
+        .plan
+        .desired_state
+        .get("bridge_interface")
+        .and_then(JsonValue::as_str)
+        .filter(|value| valid_interface_name(value) && *value != port_name)
+        .ok_or(OperationsError::Conflict(
+            "verified Bridge Port operation has no valid Bridge interface",
+        ))?;
+    let present = active
+        .plan
+        .desired_state
+        .get("present")
+        .and_then(JsonValue::as_bool)
+        .ok_or(OperationsError::Conflict(
+            "verified Bridge Port operation has no membership state",
+        ))?;
+    let bridge: InventoryBridgeVlanInterface = fetch_one(
+        tx,
+        "SELECT id,resource_id,name,interface_type,vlan_filtering FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3 FOR UPDATE",
+        vec![
+            active.plan.tenant_id.into(),
+            resource_id.into(),
+            bridge_name.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "verified Bridge disappeared from Resource Inventory before membership synchronization",
+    ))?;
+    let port: InventoryBridgeVlanInterface = fetch_one(
+        tx,
+        "SELECT id,resource_id,name,interface_type,vlan_filtering FROM interfaces \
+         WHERE tenant_id=$1 AND resource_id=$2 AND name=$3 FOR UPDATE",
+        vec![
+            active.plan.tenant_id.into(),
+            resource_id.into(),
+            port_name.into(),
+        ],
+    )
+    .await?
+    .ok_or(OperationsError::Conflict(
+        "verified Port disappeared from Resource Inventory before membership synchronization",
+    ))?;
+    if bridge.resource_id != resource_id
+        || port.resource_id != resource_id
+        || bridge.interface_type != "bridge"
+        || matches!(port.interface_type.as_str(), "bridge" | "bond" | "tunnel")
+    {
+        return Err(OperationsError::Conflict(
+            "verified Bridge Port topology no longer matches Resource Inventory",
+        ));
+    }
+    let masters: Vec<InventoryBridgePortMasterRelation> = fetch_all(
+        tx,
+        "SELECT id,source_interface_id,kind FROM interface_relations \
+         WHERE tenant_id=$1 AND target_interface_id=$2 AND kind IN ('bridge_member','bond_member') FOR UPDATE",
+        vec![active.plan.tenant_id.into(), port.id.into()],
+    )
+    .await?;
+    if present {
+        if !masters.is_empty() {
+            return Err(OperationsError::Conflict(
+                "verified Bridge Port join conflicts with an existing Inventory master relation",
+            ));
+        }
+        execute(
+            tx,
+            "INSERT INTO interface_relations (tenant_id,source_interface_id,target_interface_id,kind) \
+             VALUES ($1,$2,$3,'bridge_member')",
+            vec![active.plan.tenant_id.into(), bridge.id.into(), port.id.into()],
+        )
+        .await?;
+    } else {
+        if masters.len() != 1
+            || masters[0].kind != "bridge_member"
+            || masters[0].source_interface_id != bridge.id
+        {
+            return Err(OperationsError::Conflict(
+                "verified Bridge Port leave no longer matches the Inventory master relation",
+            ));
+        }
+        execute(
+            tx,
+            "DELETE FROM bridge_vlan_memberships WHERE tenant_id=$1 AND bridge_interface_id=$2 AND port_interface_id=$3",
+            vec![active.plan.tenant_id.into(), bridge.id.into(), port.id.into()],
+        )
+        .await?;
+        let removed = execute(
+            tx,
+            "DELETE FROM interface_relations WHERE tenant_id=$1 AND id=$2 AND kind='bridge_member'",
+            vec![active.plan.tenant_id.into(), masters[0].id.into()],
+        )
+        .await?;
+        if removed.rows_affected() != 1 {
+            return Err(OperationsError::Conflict(
+                "verified Bridge Port leave could not remove its exact Inventory relation",
+            ));
+        }
+    }
     Ok(())
 }
 
